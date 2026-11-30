@@ -79,7 +79,7 @@
 
 {{ "#" | repeat(count=header_level) }}# Environment
 {% for env in cmd.envs %}
-- **`{{ env.name }}`**{% if env.help_long %} — {{ env.help_long | escape_md_indented }}{% elif env.help %} — {{ env.help | escape_md_indented }}{% endif %}{% if env.default_note %} (default: {{ env.default_note }}){% endif %}{% if env.deprecated %} — **Deprecated:** {{ env.deprecated }}{% endif %}
+- **`{{ env.name }}`**{% if env.default_note %} (default: {{ env.default_note | escape_md_indented }}){% endif %}{% if env.deprecated %} — **Deprecated:** {{ env.deprecated | escape_md_indented }}{% endif %}{% if env.help_long %} — {{ env.help_long | escape_md_indented }}{% elif env.help %} — {{ env.help | escape_md_indented }}{% endif %}
 {%- endfor %}
 {%- endif %}
 

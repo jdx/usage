@@ -291,8 +291,8 @@ cmd "version" help="Show the version"
         for (theme, expected) in [
             (
                 crate::docs::markdown::MarkdownTheme::Compact,
-                "## Environment\n\n- **`SHELL`** — The program to open (default: bash)\n\
-                 - **`EX_OLD_SHELL`** — Old name — **Deprecated:** Use SHELL",
+                "## Environment\n\n- **`SHELL`** (default: bash) — The program to open\n\
+                 - **`EX_OLD_SHELL`** — **Deprecated:** Use SHELL — Old name",
             ),
             (
                 crate::docs::markdown::MarkdownTheme::Detailed,
@@ -337,6 +337,32 @@ cmd "run" help="Run" {
             assert!(run.contains("Longer text"), "{run}");
             assert!(!run.contains("Short"), "{run}");
         }
+    }
+
+    #[test]
+    fn test_render_markdown_cmd_env_notes_stay_out_of_a_closing_fence() {
+        // Help can end in a fenced example. A note written after it would land on the
+        // closing fence's line, and the fence would no longer close.
+        let spec: Spec = r#"
+name "ex"
+bin "ex"
+cmd "run" help="Run" {
+    env "TOOL_HOME" default_note="~/.tool" deprecated="Use EX_HOME" long_help="Where sessions live:\n\n```sh\nexport TOOL_HOME=/srv\n```"
+}
+        "#
+        .parse()
+        .unwrap();
+        let ctx = MarkdownRenderer::new(spec.clone())
+            .with_multi(true)
+            .with_theme(crate::docs::markdown::MarkdownTheme::Compact);
+        let run = ctx.render_cmd(&spec.cmd.subcommands["run"]).unwrap();
+        let after_fence = run.rsplit("```").next().unwrap();
+        assert!(!after_fence.contains("default"), "{run}");
+        assert!(!after_fence.contains("Deprecated"), "{run}");
+        assert!(
+            run.contains("- **`TOOL_HOME`** (default: ~/.tool) — **Deprecated:** Use EX_HOME — "),
+            "{run}"
+        );
     }
 
     #[test]
