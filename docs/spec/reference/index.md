@@ -326,7 +326,9 @@ Unknown environment variables under MOQ_: MOQ_PROT, MOQ_TLS_CRET
 ```
 
 A variable is known when any flag or argument in the command tree declares it, as `env`, an
-`env_fallback`, or a `deprecated_env`, or when a [`config`](./config.md) property reads it. The
+`env_fallback`, or a `deprecated_env`, when a command declares it with an
+[`env` node](./cmd.md#environment-variables-a-command-reads), or when a [`config`](./config.md)
+property reads it. The
 whole tree counts, not just the command that ran: `MOQ_TLS_CERT` is not a typo when the user runs
 `moq publish`. A deprecated name still produces its deprecation warning, not an error. `allow`
 lists variables under the prefix that something outside the spec reads, such as a library crate.

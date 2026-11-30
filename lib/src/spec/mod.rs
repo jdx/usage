@@ -10,6 +10,7 @@ pub mod config_type;
 mod context;
 pub mod data_types;
 pub mod effect;
+pub mod env;
 pub mod exit_code;
 pub mod flag;
 pub mod flagset;
@@ -894,6 +895,7 @@ impl Spec {
                 }
                 "output" => schema.outputs.push(SpecOutput::parse(ctx, &node)?),
                 "exit_code" => schema.exit_codes.push(SpecExitCode::parse(ctx, &node)?),
+                "env" => schema.cmd.envs.push(env::SpecEnv::parse(ctx, &node)?),
                 "select" => {
                     schema.select = Some(node.ensure_arg_len(1..=1)?.arg(0)?.ensure_string()?);
                 }
@@ -1568,6 +1570,9 @@ impl Display for Spec {
         }
         for exit_code in self.exit_codes.iter() {
             nodes.push(exit_code.into());
+        }
+        for env in self.cmd.envs.iter() {
+            nodes.push(env.into());
         }
         for complete in self.complete.values() {
             nodes.push(complete.into());

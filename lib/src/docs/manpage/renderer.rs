@@ -82,6 +82,15 @@ impl ManpageRenderer {
         // had no way to fill until a spec could say what a code means.
         self.render_exit_status(&mut roff);
 
+        // ENVIRONMENT section: what the program as a whole reads. A subcommand's own
+        // variables sit in its section, like its exit codes.
+        if !self.spec.cmd.envs.is_empty() {
+            roff.control("SH", ["ENVIRONMENT"]);
+            for env in &self.spec.cmd.envs {
+                render_env(&mut roff, env);
+            }
+        }
+
         // CONFIGURATION section
         self.render_configuration(&mut roff);
 
@@ -516,12 +525,14 @@ impl ManpageRenderer {
             // section at all — and those are exactly the commands a reader came for.
             let has_outputs = !subcmd.outputs.is_empty();
             let has_exit_codes = !subcmd.exit_codes.is_empty();
+            let has_envs = !subcmd.envs.is_empty();
 
             if has_flags
                 || has_documented_args
                 || has_examples
                 || has_outputs
                 || has_exit_codes
+                || has_envs
                 || !subcmd.mount_synopses.is_empty()
             {
                 // Section header for this subcommand
@@ -618,6 +629,14 @@ impl ManpageRenderer {
                     }
                 }
 
+                if has_envs {
+                    roff.text([bold("Environment:")]);
+                    roff.control("PP", [] as [&str; 0]);
+                    for env in &subcmd.envs {
+                        render_env(roff, env);
+                    }
+                }
+
                 // Render examples if any
                 if has_examples {
                     roff.text([bold("Examples:")]);
@@ -672,6 +691,31 @@ impl ManpageRenderer {
             roff.control("RE", [] as [&str; 0]);
         }
     }
+}
+
+/// One environment variable: its name, then what it does, its fallback and any deprecation.
+fn render_env(roff: &mut Roff, env: &crate::SpecEnv) {
+    roff.control("TP", [] as [&str; 0]);
+    roff.text([bold(env.name.as_str())]);
+    let mut described = env
+        .help_long
+        .as_ref()
+        .or(env.help.as_ref())
+        .cloned()
+        .unwrap_or_default();
+    if let Some(note) = &env.default_note {
+        if !described.is_empty() {
+            described.push(' ');
+        }
+        described.push_str(&format!("[default: {note}]"));
+    }
+    if let Some(deprecated) = &env.deprecated {
+        if !described.is_empty() {
+            described.push(' ');
+        }
+        described.push_str(&format!("[deprecated: {deprecated}]"));
+    }
+    roff.text([roman(described)]);
 }
 
 fn deprecation_notice(
@@ -867,6 +911,34 @@ config {
         assert!(
             page.contains("ex.toml (and in every parent directory)"),
             "{page}"
+        );
+    }
+
+    #[test]
+    fn environment_variables_reach_the_manpage() {
+        let spec: Spec = r#"
+            name "ex"
+            bin "ex"
+            env "EX_HOME" help="Where ex keeps its state"
+            env "EX_HIDDEN" hide=#true
+            cmd "shell" help="Open a shell" {
+                env "SHELL" help="The program to open" default_note="bash"
+            }
+        "#
+        .parse()
+        .unwrap();
+        let output = ManpageRenderer::new(spec).render().unwrap();
+        assert!(
+            output.contains(".SH ENVIRONMENT\n.TP\n\\fBEX_HOME\\fR\nWhere ex keeps its state"),
+            "{output}"
+        );
+        assert!(!output.contains("EX_HIDDEN"), "{output}");
+        assert!(output.contains(".SH \"EX SHELL\""), "{output}");
+        assert!(
+            output.contains(
+                "\\fBEnvironment:\\fR\n.PP\n.TP\n\\fBSHELL\\fR\nThe program to open [default: bash]"
+            ),
+            "{output}"
         );
     }
 

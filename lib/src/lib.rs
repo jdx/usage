@@ -12,6 +12,7 @@ pub use crate::spec::clause::SpecClause;
 pub use crate::spec::cmd::SpecCommand;
 pub use crate::spec::complete::SpecComplete;
 pub use crate::spec::effect::SpecCommandEffect;
+pub use crate::spec::env::SpecEnv;
 pub use crate::spec::exit_code::{SpecExitCode, effective_exit_codes, effective_exit_codes_ref};
 pub use crate::spec::flag::{SpecDefaultIf, SpecFlag, SpecFlagAction, SpecRequiresIf};
 pub use crate::spec::flagset::{SpecFlagSet, SpecUse};

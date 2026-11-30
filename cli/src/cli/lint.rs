@@ -473,6 +473,27 @@ fn lint_command(
         }
     }
 
+    // Environment variables the command reads directly
+    let mut seen_envs = std::collections::HashSet::new();
+    for env in &cmd.envs {
+        if !seen_envs.insert(env.name.as_str()) {
+            issues.push(LintIssue {
+                severity: Severity::Error,
+                code: "duplicate-env".to_string(),
+                message: format!("Environment variable '{}' is declared twice", env.name),
+                location: Some(format!("cmd {} env {}", cmd_path, env.name)),
+            });
+        }
+        if env.help.is_none() && env.help_long.is_none() && !env.hide {
+            issues.push(LintIssue {
+                severity: Severity::Info,
+                code: "missing-env-help".to_string(),
+                message: format!("Environment variable '{}' has no help text", env.name),
+                location: Some(format!("cmd {} env {}", cmd_path, env.name)),
+            });
+        }
+    }
+
     lint_examples(spec, &cmd.examples, &cmd_path, issues);
 
     if opts.sorted {
@@ -1456,6 +1477,29 @@ arg "<input>"
         let issues = lint_spec(&spec, LintOptions::default());
         assert!(issues.iter().any(|i| i.code == "missing-flag-help"));
         assert!(issues.iter().any(|i| i.code == "missing-arg-help"));
+    }
+
+    #[test]
+    fn test_lint_env() {
+        let spec: Spec = r#"
+name "test"
+about "A test CLI"
+cmd "shell" help="Open a shell" {
+    env "SHELL"
+    env "SHELL" help="The program to open"
+    env "SECRET" hide=#true
+}
+        "#
+        .parse()
+        .unwrap();
+
+        let issues = lint_spec(&spec, LintOptions::default());
+        let codes: Vec<_> = issues.iter().map(|i| i.code.as_str()).collect();
+        assert_eq!(codes, ["missing-env-help", "duplicate-env"], "{issues:?}");
+        assert_eq!(
+            issues[1].location.as_deref(),
+            Some("cmd test shell env SHELL")
+        );
     }
 
     #[test]

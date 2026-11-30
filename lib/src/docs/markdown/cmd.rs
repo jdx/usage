@@ -275,6 +275,43 @@ flag "-t -f --tail --follow" help="Follow output"
     }
 
     #[test]
+    fn test_render_markdown_cmd_envs() {
+        let spec: Spec = r#"
+name "ex"
+bin "ex"
+cmd "shell" help="Open a shell" {
+    env "SHELL" help="The program to open" default_note="bash"
+    env "EX_OLD_SHELL" help="Old name" deprecated="Use SHELL"
+    env "EX_SECRET" hide=#true
+}
+cmd "version" help="Show the version"
+        "#
+        .parse()
+        .unwrap();
+        for (theme, expected) in [
+            (
+                crate::docs::markdown::MarkdownTheme::Compact,
+                "## Environment\n\n- **`SHELL`** — The program to open (default: bash)\n\
+                 - **`EX_OLD_SHELL`** — Old name — **Deprecated:** Use SHELL",
+            ),
+            (
+                crate::docs::markdown::MarkdownTheme::Detailed,
+                "## Environment\n\n### `SHELL`\n\nThe program to open\n\n**Default:** bash\n\n\
+                 ### `EX_OLD_SHELL`\n\n**Deprecated:** Use SHELL\n\nOld name",
+            ),
+        ] {
+            let ctx = MarkdownRenderer::new(spec.clone())
+                .with_multi(true)
+                .with_theme(theme);
+            let shell = ctx.render_cmd(&spec.cmd.subcommands["shell"]).unwrap();
+            assert!(shell.contains(expected), "{shell}");
+            assert!(!shell.contains("EX_SECRET"), "{shell}");
+            let version = ctx.render_cmd(&spec.cmd.subcommands["version"]).unwrap();
+            assert!(!version.contains("Environment"), "{version}");
+        }
+    }
+
+    #[test]
     fn test_render_markdown_cmd_outputs_and_exit_codes() {
         let spec: Spec = r#"
 name "ex"

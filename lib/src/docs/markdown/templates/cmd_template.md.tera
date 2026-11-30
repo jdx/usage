@@ -94,6 +94,31 @@
 {%- endif %}
 {%- endfor %}
 
+{%- if cmd.envs %}
+
+{{ "#" | repeat(count=header_level) }}# Environment
+
+{%- for env in cmd.envs %}
+
+{{ "#" | repeat(count=header_level) }}## `{{ env.name }}`
+{%- if env.deprecated %}
+
+**Deprecated:** {{ env.deprecated }}
+{%- endif %}
+{%- if env.help_long %}
+
+{{ env.help_long | escape_md }}
+{%- elif env.help %}
+
+{{ env.help | escape_md }}
+{%- endif %}
+{%- if env.default_note %}
+
+**Default:** {{ env.default_note }}
+{%- endif %}
+{%- endfor %}
+{%- endif %}
+
 {%- if cmd.outputs %}
 
 {{ "#" | repeat(count=header_level) }}# Output Formats

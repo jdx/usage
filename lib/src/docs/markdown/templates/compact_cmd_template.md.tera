@@ -75,6 +75,14 @@
 {%- endif %}
 {%- endfor %}
 
+{%- if cmd.envs %}
+
+{{ "#" | repeat(count=header_level) }}# Environment
+{% for env in cmd.envs %}
+- **`{{ env.name }}`**{% if env.help %} — {{ env.help | escape_md }}{% endif %}{% if env.default_note %} (default: {{ env.default_note }}){% endif %}{% if env.deprecated %} — **Deprecated:** {{ env.deprecated }}{% endif %}
+{%- endfor %}
+{%- endif %}
+
 {%- if cmd.outputs %}
 
 {{ "#" | repeat(count=header_level) }}# Output Formats

@@ -60,6 +60,8 @@ pub struct SpecCommand {
     pub outputs: Vec<SpecOutput>,
     /// What its exit statuses mean, likewise folded.
     pub exit_codes: Vec<SpecExitCode>,
+    /// Environment variables the command reads directly, hidden ones left out.
+    pub envs: Vec<crate::SpecEnv>,
     pub hide: bool,
     pub help_heading: Option<String>,
     pub surface: Option<String>,
@@ -781,6 +783,7 @@ impl From<&crate::SpecCommand> for SpecCommand {
             outputs: _,
             select: _,
             exit_codes: _,
+            envs,
         } = cmd;
 
         let rendered_subcommands: IndexMap<String, SpecCommand> = subcommands
@@ -891,6 +894,7 @@ impl From<&crate::SpecCommand> for SpecCommand {
                 .map(|output| SpecOutput::from(output, cmd))
                 .collect(),
             exit_codes: cmd.exit_codes.iter().map(SpecExitCode::from).collect(),
+            envs: envs.iter().filter(|env| !env.hide).cloned().collect(),
             hide: *hide,
             help_heading: help_heading.clone(),
             surface: surface.clone(),
