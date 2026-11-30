@@ -381,9 +381,15 @@ cmd "run" help="Run" {
             .with_multi(true)
             .with_theme(crate::docs::markdown::MarkdownTheme::Compact);
         let run = ctx.render_cmd(&spec.cmd.subcommands["run"]).unwrap();
-        assert!(run.contains("- **`TOOL_HOME`** — Sessions\n\n  **Default:** Computed:"), "{run}");
+        assert!(
+            run.contains("- **`TOOL_HOME`** — Sessions\n\n  **Default:** Computed:"),
+            "{run}"
+        );
         assert!(!run.contains("```)"), "{run}");
-        for line in run.lines().filter(|line| line.trim_start().starts_with("```")) {
+        for line in run
+            .lines()
+            .filter(|line| line.trim_start().starts_with("```"))
+        {
             assert!(matches!(line.trim(), "```" | "```sh"), "{run}");
         }
     }
