@@ -366,6 +366,29 @@ cmd "run" help="Run" {
     }
 
     #[test]
+    fn test_render_markdown_cmd_env_note_on_several_lines_gets_its_own_paragraph() {
+        // A note can end in a fence too, and nothing may follow a closing fence on its line.
+        let spec: Spec = r#"
+name "ex"
+bin "ex"
+cmd "run" help="Run" {
+    env "TOOL_HOME" help="Sessions" default_note="Computed:\n\n```sh\necho ~/.tool\n```"
+}
+        "#
+        .parse()
+        .unwrap();
+        let ctx = MarkdownRenderer::new(spec.clone())
+            .with_multi(true)
+            .with_theme(crate::docs::markdown::MarkdownTheme::Compact);
+        let run = ctx.render_cmd(&spec.cmd.subcommands["run"]).unwrap();
+        assert!(run.contains("- **`TOOL_HOME`** — Sessions\n\n  **Default:** Computed:"), "{run}");
+        assert!(!run.contains("```)"), "{run}");
+        for line in run.lines().filter(|line| line.trim_start().starts_with("```")) {
+            assert!(matches!(line.trim(), "```" | "```sh"), "{run}");
+        }
+    }
+
+    #[test]
     fn test_render_markdown_cmd_outputs_and_exit_codes() {
         let spec: Spec = r#"
 name "ex"
