@@ -312,6 +312,34 @@ cmd "version" help="Show the version"
     }
 
     #[test]
+    fn test_render_markdown_cmd_env_long_help() {
+        // Long help is the fuller description, so both themes prefer it, and one given
+        // without short help still reaches the page.
+        let spec: Spec = r#"
+name "ex"
+bin "ex"
+cmd "run" help="Run" {
+    env "TOOL_HOME" long_help="Where sessions are stored"
+    env "EX_BOTH" help="Short" long_help="Longer text"
+}
+        "#
+        .parse()
+        .unwrap();
+        for theme in [
+            crate::docs::markdown::MarkdownTheme::Compact,
+            crate::docs::markdown::MarkdownTheme::Detailed,
+        ] {
+            let ctx = MarkdownRenderer::new(spec.clone())
+                .with_multi(true)
+                .with_theme(theme);
+            let run = ctx.render_cmd(&spec.cmd.subcommands["run"]).unwrap();
+            assert!(run.contains("Where sessions are stored"), "{run}");
+            assert!(run.contains("Longer text"), "{run}");
+            assert!(!run.contains("Short"), "{run}");
+        }
+    }
+
+    #[test]
     fn test_render_markdown_cmd_outputs_and_exit_codes() {
         let spec: Spec = r#"
 name "ex"
