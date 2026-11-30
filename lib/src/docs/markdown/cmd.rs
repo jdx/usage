@@ -275,6 +275,126 @@ flag "-t -f --tail --follow" help="Follow output"
     }
 
     #[test]
+    fn test_render_markdown_cmd_envs() {
+        let spec: Spec = r#"
+name "ex"
+bin "ex"
+cmd "shell" help="Open a shell" {
+    env "SHELL" help="The program to open" default_note="bash"
+    env "EX_OLD_SHELL" help="Old name" deprecated="Use SHELL"
+    env "EX_SECRET" hide=#true
+}
+cmd "version" help="Show the version"
+        "#
+        .parse()
+        .unwrap();
+        for (theme, expected) in [
+            (
+                crate::docs::markdown::MarkdownTheme::Compact,
+                "## Environment\n\n- **`SHELL`** (default: bash) — The program to open\n\
+                 - **`EX_OLD_SHELL`** — **Deprecated:** Use SHELL — Old name",
+            ),
+            (
+                crate::docs::markdown::MarkdownTheme::Detailed,
+                "## Environment\n\n### `SHELL`\n\nThe program to open\n\n**Default:** bash\n\n\
+                 ### `EX_OLD_SHELL`\n\n**Deprecated:** Use SHELL\n\nOld name",
+            ),
+        ] {
+            let ctx = MarkdownRenderer::new(spec.clone())
+                .with_multi(true)
+                .with_theme(theme);
+            let shell = ctx.render_cmd(&spec.cmd.subcommands["shell"]).unwrap();
+            assert!(shell.contains(expected), "{shell}");
+            assert!(!shell.contains("EX_SECRET"), "{shell}");
+            let version = ctx.render_cmd(&spec.cmd.subcommands["version"]).unwrap();
+            assert!(!version.contains("Environment"), "{version}");
+        }
+    }
+
+    #[test]
+    fn test_render_markdown_cmd_env_long_help() {
+        // Long help is the fuller description, so both themes prefer it, and one given
+        // without short help still reaches the page.
+        let spec: Spec = r#"
+name "ex"
+bin "ex"
+cmd "run" help="Run" {
+    env "TOOL_HOME" long_help="Where sessions are stored"
+    env "EX_BOTH" help="Short" long_help="Longer text"
+}
+        "#
+        .parse()
+        .unwrap();
+        for theme in [
+            crate::docs::markdown::MarkdownTheme::Compact,
+            crate::docs::markdown::MarkdownTheme::Detailed,
+        ] {
+            let ctx = MarkdownRenderer::new(spec.clone())
+                .with_multi(true)
+                .with_theme(theme);
+            let run = ctx.render_cmd(&spec.cmd.subcommands["run"]).unwrap();
+            assert!(run.contains("Where sessions are stored"), "{run}");
+            assert!(run.contains("Longer text"), "{run}");
+            assert!(!run.contains("Short"), "{run}");
+        }
+    }
+
+    #[test]
+    fn test_render_markdown_cmd_env_notes_stay_out_of_a_closing_fence() {
+        // Help can end in a fenced example. A note written after it would land on the
+        // closing fence's line, and the fence would no longer close.
+        let spec: Spec = r#"
+name "ex"
+bin "ex"
+cmd "run" help="Run" {
+    env "TOOL_HOME" default_note="~/.tool" deprecated="Use EX_HOME" long_help="Where sessions live:\n\n```sh\nexport TOOL_HOME=/srv\n```"
+}
+        "#
+        .parse()
+        .unwrap();
+        let ctx = MarkdownRenderer::new(spec.clone())
+            .with_multi(true)
+            .with_theme(crate::docs::markdown::MarkdownTheme::Compact);
+        let run = ctx.render_cmd(&spec.cmd.subcommands["run"]).unwrap();
+        let after_fence = run.rsplit("```").next().unwrap();
+        assert!(!after_fence.contains("default"), "{run}");
+        assert!(!after_fence.contains("Deprecated"), "{run}");
+        assert!(
+            run.contains("- **`TOOL_HOME`** (default: ~/.tool) — **Deprecated:** Use EX_HOME — "),
+            "{run}"
+        );
+    }
+
+    #[test]
+    fn test_render_markdown_cmd_env_note_on_several_lines_gets_its_own_paragraph() {
+        // A note can end in a fence too, and nothing may follow a closing fence on its line.
+        let spec: Spec = r#"
+name "ex"
+bin "ex"
+cmd "run" help="Run" {
+    env "TOOL_HOME" help="Sessions" default_note="Computed:\n\n```sh\necho ~/.tool\n```"
+}
+        "#
+        .parse()
+        .unwrap();
+        let ctx = MarkdownRenderer::new(spec.clone())
+            .with_multi(true)
+            .with_theme(crate::docs::markdown::MarkdownTheme::Compact);
+        let run = ctx.render_cmd(&spec.cmd.subcommands["run"]).unwrap();
+        assert!(
+            run.contains("- **`TOOL_HOME`** — Sessions\n\n  **Default:** Computed:"),
+            "{run}"
+        );
+        assert!(!run.contains("```)"), "{run}");
+        for line in run
+            .lines()
+            .filter(|line| line.trim_start().starts_with("```"))
+        {
+            assert!(matches!(line.trim(), "```" | "```sh"), "{run}");
+        }
+    }
+
+    #[test]
     fn test_render_markdown_cmd_outputs_and_exit_codes() {
         let spec: Spec = r#"
 name "ex"

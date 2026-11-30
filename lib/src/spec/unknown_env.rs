@@ -28,8 +28,8 @@ use crate::spec::helpers::{NodeHelper, string_entry};
 /// for it.
 ///
 /// A variable is known when any flag or argument anywhere in the command tree names it — as
-/// `env`, an `env_fallback` or a `deprecated_env` — or when a `config` property reads it, or
-/// when it is listed in `allow`. The whole tree counts, not only the command that ran: a
+/// `env`, an `env_fallback` or a `deprecated_env` — or when a command declares it with an `env`
+/// node, or when a `config` property reads it, or when it is listed in `allow`. The whole tree counts, not only the command that ran: a
 /// variable meant for `serve` is not a typo when the user runs `publish`. `allow` is for
 /// variables read outside the spec, such as by a library.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
@@ -193,8 +193,8 @@ impl From<&SpecUnknownEnv> for KdlNode {
 }
 
 /// Every environment variable `spec` reads: each flag's and argument's `env`, `env_fallback`
-/// and `deprecated_env` across the whole command tree, clauses included, and every `config`
-/// property's.
+/// and `deprecated_env` across the whole command tree, clauses included, each command's `env`
+/// nodes, and every `config` property's.
 pub fn declared_env_names(spec: &Spec) -> BTreeSet<&str> {
     let mut names = BTreeSet::new();
     collect_cmd(&spec.cmd, &mut names);
@@ -207,6 +207,8 @@ pub fn declared_env_names(spec: &Spec) -> BTreeSet<&str> {
 }
 
 fn collect_cmd<'a>(cmd: &'a SpecCommand, names: &mut BTreeSet<&'a str>) {
+    // Hidden ones too: hiding keeps a variable off the page, not out of the program.
+    names.extend(cmd.envs.iter().map(|env| env.name.as_str()));
     for flag in &cmd.flags {
         names.extend(flag.env_names());
     }
@@ -291,9 +293,11 @@ mod tests {
                 allow "EX_LIBRARY"
             }
             flag "--port <port>" env="EX_PORT" env_fallback="EX_OLD_PORT"
+            env "EX_HOME"
             cmd "serve" {
                 flag "--tls" env="EX_TLS" deprecated_env="EX_SSL"
                 arg "[dir]" env="EX_DIR"
+                env "EX_CERTS" hide=#true
             }
             config {
                 prop "jobs" env="EX_JOBS"
@@ -305,6 +309,8 @@ mod tests {
             "EX_TLS",
             "EX_SSL",
             "EX_DIR",
+            "EX_HOME",
+            "EX_CERTS",
             "EX_JOBS",
             "EX_LIBRARY",
             "HOME",

@@ -8,6 +8,7 @@ use crate::spec::builder::SpecCommandBuilder;
 use crate::spec::clause::SpecClause;
 use crate::spec::context::ParsingContext;
 use crate::spec::effect::{EFFECT_VALUES, SpecCommandEffect};
+use crate::spec::env::SpecEnv;
 use crate::spec::exit_code::SpecExitCode;
 use crate::spec::flagset::SpecUse;
 use crate::spec::group::SpecGroup;
@@ -235,6 +236,10 @@ pub struct SpecCommand {
     /// What this command's exit statuses mean.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub exit_codes: Vec<SpecExitCode>,
+    /// Environment variables this command reads directly, apart from any flag or argument's
+    /// `env`. Documentation only: usage never reads them. Not inherited by subcommands.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub envs: Vec<SpecEnv>,
     /// Custom completers for arguments
     #[serde(skip_serializing_if = "IndexMap::is_empty")]
     pub complete: IndexMap<String, SpecComplete>,
@@ -307,6 +312,7 @@ impl Default for SpecCommand {
             outputs: vec![],
             select: None,
             exit_codes: vec![],
+            envs: vec![],
             subcommand_lookup: OnceLock::new(),
             complete: IndexMap::new(),
         }
@@ -575,6 +581,7 @@ impl SpecCommand {
                 }
                 "output" => cmd.outputs.push(SpecOutput::parse(ctx, &child)?),
                 "exit_code" => cmd.exit_codes.push(SpecExitCode::parse(ctx, &child)?),
+                "env" => cmd.envs.push(SpecEnv::parse(ctx, &child)?),
                 "select" => {
                     cmd.select = Some(child.ensure_arg_len(1..=1)?.arg(0)?.ensure_string()?);
                 }
@@ -931,6 +938,7 @@ impl SpecCommand {
             outputs,
             select,
             exit_codes,
+            envs,
             hide,
             help_heading,
             surface,
@@ -1054,6 +1062,14 @@ impl SpecCommand {
         }
         if !exit_codes.is_empty() {
             self.exit_codes = exit_codes;
+        }
+        // Variables add up rather than replace: a root `env` lives on this list, so replacing
+        // it would leave only the last included file's declarations, and a name the host
+        // still reads would turn up as unknown. The incoming declaration of a name wins.
+        if !envs.is_empty() {
+            self.envs
+                .retain(|env| !envs.iter().any(|incoming| incoming.name == env.name));
+            self.envs.extend(envs);
         }
         self.hide = hide;
         if help_heading.is_some() {
@@ -1288,6 +1304,7 @@ impl From<&SpecCommand> for KdlNode {
             outputs,
             select,
             exit_codes,
+            envs,
             // Resolved while the spec was read: whatever a `use` named is among `flags`
             // by now, so emitting the request too would declare those flags twice.
             uses: _,
@@ -1520,6 +1537,10 @@ impl From<&SpecCommand> for KdlNode {
         for exit_code in exit_codes {
             let children = node.children_mut().get_or_insert_with(KdlDocument::new);
             children.nodes_mut().push(exit_code.into());
+        }
+        for env in envs {
+            let children = node.children_mut().get_or_insert_with(KdlDocument::new);
+            children.nodes_mut().push(env.into());
         }
         for complete in complete.values() {
             let children = node.children_mut().get_or_insert_with(KdlDocument::new);
@@ -1985,6 +2006,7 @@ cmd "install" help="Install a package" subcommand_required=#false {
     select "--format"
     exit_code 0 "installed"
     exit_code 1 "the package was not found"
+    env "MYCLI_CACHE" help="Where downloads are kept" default_note="~/.cache/mycli"
     cmd "from" help="Install from a source" {
         arg "<src>"
     }
@@ -2037,6 +2059,7 @@ cmd "hidden" hide=#true
             "outputs",
             "select",
             "exit_codes",
+            "envs",
         ] {
             let populated = match key {
                 // These sit on other commands in the fixture.

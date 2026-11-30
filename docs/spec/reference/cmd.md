@@ -228,6 +228,43 @@ cmd "task1" {
 the mounted command (`mycli --env prod run task1`), where they also propagate to the mount command
 itself.
 
+## Environment variables a command reads
+
+A command can read an environment variable that is not any flag's value: `shell` reads `SHELL`
+to pick the program it opens, and `run` reads `TOOL_HOME` to find files another tool writes. An
+`env` node declares it on the command that reads it:
+
+```kdl
+cmd "shell" help="Open a shell in the worktree" {
+  env "SHELL" help="The program to open" default_note="bash"
+}
+cmd "run" {
+  env "TOOL_HOME" help="Where the tool keeps its sessions" default_note="~/.tool"
+}
+```
+
+Use `flag "--x <v>" env="X"` when the variable supplies a flag's value, and a
+[`config`](./config.md) property for a setting of the whole program. An `env` node is for a
+variable that belongs to one command and has no flag. It can also sit at the top level of the
+spec, for a variable the program as a whole reads.
+
+The declaration is documentation only. Usage never reads the variable or applies the default;
+the program does. Declaring it puts the variable in the command's markdown page under
+**Environment**, in the man page, and in `usage generate json`, and it counts as declared for
+[`unknown_env`](./index.md#unknown-environment-variables). `usage lint` reports one without help
+text (`missing-env-help`) and one declared twice on a command (`duplicate-env`).
+
+| Property       | Meaning                                                                        |
+| -------------- | ------------------------------------------------------------------------------ |
+| `help`         | One-line description.                                                          |
+| `long_help`    | Longer description, used in place of `help` on the command's page.             |
+| `default_note` | What the command does when the variable is unset, as prose: `bash`.            |
+| `deprecated`   | Mark it deprecated, with a message or `#true`.                                 |
+| `hide`         | Leave it out of generated docs. It still counts as declared for `unknown_env`. |
+
+Like [`effect`](/spec/#command-effects), an `env` node is not inherited by subcommands: it says
+what this command reads.
+
 ## Unknown flags
 
 A flag-like token that names no flag becomes a word, offered to the positionals like

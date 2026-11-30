@@ -75,6 +75,26 @@
 {%- endif %}
 {%- endfor %}
 
+{%- if cmd.envs %}
+
+{{ "#" | repeat(count=header_level) }}# Environment
+{% for env in cmd.envs %}
+{#- A note on one line sits inline; one on several may end in a code fence, which nothing can
+    follow on its line, so it gets a paragraph of its own under the entry. -#}
+{%- set default_inline = env.default_note and not "\n" in env.default_note %}
+{%- set deprecated_inline = env.deprecated and not "\n" in env.deprecated %}
+- **`{{ env.name }}`**{% if default_inline %} (default: {{ env.default_note | escape_md_indented }}){% endif %}{% if deprecated_inline %} — **Deprecated:** {{ env.deprecated | escape_md_indented }}{% endif %}{% if env.help_long %} — {{ env.help_long | escape_md_indented }}{% elif env.help %} — {{ env.help | escape_md_indented }}{% endif %}
+{%- if env.default_note and not default_inline %}
+
+  **Default:** {{ env.default_note | escape_md_indented }}
+{%- endif %}
+{%- if env.deprecated and not deprecated_inline %}
+
+  **Deprecated:** {{ env.deprecated | escape_md_indented }}
+{%- endif %}
+{%- endfor %}
+{%- endif %}
+
 {%- if cmd.outputs %}
 
 {{ "#" | repeat(count=header_level) }}# Output Formats
