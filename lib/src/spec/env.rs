@@ -195,6 +195,40 @@ mod tests {
     }
 
     #[test]
+    fn an_include_adds_to_the_variables_rather_than_replacing_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let common = dir.path().join("common.usage.kdl");
+        let root = dir.path().join("ex.usage.kdl");
+        std::fs::write(
+            &common,
+            "env \"EX_CACHE\" help=\"Shared\"\nenv \"EX_HOME\" help=\"From the include\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &root,
+            "bin \"ex\"\nenv \"EX_HOME\" help=\"From the host\"\nenv \"EX_LOG\"\ninclude file=\"./common.usage.kdl\"\n",
+        )
+        .unwrap();
+
+        let spec = Spec::parse_file(&root).unwrap();
+
+        let envs: Vec<_> = spec
+            .cmd
+            .envs
+            .iter()
+            .map(|env| (env.name.as_str(), env.help.as_deref()))
+            .collect();
+        assert_eq!(
+            envs,
+            [
+                ("EX_LOG", None),
+                ("EX_CACHE", Some("Shared")),
+                ("EX_HOME", Some("From the include")),
+            ]
+        );
+    }
+
+    #[test]
     fn refuses_what_it_does_not_understand() {
         for (spec, needle) in [
             (

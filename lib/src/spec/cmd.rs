@@ -1063,8 +1063,13 @@ impl SpecCommand {
         if !exit_codes.is_empty() {
             self.exit_codes = exit_codes;
         }
+        // Variables add up rather than replace: a root `env` lives on this list, so replacing
+        // it would leave only the last included file's declarations, and a name the host
+        // still reads would turn up as unknown. The incoming declaration of a name wins.
         if !envs.is_empty() {
-            self.envs = envs;
+            self.envs
+                .retain(|env| !envs.iter().any(|incoming| incoming.name == env.name));
+            self.envs.extend(envs);
         }
         self.hide = hide;
         if help_heading.is_some() {
