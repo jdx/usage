@@ -18,6 +18,7 @@ use usage::{
     Spec, SpecArg, SpecCommand, SpecComplete, SpecDoubleDashChoices, SpecFlag, UnknownFlags,
 };
 
+use crate::cli::complete_expand::Expansion;
 use crate::cli::{complete_delegate, generate};
 
 static COMPLETER_TERA: LazyLock<tera::Tera> = LazyLock::new(|| {
@@ -993,6 +994,12 @@ impl CompleteWord {
         (complete.delegate.is_some() && !delegated_words(cx.parsed, arg).is_empty()).then_some(arg)
     }
 
+    /// The paths under `base` that continue `ctoken`.
+    ///
+    /// A leading `~` or `$VAR` is read as the shell would read it, and the typed spelling
+    /// kept on each candidate. The shell has already removed any quoting, so a file really
+    /// named that way looks the same here: it is what answers when the expansion finds
+    /// nothing.
     fn complete_path(
         &self,
         base: &Path,
@@ -1001,58 +1008,24 @@ impl CompleteWord {
     ) -> Vec<String> {
         trace!("complete_path: {ctoken}");
         let separator = rendered_separator(ctoken);
-        let path = PathBuf::from(ctoken);
-        let exact = if path.is_absolute() {
-            path.clone()
-        } else {
-            base.join(&path)
-        };
-        // A slash means "show this directory's children" only after the directory itself is
-        // exact. For an abbreviated segment (`tar/` or `target/de/`), Path still exposes the
-        // final non-empty component as `file_name`; keep completing that component first.
-        let trailing_separator = (ctoken.ends_with(std::path::MAIN_SEPARATOR)
-            || (cfg!(windows) && ctoken.ends_with('/')))
-            && exact.is_dir();
-        let (parent, prefix) = if trailing_separator {
-            (path.as_path(), "")
-        } else {
-            (
-                path.parent().unwrap_or_else(|| Path::new("")),
-                path.file_name()
-                    .unwrap_or_default()
-                    .to_str()
-                    .unwrap_or_default(),
-            )
-        };
-
-        resolve_path_dirs(base, parent)
-            .into_iter()
-            .flat_map(|dir| std::fs::read_dir(dir).ok().into_iter().flatten())
-            .filter_map(Result::ok)
-            .filter(|de| {
-                let name = de.file_name();
-                let name = name.to_string_lossy();
-                !name.starts_with('.') && name.starts_with(prefix)
-            })
-            .filter(|de| filter(&de.path()))
-            .map(|de| {
-                let p = de.path();
-                let is_dir = de
-                    .file_type()
-                    .map(|ft| ft.is_dir())
-                    .unwrap_or_else(|_| p.is_dir());
-                let mut s = p
-                    .strip_prefix(base)
-                    .unwrap_or(&p)
-                    .to_string_lossy()
-                    .replace(std::path::MAIN_SEPARATOR, separator);
-                if is_dir {
-                    s.push_str(separator);
-                }
-                s
-            })
-            .sorted()
-            .collect()
+        if let Some(expansion) = Expansion::of(ctoken) {
+            let dir = base.join(&expansion.dir);
+            let found = if expansion.prefix.ends_with(std::path::is_separator) {
+                search_path(&dir, expansion.rest, separator, &filter)
+                    .into_iter()
+                    .map(|found| format!("{}{found}", expansion.prefix))
+                    .collect()
+            } else if dir.is_dir() && filter(&dir) {
+                // A lone `~` or `~user`: finish it as the directory it names.
+                vec![format!("{}{separator}", expansion.prefix)]
+            } else {
+                vec![]
+            };
+            if !found.is_empty() {
+                return found;
+            }
+        }
+        search_path(base, ctoken, separator, &filter)
     }
 
     fn complete_commands(&self, ctoken: &str) -> Vec<(String, String)> {
@@ -1092,6 +1065,9 @@ impl usage_rs::Run for CompleteWord {
     fn run(self) -> Self::Output {
         let spec = generate::file_or_spec(&self.file, &self.spec)?;
         let choices = self.complete_word(&spec)?;
+        let cword = self.cword.unwrap_or(self.words.len().max(1) - 1);
+        let ctoken = self.words.get(cword).map_or("", String::as_str);
+        let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let shell = self.shell.as_ref();
         let any_descriptions = choices.iter().any(|(_, d)| !d.is_empty());
         for (c, description) in choices {
@@ -1120,7 +1096,7 @@ impl usage_rs::Run for CompleteWord {
                     // column 3 as the inserted match. Keeping these as three
                     // distinct fields avoids the `\:`-escaping acrobatics
                     // that `_describe`'s `value:description` format required.
-                    let insert = zsh_shell_quote(&c);
+                    let insert = zsh_insert(&c, ctoken, &cwd);
                     println!("{c}\t{description}\t{insert}")
                 }
                 _ => {
@@ -1154,6 +1130,75 @@ fn rendered_separator(ctoken: &str) -> &'static str {
     }
 }
 
+/// The paths under `base` that continue `typed`, read literally.
+fn search_path(
+    base: &Path,
+    typed: &str,
+    separator: &str,
+    filter: &impl Fn(&Path) -> bool,
+) -> Vec<String> {
+    // Split as text: `Path` drops a trailing `.`, which here is the start of a hidden name.
+    let (mut parent, mut prefix) = split_last_segment(typed);
+    // A slash means "show this directory's children" only after the directory itself is
+    // exact. For an abbreviated segment (`tar/` or `target/de/`), keep completing that
+    // segment first.
+    if prefix.is_empty() && !parent.is_empty() && !base.join(parent).is_dir() {
+        (parent, prefix) = split_last_segment(parent.trim_end_matches(std::path::is_separator));
+    }
+    let exact = base.join(parent).is_dir();
+    let dirs = if exact {
+        vec![base.join(parent)]
+    } else {
+        resolve_path_dirs(base, Path::new(parent))
+    };
+    // `read_dir` never lists `..`, so a word ending in it is finished here.
+    let up = (exact && prefix == ".." && filter(&base.join(typed)))
+        .then(|| format!("{typed}{separator}").replace(std::path::MAIN_SEPARATOR, separator));
+
+    dirs.into_iter()
+        .flat_map(|dir| std::fs::read_dir(dir).ok().into_iter().flatten())
+        .filter_map(Result::ok)
+        .filter(|de| name_continues(&de.file_name().to_string_lossy(), prefix))
+        .filter(|de| filter(&de.path()))
+        .map(|de| {
+            let p = de.path();
+            let is_dir = de
+                .file_type()
+                .map(|ft| ft.is_dir())
+                .unwrap_or_else(|_| p.is_dir());
+            // An exact parent is kept as typed (`./`, `../`), so the candidate still
+            // starts with the word it completes.
+            let s = if exact {
+                format!("{parent}{}", de.file_name().to_string_lossy())
+            } else {
+                p.strip_prefix(base)
+                    .unwrap_or(&p)
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            let mut s = s.replace(std::path::MAIN_SEPARATOR, separator);
+            if is_dir {
+                s.push_str(separator);
+            }
+            s
+        })
+        .chain(up)
+        .sorted()
+        .collect()
+}
+
+/// `a/b/c` as (`a/b/`, `c`).
+fn split_last_segment(typed: &str) -> (&str, &str) {
+    let start = typed.rfind(std::path::is_separator).map_or(0, |at| at + 1);
+    typed.split_at(start)
+}
+
+/// Whether the entry `name` continues the typed segment `prefix`. Hidden names are offered
+/// only once the segment starts with a dot.
+fn name_continues(name: &str, prefix: &str) -> bool {
+    name.starts_with(prefix) && (prefix.starts_with('.') || !name.starts_with('.'))
+}
+
 /// Existing directories described by a possibly abbreviated path.
 ///
 /// Exact parents keep the old single-directory fast path. When one does not exist, resolve its
@@ -1182,7 +1227,7 @@ fn resolve_path_dirs(base: &Path, path: &Path) -> Vec<PathBuf> {
                 && entry
                     .file_name()
                     .to_str()
-                    .is_some_and(|name| !name.starts_with('.') && name.starts_with(prefix))
+                    .is_some_and(|name| name_continues(name, prefix))
         })
         .map(|entry| entry.path())
         .collect()
@@ -1286,6 +1331,38 @@ fn is_executable(path: &Path) -> bool {
                 .split(';')
                 .any(|candidate| candidate.eq_ignore_ascii_case(&extension))
         })
+}
+
+/// What zsh inserts for a candidate: quoted, except for a `~` or `$VAR` prefix that was
+/// typed and leads to a real path, which quotes would stop the shell from expanding.
+fn zsh_insert(candidate: &str, ctoken: &str, cwd: &Path) -> String {
+    expandable_prefix_len(candidate, ctoken, cwd).map_or_else(
+        || zsh_shell_quote(candidate),
+        |len| {
+            let (prefix, rest) = candidate.split_at(len);
+            if rest.is_empty() {
+                prefix.to_string()
+            } else {
+                format!("{prefix}{}", zsh_shell_quote(rest))
+            }
+        },
+    )
+}
+
+/// How much of `candidate` to leave unquoted for the sake of expansion.
+fn expandable_prefix_len(candidate: &str, ctoken: &str, cwd: &Path) -> Option<usize> {
+    // What comes before the prefix is a sigil or `--flag=`, if anything.
+    let start = ctoken.find(['~', '$'])?;
+    let before = &ctoken[..start];
+    if !(before.is_empty() || zsh_shell_quote(before) == before) {
+        return None;
+    }
+    let expansion = Expansion::of(candidate.strip_prefix(before)?)?;
+    cwd.join(&expansion.dir)
+        .join(expansion.rest)
+        .symlink_metadata()
+        .is_ok()
+        .then(|| start + expansion.prefix.len())
 }
 
 /// Wrap a completion value in single quotes if any character would otherwise

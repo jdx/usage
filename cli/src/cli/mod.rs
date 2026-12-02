@@ -5,6 +5,7 @@ use usage::miette::Result;
 use usage_rs::{Cli as DeriveCli, Subcommands};
 
 mod complete_delegate;
+mod complete_expand;
 pub mod complete_word;
 mod diff;
 mod exec;

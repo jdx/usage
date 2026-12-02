@@ -34,7 +34,7 @@ _usage_default_complete() {
                   values+=("${parts[1]}")
                   descs+=("${parts[2]}")
                   inserts+=("${parts[3]}")
-                  [[ "${parts[3]}" == "'"* ]] && needs_menu=1
+                  [[ "${parts[3]}" == *"'"* ]] && needs_menu=1
                 done < <(
                   { _usage_err="$(command usage complete-word --shell zsh -f "$cmdpath" --cword=$((CURRENT - 1)) -- "${(Q)words[@]}" 2>&1 >&3 3>&-)"; } 3>&1
                   (( $? )) || _usage_err=

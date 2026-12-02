@@ -1484,3 +1484,106 @@ fn complete_word_offers_no_files_when_no_positional_is_left() {
     assert_cmd("no-positional-left.usage.kdl", &["--", "setup", "C"]).stdout("");
     assert_cmd("no-positional-left.usage.kdl", &["--", "setup", "--", ""]).stdout("");
 }
+
+/// `home/{bin/, My Docs/, .config/}` and `work/{.hidden, visible, .hdir/inner}`.
+fn path_fixture(name: &str) -> std::path::PathBuf {
+    let dir = env::temp_dir().join(format!("usage-paths-{name}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    for sub in ["home/bin", "home/My Docs", "home/.config", "work/.hdir"] {
+        fs::create_dir_all(dir.join(sub)).unwrap();
+    }
+    for file in ["work/.hidden", "work/visible", "work/.hdir/inner"] {
+        fs::write(dir.join(file), "").unwrap();
+    }
+    dir
+}
+
+fn complete_in(dir: &std::path::Path, shell: &str, word: &str) -> Command {
+    let mut cmd = Command::new(cargo::cargo_bin!("usage"));
+    cmd.current_dir(dir.join("work"))
+        .env("HOME", dir.join("home"))
+        .env("USERPROFILE", dir.join("home"))
+        .env("PROJ", dir.join("home"))
+        .env_remove("NOPE")
+        .args(["cw", "--shell", shell, "-s", r#"arg "[file]""#])
+        .args(["--", "mycli", word]);
+    cmd
+}
+
+#[test]
+fn path_completion_keeps_a_typed_home_or_variable_prefix() {
+    let dir = path_fixture("expand");
+    for (word, expected) in [
+        ("~", "~/\n"),
+        ("~/bi", "~/bin/\n"),
+        ("~/My", "~/My Docs/\n"),
+        ("~//bi", "~//bin/\n"),
+        ("~/.con", "~/.config/\n"),
+        ("~/", "~/My Docs/\n~/bin/\n"),
+        ("$HOME/bi", "$HOME/bin/\n"),
+        ("${HOME}/bi", "${HOME}/bin/\n"),
+        ("$PROJ/b", "$PROJ/bin/\n"),
+        ("$NOPE/b", ""),
+    ] {
+        complete_in(&dir, "bash", word)
+            .assert()
+            .success()
+            .stdout(expected);
+    }
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn path_completion_offers_hidden_names_once_a_dot_is_typed() {
+    let dir = path_fixture("hidden");
+    for (word, expected) in [
+        ("", "visible\n"),
+        (".", ".hdir/\n.hidden\n"),
+        (".hid", ".hidden\n"),
+        ("./.hid", "./.hidden\n"),
+        ("./", "./visible\n"),
+        (".hdir/", ".hdir/inner\n"),
+        (".hdir/.", ""),
+        (".hd/in", ".hdir/inner\n"),
+        ("hd/in", ""),
+        ("..", "../\n"),
+        (".hdir/..", ".hdir/../\n"),
+    ] {
+        complete_in(&dir, "bash", word)
+            .assert()
+            .success()
+            .stdout(expected);
+    }
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The shell removes quoting before calling, so a file really named with a `$` is
+/// indistinguishable from a variable, and answers when the variable finds nothing.
+#[test]
+fn path_completion_falls_back_to_a_file_literally_named_like_a_variable() {
+    let dir = path_fixture("literal");
+    fs::create_dir_all(dir.join("work/$PROJ")).unwrap();
+    fs::write(dir.join("work/$PROJ/zed"), "").unwrap();
+    complete_in(&dir, "zsh", "$PROJ/ze")
+        .assert()
+        .success()
+        .stdout("$PROJ/zed\t\t'$PROJ/zed'\n");
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn zsh_leaves_an_expanding_prefix_unquoted() {
+    let dir = path_fixture("zsh");
+    for (word, expected) in [
+        ("~/bi", "~/bin/\t\t~/bin/\n"),
+        ("~/My", "~/My Docs/\t\t~/'My Docs/'\n"),
+        ("${PROJ}/My", "${PROJ}/My Docs/\t\t${PROJ}/'My Docs/'\n"),
+    ] {
+        complete_in(&dir, "zsh", word)
+            .assert()
+            .success()
+            .stdout(expected);
+    }
+    fs::remove_dir_all(&dir).unwrap();
+}
