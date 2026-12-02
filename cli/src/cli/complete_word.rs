@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::env;
 use std::ffi::OsString;
 use std::fmt::Debug;
@@ -405,14 +405,33 @@ impl CompleteWord {
                 // root_file_fallback`. The `double_dash="required"` rule does apply,
                 // which is why this goes through the helper at all.
                 if let Some(arg) = first_active_arg(default_cmd) {
+                    // A record of its own: it is keyed by candidate text, and the default
+                    // command may spell as a path what the root declares literally.
+                    let default_expandable = Expandable::default();
+                    let default_cx = Ctx {
+                        expandable: &default_expandable,
+                        ..cx
+                    };
                     let (found, _) = self.complete_positional(
-                        &cx,
+                        &default_cx,
                         default_cmd,
                         arg,
                         &ctoken,
                         parsed.double_dash_seen,
                     )?;
-                    choices.extend(found);
+                    // The root's answer wins a candidate both give, quoting included.
+                    let default_expandable = default_expandable.into_inner();
+                    let offered: HashSet<String> =
+                        choices.iter().map(|(text, _)| text.clone()).collect();
+                    for (text, description) in found {
+                        if offered.contains(&text) {
+                            continue;
+                        }
+                        if let Some(len) = default_expandable.get(&text) {
+                            expandable.borrow_mut().insert(text.clone(), *len);
+                        }
+                        choices.push((text, description));
+                    }
                 }
             }
             // A command with no positional left to fill and no subcommands accepts nothing

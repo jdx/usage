@@ -1624,3 +1624,30 @@ fn zsh_quotes_text_that_merely_looks_expandable() {
     }
     fs::remove_dir_all(&dir).unwrap();
 }
+
+/// The default command's candidates join the root's, and the same text can be a declared
+/// choice in one and a looked-up path in the other.
+#[cfg(unix)]
+#[test]
+fn zsh_keeps_the_root_quoting_when_the_default_command_repeats_a_candidate() {
+    let dir = path_fixture("collision");
+    let choice = r#"{ choices "$PROJ/bin/" }"#;
+    for (root, default, expected) in [
+        (choice, "", "$PROJ/bin/\t\t'$PROJ/bin/'\n"),
+        ("", choice, "$PROJ/bin/\t\t$PROJ/bin/\n"),
+    ] {
+        let spec = format!(
+            "default_subcommand \"run\"\narg \"[file]\" {root}\ncmd \"run\" {{\n arg \"[file]\" {default}\n}}"
+        );
+        Command::new(cargo::cargo_bin!("usage"))
+            .current_dir(dir.join("work"))
+            .env("PROJ", dir.join("home"))
+            .args([
+                "cw", "--shell", "zsh", "-s", &spec, "--", "mycli", "$PROJ/b",
+            ])
+            .assert()
+            .success()
+            .stdout(expected);
+    }
+    fs::remove_dir_all(&dir).unwrap();
+}
