@@ -317,6 +317,7 @@ impl CompleteWord {
                         .collect();
                     used_file_fallback = true;
                 }
+                drop_tilde_paths(&mut found, expandable);
                 Self::attach_long_value_candidates(&mut found, form);
                 shift_expandable(expandable, &format!("{form}="));
                 found
@@ -367,11 +368,7 @@ impl CompleteWord {
                 expandable,
             };
             let (mut found, closed) = self.complete_arg(&sigil_cx, owner, arg, prefix)?;
-            // No shell expands a `~` behind a sigil, so the command would not get the path
-            // that was looked up. A variable expands anywhere in a word.
-            found.retain(|(candidate, _)| {
-                !(candidate.starts_with('~') && expandable.borrow().contains_key(candidate))
-            });
+            drop_tilde_paths(&mut found, expandable);
             for (candidate, _) in &mut found {
                 candidate.insert_str(0, sigil);
             }
@@ -1414,6 +1411,17 @@ fn zsh_insert(candidate: &str, expandable: Option<usize>) -> String {
     } else {
         format!("{prefix}{}", zsh_shell_quote(rest))
     }
+}
+
+/// Drops the paths looked up through a `~`, for a value that will not start its word: behind
+/// `--flag=` or a sigil the shell leaves the `~` alone (zsh expands it after `=` only with
+/// `MAGIC_EQUAL_SUBST`), so the command would not get the path that was found. A variable
+/// expands anywhere in a word.
+fn drop_tilde_paths(found: &mut Vec<(String, String)>, expandable: &Expandable) {
+    let expandable = expandable.borrow();
+    found.retain(|(candidate, _)| {
+        !(candidate.starts_with('~') && expandable.contains_key(candidate))
+    });
 }
 
 /// Follow candidates that were given a sigil or `--flag=` in front.

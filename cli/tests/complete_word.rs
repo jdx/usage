@@ -1669,18 +1669,27 @@ fn path_completion_splits_a_drive_relative_word_after_the_drive() {
     fs::remove_dir_all(&dir).unwrap();
 }
 
-/// A shell expands a variable behind a sigil, but never a `~`.
+/// A shell expands a variable in the middle of a word, but not a `~` behind a sigil or,
+/// by default, behind `--flag=`.
 #[test]
-fn path_completion_behind_a_sigil_expands_variables_but_not_tildes() {
-    let dir = path_fixture("sigil");
-    for (word, expected) in [("@~/bi", ""), ("@~", ""), ("@$PROJ/bi", "@$PROJ/bin/\n")] {
+fn path_completion_inside_a_word_expands_variables_but_not_tildes() {
+    let dir = path_fixture("inside");
+    let sigil = r#"arg "[file]" sigil="@""#;
+    let flag = r#"flag "--out <file>""#;
+    for (spec, word, expected) in [
+        (sigil, "@~/bi", ""),
+        (sigil, "@~", ""),
+        (sigil, "@$PROJ/bi", "@$PROJ/bin/\n"),
+        (flag, "--out=~/bi", ""),
+        (flag, "--out=~", ""),
+        (flag, "--out=$PROJ/bi", "--out=$PROJ/bin/\n"),
+    ] {
         Command::new(cargo::cargo_bin!("usage"))
             .current_dir(dir.join("work"))
             .env("HOME", dir.join("home"))
             .env("USERPROFILE", dir.join("home"))
             .env("PROJ", dir.join("home"))
-            .args(["cw", "--shell", "bash", "-s", r#"arg "[file]" sigil="@""#])
-            .args(["--", "mycli", word])
+            .args(["cw", "--shell", "bash", "-s", spec, "--", "mycli", word])
             .assert()
             .success()
             .stdout(expected);
