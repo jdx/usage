@@ -367,6 +367,11 @@ impl CompleteWord {
                 expandable,
             };
             let (mut found, closed) = self.complete_arg(&sigil_cx, owner, arg, prefix)?;
+            // No shell expands a `~` behind a sigil, so the command would not get the path
+            // that was looked up. A variable expands anywhere in a word.
+            found.retain(|(candidate, _)| {
+                !(candidate.starts_with('~') && expandable.borrow().contains_key(candidate))
+            });
             for (candidate, _) in &mut found {
                 candidate.insert_str(0, sigil);
             }

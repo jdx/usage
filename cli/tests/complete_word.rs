@@ -1668,3 +1668,22 @@ fn path_completion_splits_a_drive_relative_word_after_the_drive() {
         .stdout(format!("{drive}visible\n"));
     fs::remove_dir_all(&dir).unwrap();
 }
+
+/// A shell expands a variable behind a sigil, but never a `~`.
+#[test]
+fn path_completion_behind_a_sigil_expands_variables_but_not_tildes() {
+    let dir = path_fixture("sigil");
+    for (word, expected) in [("@~/bi", ""), ("@~", ""), ("@$PROJ/bi", "@$PROJ/bin/\n")] {
+        Command::new(cargo::cargo_bin!("usage"))
+            .current_dir(dir.join("work"))
+            .env("HOME", dir.join("home"))
+            .env("USERPROFILE", dir.join("home"))
+            .env("PROJ", dir.join("home"))
+            .args(["cw", "--shell", "bash", "-s", r#"arg "[file]" sigil="@""#])
+            .args(["--", "mycli", word])
+            .assert()
+            .success()
+            .stdout(expected);
+    }
+    fs::remove_dir_all(&dir).unwrap();
+}
