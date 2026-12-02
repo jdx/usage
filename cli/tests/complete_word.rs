@@ -1548,6 +1548,7 @@ fn path_completion_offers_hidden_names_once_a_dot_is_typed() {
         ("hd/in", ""),
         ("..", "../\n"),
         (".hdir/..", ".hdir/../\n"),
+        (".hd/..", ".hdir/../\n"),
     ] {
         complete_in(&dir, "bash", word)
             .assert()
@@ -1581,6 +1582,42 @@ fn zsh_leaves_an_expanding_prefix_unquoted() {
         ("${PROJ}/My", "${PROJ}/My Docs/\t\t${PROJ}/'My Docs/'\n"),
     ] {
         complete_in(&dir, "zsh", word)
+            .assert()
+            .success()
+            .stdout(expected);
+    }
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Only a looked-up path is left for the shell to expand. The same spelling from anywhere
+/// else is text.
+#[cfg(unix)]
+#[test]
+fn zsh_quotes_text_that_merely_looks_expandable() {
+    let dir = path_fixture("text");
+    fs::create_dir_all(dir.join("work/foo$PROJ/bin")).unwrap();
+    complete_in(&dir, "zsh", "foo$PROJ/bi")
+        .assert()
+        .success()
+        .stdout("foo$PROJ/bin/\t\t'foo$PROJ/bin/'\n");
+    for (spec, word, expected) in [
+        (
+            r#"arg "<value>" { choices "$PROJ/bin" }"#,
+            "$PROJ/b",
+            "$PROJ/bin\t\t'$PROJ/bin'\n",
+        ),
+        (r#"arg "<value>" { choices "~" }"#, "~", "~\t\t'~'\n"),
+        (
+            r#"flag "--out <file>""#,
+            "--out=$PROJ/My",
+            "--out=$PROJ/My Docs/\t\t--out=$PROJ/'My Docs/'\n",
+        ),
+    ] {
+        let mut cmd = Command::new(cargo::cargo_bin!("usage"));
+        cmd.current_dir(dir.join("work"))
+            .env("HOME", dir.join("home"))
+            .env("PROJ", dir.join("home"))
+            .args(["cw", "--shell", "zsh", "-s", spec, "--", "mycli", word])
             .assert()
             .success()
             .stdout(expected);

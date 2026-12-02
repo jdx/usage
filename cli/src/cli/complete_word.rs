@@ -1,5 +1,7 @@
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
+use std::ffi::OsString;
 use std::fmt::Debug;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -115,6 +117,13 @@ pub struct CandidateAnswer {
     pub files: bool,
 }
 
+/// The path candidates that start with a `~` or `$VAR` the shell still has to expand, each
+/// with the length of what has to stay unquoted for it to.
+///
+/// Recorded where the path is looked up: a declared choice or a completer's output spelled
+/// the same way is text, and is inserted as text.
+type Expandable = RefCell<BTreeMap<String, usize>>;
+
 /// Complete a partial command line while preserving path-fallback metadata.
 pub fn answer(
     spec: &Spec,
@@ -129,15 +138,15 @@ pub fn answer(
         cword: Some(cword),
         shell: shell.to_string(),
     }
-    .complete_word_answer(spec)
+    .complete_word_answer(spec, &Expandable::default())
 }
 
 impl CompleteWord {
-    pub fn complete_word(&self, spec: &Spec) -> usage::miette::Result<Vec<(String, String)>> {
-        Ok(self.complete_word_answer(spec)?.candidates)
-    }
-
-    fn complete_word_answer(&self, spec: &Spec) -> usage::miette::Result<CandidateAnswer> {
+    fn complete_word_answer(
+        &self,
+        spec: &Spec,
+        expandable: &Expandable,
+    ) -> usage::miette::Result<CandidateAnswer> {
         let cword = self.cword.unwrap_or(self.words.len().max(1) - 1);
         let ctoken = self.words.get(cword).cloned().unwrap_or_default();
         let words: Vec<_> = self.words.iter().take(cword).cloned().collect();
@@ -193,6 +202,7 @@ impl CompleteWord {
             spec,
             parsed: &parsed,
             after_restart_token,
+            expandable,
         };
         let mut has_explicit_choices = false;
         // Not `available_flags`: inside a mounted command, the mounting CLI's flags stay
@@ -293,6 +303,7 @@ impl CompleteWord {
                     spec: cx.spec,
                     parsed: cx.parsed,
                     after_restart_token: cx.after_restart_token,
+                    expandable,
                 };
                 let (mut found, closed) =
                     self.complete_arg(&attached_cx, &parsed.cmd, arg, prefix)?;
@@ -300,13 +311,14 @@ impl CompleteWord {
                 if found.is_empty() && !has_explicit_choices {
                     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
                     found = self
-                        .complete_path(&cwd, prefix, |_| true)
+                        .complete_path(&cwd, prefix, expandable, |_| true)
                         .into_iter()
                         .map(|name| (name, String::new()))
                         .collect();
                     used_file_fallback = true;
                 }
                 Self::attach_long_value_candidates(&mut found, form);
+                shift_expandable(expandable, &format!("{form}="));
                 found
             } else {
                 self.complete_long_flag_names(&flags, &ctoken)
@@ -352,11 +364,13 @@ impl CompleteWord {
                 spec: cx.spec,
                 parsed: cx.parsed,
                 after_restart_token: cx.after_restart_token,
+                expandable,
             };
             let (mut found, closed) = self.complete_arg(&sigil_cx, owner, arg, prefix)?;
             for (candidate, _) in &mut found {
                 candidate.insert_str(0, sigil);
             }
+            shift_expandable(expandable, sigil);
             has_explicit_choices = closed || arg.choices.is_some() || found.is_empty();
             found
         } else {
@@ -434,7 +448,7 @@ impl CompleteWord {
             || (choices.is_empty() && !looks_like_a_flag && !has_explicit_choices);
         if files && choices.is_empty() {
             let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-            let files = self.complete_path(&cwd, &ctoken, |_| true);
+            let files = self.complete_path(&cwd, &ctoken, expandable, |_| true);
             choices = files.into_iter().map(|n| (n, String::new())).collect();
         }
         trace!("choices: {}", choices.iter().map(|(c, _)| c).join(", "));
@@ -613,7 +627,7 @@ impl CompleteWord {
                 .collect::<Vec<_>>();
             if !extensions.is_empty() {
                 let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-                let paths = self.complete_path(&cwd, ctoken, |path| {
+                let paths = self.complete_path(&cwd, ctoken, cx.expandable, |path| {
                     path.is_dir()
                         || path
                             .file_name()
@@ -642,14 +656,16 @@ impl CompleteWord {
             "executable" => {
                 let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
                 return (
-                    self.complete_path(&cwd, ctoken, |path| path.is_dir() || is_executable(path))
-                        .into_iter()
-                        .map(|value| (value, String::new()))
-                        .collect(),
+                    self.complete_path(&cwd, ctoken, cx.expandable, |path| {
+                        path.is_dir() || is_executable(path)
+                    })
+                    .into_iter()
+                    .map(|value| (value, String::new()))
+                    .collect(),
                     true,
                 );
             }
-            "command" => return (self.complete_commands(ctoken), true),
+            "command" => return (self.complete_commands(ctoken, cx.expandable), true),
             "username" => return (complete_usernames(ctoken), true),
             "hostname" => return (complete_hostnames(ctoken), true),
             "none" | "url" | "email" => return (vec![], true),
@@ -667,14 +683,14 @@ impl CompleteWord {
                         .any(|bound| bound.as_ref() == next.as_ref())
                 });
                 if cx.after_restart_token || !command_was_bound {
-                    return (self.complete_commands(ctoken), true);
+                    return (self.complete_commands(ctoken, cx.expandable), true);
                 }
             }
             _ => {}
         }
         let names = match (type_, env::current_dir()) {
-            ("path" | "file", Ok(cwd)) => self.complete_path(&cwd, ctoken, |_| true),
-            ("dir", Ok(cwd)) => self.complete_path(&cwd, ctoken, |p| p.is_dir()),
+            ("path" | "file", Ok(cwd)) => self.complete_path(&cwd, ctoken, cx.expandable, |_| true),
+            ("dir", Ok(cwd)) => self.complete_path(&cwd, ctoken, cx.expandable, |p| p.is_dir()),
             // ("file", Ok(cwd)) => self.complete_path(&cwd, ctoken, |p| p.is_file()),
             _ => vec![],
         };
@@ -1004,6 +1020,7 @@ impl CompleteWord {
         &self,
         base: &Path,
         ctoken: &str,
+        expandable: &Expandable,
         filter: impl Fn(&Path) -> bool,
     ) -> Vec<String> {
         trace!("complete_path: {ctoken}");
@@ -1022,17 +1039,31 @@ impl CompleteWord {
                 vec![]
             };
             if !found.is_empty() {
+                let whole = !expansion.prefix.ends_with(std::path::is_separator);
+                expandable
+                    .borrow_mut()
+                    .extend(found.iter().map(|path: &String| {
+                        // A lone `~` gains its separator, which belongs to the prefix.
+                        let len = if whole {
+                            path.len()
+                        } else {
+                            expansion.prefix.len()
+                        };
+                        (path.clone(), len)
+                    }));
                 return found;
             }
         }
         search_path(base, ctoken, separator, &filter)
     }
 
-    fn complete_commands(&self, ctoken: &str) -> Vec<(String, String)> {
+    fn complete_commands(&self, ctoken: &str, expandable: &Expandable) -> Vec<(String, String)> {
         if ctoken.contains(std::path::MAIN_SEPARATOR) || (cfg!(windows) && ctoken.contains('/')) {
             let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
             return self
-                .complete_path(&cwd, ctoken, |path| path.is_dir() || is_executable(path))
+                .complete_path(&cwd, ctoken, expandable, |path| {
+                    path.is_dir() || is_executable(path)
+                })
                 .into_iter()
                 .map(|value| (value, String::new()))
                 .collect();
@@ -1064,10 +1095,9 @@ impl usage_rs::Run for CompleteWord {
 
     fn run(self) -> Self::Output {
         let spec = generate::file_or_spec(&self.file, &self.spec)?;
-        let choices = self.complete_word(&spec)?;
-        let cword = self.cword.unwrap_or(self.words.len().max(1) - 1);
-        let ctoken = self.words.get(cword).map_or("", String::as_str);
-        let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let expandable = Expandable::default();
+        let choices = self.complete_word_answer(&spec, &expandable)?.candidates;
+        let expandable = expandable.into_inner();
         let shell = self.shell.as_ref();
         let any_descriptions = choices.iter().any(|(_, d)| !d.is_empty());
         for (c, description) in choices {
@@ -1096,7 +1126,7 @@ impl usage_rs::Run for CompleteWord {
                     // column 3 as the inserted match. Keeping these as three
                     // distinct fields avoids the `\:`-escaping acrobatics
                     // that `_describe`'s `value:description` format required.
-                    let insert = zsh_insert(&c, ctoken, &cwd);
+                    let insert = zsh_insert(&c, expandable.get(&c).copied());
                     println!("{c}\t{description}\t{insert}")
                 }
                 _ => {
@@ -1151,28 +1181,35 @@ fn search_path(
     } else {
         resolve_path_dirs(base, Path::new(parent))
     };
-    // `read_dir` never lists `..`, so a word ending in it is finished here.
-    let up = (exact && prefix == ".." && filter(&base.join(typed)))
-        .then(|| format!("{typed}{separator}").replace(std::path::MAIN_SEPARATOR, separator));
-
     dirs.into_iter()
-        .flat_map(|dir| std::fs::read_dir(dir).ok().into_iter().flatten())
-        .filter_map(Result::ok)
-        .filter(|de| name_continues(&de.file_name().to_string_lossy(), prefix))
-        .filter(|de| filter(&de.path()))
-        .map(|de| {
-            let p = de.path();
-            let is_dir = de
-                .file_type()
-                .map(|ft| ft.is_dir())
-                .unwrap_or_else(|_| p.is_dir());
+        .flat_map(|dir| {
+            // `read_dir` never lists `..`, so a segment spelling it out is offered here.
+            let up = (prefix == "..").then(|| (OsString::from(".."), dir.join(".."), true));
+            std::fs::read_dir(dir)
+                .ok()
+                .into_iter()
+                .flatten()
+                .filter_map(Result::ok)
+                .map(|de| {
+                    let p = de.path();
+                    let is_dir = de
+                        .file_type()
+                        .map(|ft| ft.is_dir())
+                        .unwrap_or_else(|_| p.is_dir());
+                    (de.file_name(), p, is_dir)
+                })
+                .chain(up)
+        })
+        .filter(|(name, _, _)| name_continues(&name.to_string_lossy(), prefix))
+        .filter(|(_, path, _)| filter(path))
+        .map(|(name, path, is_dir)| {
             // An exact parent is kept as typed (`./`, `../`), so the candidate still
             // starts with the word it completes.
             let s = if exact {
-                format!("{parent}{}", de.file_name().to_string_lossy())
+                format!("{parent}{}", name.to_string_lossy())
             } else {
-                p.strip_prefix(base)
-                    .unwrap_or(&p)
+                path.strip_prefix(base)
+                    .unwrap_or(&path)
                     .to_string_lossy()
                     .into_owned()
             };
@@ -1182,7 +1219,6 @@ fn search_path(
             }
             s
         })
-        .chain(up)
         .sorted()
         .collect()
 }
@@ -1333,36 +1369,31 @@ fn is_executable(path: &Path) -> bool {
         })
 }
 
-/// What zsh inserts for a candidate: quoted, except for a `~` or `$VAR` prefix that was
-/// typed and leads to a real path, which quotes would stop the shell from expanding.
-fn zsh_insert(candidate: &str, ctoken: &str, cwd: &Path) -> String {
-    expandable_prefix_len(candidate, ctoken, cwd).map_or_else(
-        || zsh_shell_quote(candidate),
-        |len| {
-            let (prefix, rest) = candidate.split_at(len);
-            if rest.is_empty() {
-                prefix.to_string()
-            } else {
-                format!("{prefix}{}", zsh_shell_quote(rest))
-            }
-        },
-    )
+/// What zsh inserts for a candidate: quoted, except for the first `expandable` bytes, a `~`
+/// or `$VAR` prefix that quotes would stop the shell from expanding.
+fn zsh_insert(candidate: &str, expandable: Option<usize>) -> String {
+    let Some((prefix, rest)) = expandable.and_then(|len| candidate.split_at_checked(len)) else {
+        return zsh_shell_quote(candidate);
+    };
+    if rest.is_empty() {
+        prefix.to_string()
+    } else {
+        format!("{prefix}{}", zsh_shell_quote(rest))
+    }
 }
 
-/// How much of `candidate` to leave unquoted for the sake of expansion.
-fn expandable_prefix_len(candidate: &str, ctoken: &str, cwd: &Path) -> Option<usize> {
-    // What comes before the prefix is a sigil or `--flag=`, if anything.
-    let start = ctoken.find(['~', '$'])?;
-    let before = &ctoken[..start];
-    if !(before.is_empty() || zsh_shell_quote(before) == before) {
-        return None;
+/// Follow candidates that were given a sigil or `--flag=` in front.
+fn shift_expandable(expandable: &Expandable, before: &str) {
+    let mut expandable = expandable.borrow_mut();
+    let recorded = std::mem::take(&mut *expandable);
+    // Left unrecorded, and so quoted whole, when what went in front needs quoting itself.
+    if zsh_shell_quote(before) == before {
+        expandable.extend(
+            recorded
+                .into_iter()
+                .map(|(path, len)| (format!("{before}{path}"), before.len() + len)),
+        );
     }
-    let expansion = Expansion::of(candidate.strip_prefix(before)?)?;
-    cwd.join(&expansion.dir)
-        .join(expansion.rest)
-        .symlink_metadata()
-        .is_ok()
-        .then(|| start + expansion.prefix.len())
 }
 
 /// Wrap a completion value in single quotes if any character would otherwise
@@ -1379,6 +1410,7 @@ struct Ctx<'a> {
     spec: &'a Spec,
     parsed: &'a ParseOutput,
     after_restart_token: bool,
+    expandable: &'a Expandable,
 }
 
 /// A delegated candidate as a replacement for the whole word at the cursor, or `None` when it
