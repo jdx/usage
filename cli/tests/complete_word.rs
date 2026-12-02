@@ -1651,3 +1651,20 @@ fn zsh_keeps_the_root_quoting_when_the_default_command_repeats_a_candidate() {
     }
     fs::remove_dir_all(&dir).unwrap();
 }
+
+/// `C:fo` is relative to the current directory of drive `C`, with no separator to split at.
+#[cfg(windows)]
+#[test]
+fn path_completion_splits_a_drive_relative_word_after_the_drive() {
+    let dir = path_fixture("drive");
+    let work = dir.join("work");
+    let Some(std::path::Component::Prefix(prefix)) = work.components().next() else {
+        panic!("{} has no drive", work.display());
+    };
+    let drive = prefix.as_os_str().to_str().unwrap();
+    complete_in(&dir, "bash", &format!("{drive}vis"))
+        .assert()
+        .success()
+        .stdout(format!("{drive}visible\n"));
+    fs::remove_dir_all(&dir).unwrap();
+}

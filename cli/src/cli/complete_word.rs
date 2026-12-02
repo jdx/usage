@@ -1242,10 +1242,20 @@ fn search_path(
         .collect()
 }
 
-/// `a/b/c` as (`a/b/`, `c`).
+/// `a/b/c` as (`a/b/`, `c`), and on Windows the drive-relative `C:c` as (`C:`, `c`).
 fn split_last_segment(typed: &str) -> (&str, &str) {
-    let start = typed.rfind(std::path::is_separator).map_or(0, |at| at + 1);
+    let start = typed
+        .rfind(std::path::is_separator)
+        .map_or_else(|| drive_len(typed), |at| at + 1);
     typed.split_at(start)
+}
+
+/// The length of the `C:` a word starts with, where the host's paths have drives.
+fn drive_len(typed: &str) -> usize {
+    match typed.as_bytes() {
+        [letter, b':', ..] if cfg!(windows) && letter.is_ascii_alphabetic() => 2,
+        _ => 0,
+    }
 }
 
 /// Whether the entry `name` continues the typed segment `prefix`. Hidden names are offered
