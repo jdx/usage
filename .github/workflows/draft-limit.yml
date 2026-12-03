@@ -21,6 +21,6 @@ jobs:
   draft-limit:
     permissions:
       pull-requests: write # comment on and close the extra draft
-    uses: jdx/workflows/.github/workflows/draft-limit.yml@7e4ea6cf326e2b3bb4335f733381af531aaa699d # v1.2.1
+    uses: jdx/workflows/.github/workflows/draft-limit.yml@5b19a61a1d7ef89cd1f66e08d3578fd78827e463 # v1.3.1
     with:
       max_drafts: 1
