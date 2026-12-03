@@ -11,7 +11,7 @@ use crate::complete::CompleteOptions;
 /// typed prefix, so `-U` tells `compadd` not to re-filter (which would
 /// discard our pre-quoted matches whose literal text starts with `'`).
 /// `compstate[insert]=menu` skips longest-common-prefix insertion when
-/// values share a leading quote.
+/// values share a quote.
 ///
 /// `cw_extra_args` is the extra `complete-word` arguments specific to each
 /// caller (e.g. `-f "$spec_file"` vs `-f "$cmdpath" --cword=$((CURRENT - 1))`).
@@ -46,7 +46,7 @@ while IFS= read -r line; do
   values+=("${parts[1]}")
   descs+=("${parts[2]}")
   inserts+=("${parts[3]}")
-  [[ "${parts[3]}" == "'"* ]] && needs_menu=1
+  [[ "${parts[3]}" == *"'"* ]] && needs_menu=1
 done < <(
   { _usage_err="$(command __USAGE_BIN__ complete-word --shell zsh __CW_EXTRA__ -- "${(Q)words[@]}" 2>&1 >&3 3>&-)"; } 3>&1
   (( $? )) || _usage_err=

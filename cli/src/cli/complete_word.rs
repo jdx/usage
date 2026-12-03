@@ -1,5 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::env;
+use std::ffi::OsString;
 use std::fmt::Debug;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -18,6 +20,7 @@ use usage::{
     Spec, SpecArg, SpecCommand, SpecComplete, SpecDoubleDashChoices, SpecFlag, UnknownFlags,
 };
 
+use crate::cli::complete_expand::Expansion;
 use crate::cli::{complete_delegate, generate};
 
 static COMPLETER_TERA: LazyLock<tera::Tera> = LazyLock::new(|| {
@@ -114,6 +117,13 @@ pub struct CandidateAnswer {
     pub files: bool,
 }
 
+/// The path candidates that start with a `~` or `$VAR` the shell still has to expand, each
+/// with the length of what has to stay unquoted for it to.
+///
+/// Recorded where the path is looked up: a declared choice or a completer's output spelled
+/// the same way is text, and is inserted as text.
+type Expandable = RefCell<BTreeMap<String, usize>>;
+
 /// Complete a partial command line while preserving path-fallback metadata.
 pub fn answer(
     spec: &Spec,
@@ -128,15 +138,15 @@ pub fn answer(
         cword: Some(cword),
         shell: shell.to_string(),
     }
-    .complete_word_answer(spec)
+    .complete_word_answer(spec, &Expandable::default())
 }
 
 impl CompleteWord {
-    pub fn complete_word(&self, spec: &Spec) -> usage::miette::Result<Vec<(String, String)>> {
-        Ok(self.complete_word_answer(spec)?.candidates)
-    }
-
-    fn complete_word_answer(&self, spec: &Spec) -> usage::miette::Result<CandidateAnswer> {
+    fn complete_word_answer(
+        &self,
+        spec: &Spec,
+        expandable: &Expandable,
+    ) -> usage::miette::Result<CandidateAnswer> {
         let cword = self.cword.unwrap_or(self.words.len().max(1) - 1);
         let ctoken = self.words.get(cword).cloned().unwrap_or_default();
         let words: Vec<_> = self.words.iter().take(cword).cloned().collect();
@@ -192,6 +202,7 @@ impl CompleteWord {
             spec,
             parsed: &parsed,
             after_restart_token,
+            expandable,
         };
         let mut has_explicit_choices = false;
         // Not `available_flags`: inside a mounted command, the mounting CLI's flags stay
@@ -292,6 +303,7 @@ impl CompleteWord {
                     spec: cx.spec,
                     parsed: cx.parsed,
                     after_restart_token: cx.after_restart_token,
+                    expandable,
                 };
                 let (mut found, closed) =
                     self.complete_arg(&attached_cx, &parsed.cmd, arg, prefix)?;
@@ -299,13 +311,15 @@ impl CompleteWord {
                 if found.is_empty() && !has_explicit_choices {
                     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
                     found = self
-                        .complete_path(&cwd, prefix, |_| true)
+                        .complete_path(&cwd, prefix, expandable, |_| true)
                         .into_iter()
                         .map(|name| (name, String::new()))
                         .collect();
                     used_file_fallback = true;
                 }
+                drop_tilde_paths(&mut found, expandable);
                 Self::attach_long_value_candidates(&mut found, form);
+                shift_expandable(expandable, &format!("{form}="));
                 found
             } else {
                 self.complete_long_flag_names(&flags, &ctoken)
@@ -351,11 +365,14 @@ impl CompleteWord {
                 spec: cx.spec,
                 parsed: cx.parsed,
                 after_restart_token: cx.after_restart_token,
+                expandable,
             };
             let (mut found, closed) = self.complete_arg(&sigil_cx, owner, arg, prefix)?;
+            drop_tilde_paths(&mut found, expandable);
             for (candidate, _) in &mut found {
                 candidate.insert_str(0, sigil);
             }
+            shift_expandable(expandable, sigil);
             has_explicit_choices = closed || arg.choices.is_some() || found.is_empty();
             found
         } else {
@@ -390,14 +407,33 @@ impl CompleteWord {
                 // root_file_fallback`. The `double_dash="required"` rule does apply,
                 // which is why this goes through the helper at all.
                 if let Some(arg) = first_active_arg(default_cmd) {
+                    // A record of its own: it is keyed by candidate text, and the default
+                    // command may spell as a path what the root declares literally.
+                    let default_expandable = Expandable::default();
+                    let default_cx = Ctx {
+                        expandable: &default_expandable,
+                        ..cx
+                    };
                     let (found, _) = self.complete_positional(
-                        &cx,
+                        &default_cx,
                         default_cmd,
                         arg,
                         &ctoken,
                         parsed.double_dash_seen,
                     )?;
-                    choices.extend(found);
+                    // The root's answer wins a candidate both give, quoting included.
+                    let default_expandable = default_expandable.into_inner();
+                    let offered: HashSet<String> =
+                        choices.iter().map(|(text, _)| text.clone()).collect();
+                    for (text, description) in found {
+                        if offered.contains(&text) {
+                            continue;
+                        }
+                        if let Some(len) = default_expandable.get(&text) {
+                            expandable.borrow_mut().insert(text.clone(), *len);
+                        }
+                        choices.push((text, description));
+                    }
                 }
             }
             // A command with no positional left to fill and no subcommands accepts nothing
@@ -433,7 +469,7 @@ impl CompleteWord {
             || (choices.is_empty() && !looks_like_a_flag && !has_explicit_choices);
         if files && choices.is_empty() {
             let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-            let files = self.complete_path(&cwd, &ctoken, |_| true);
+            let files = self.complete_path(&cwd, &ctoken, expandable, |_| true);
             choices = files.into_iter().map(|n| (n, String::new())).collect();
         }
         trace!("choices: {}", choices.iter().map(|(c, _)| c).join(", "));
@@ -612,7 +648,7 @@ impl CompleteWord {
                 .collect::<Vec<_>>();
             if !extensions.is_empty() {
                 let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-                let paths = self.complete_path(&cwd, ctoken, |path| {
+                let paths = self.complete_path(&cwd, ctoken, cx.expandable, |path| {
                     path.is_dir()
                         || path
                             .file_name()
@@ -641,14 +677,16 @@ impl CompleteWord {
             "executable" => {
                 let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
                 return (
-                    self.complete_path(&cwd, ctoken, |path| path.is_dir() || is_executable(path))
-                        .into_iter()
-                        .map(|value| (value, String::new()))
-                        .collect(),
+                    self.complete_path(&cwd, ctoken, cx.expandable, |path| {
+                        path.is_dir() || is_executable(path)
+                    })
+                    .into_iter()
+                    .map(|value| (value, String::new()))
+                    .collect(),
                     true,
                 );
             }
-            "command" => return (self.complete_commands(ctoken), true),
+            "command" => return (self.complete_commands(ctoken, cx.expandable), true),
             "username" => return (complete_usernames(ctoken), true),
             "hostname" => return (complete_hostnames(ctoken), true),
             "none" | "url" | "email" => return (vec![], true),
@@ -666,14 +704,14 @@ impl CompleteWord {
                         .any(|bound| bound.as_ref() == next.as_ref())
                 });
                 if cx.after_restart_token || !command_was_bound {
-                    return (self.complete_commands(ctoken), true);
+                    return (self.complete_commands(ctoken, cx.expandable), true);
                 }
             }
             _ => {}
         }
         let names = match (type_, env::current_dir()) {
-            ("path" | "file", Ok(cwd)) => self.complete_path(&cwd, ctoken, |_| true),
-            ("dir", Ok(cwd)) => self.complete_path(&cwd, ctoken, |p| p.is_dir()),
+            ("path" | "file", Ok(cwd)) => self.complete_path(&cwd, ctoken, cx.expandable, |_| true),
+            ("dir", Ok(cwd)) => self.complete_path(&cwd, ctoken, cx.expandable, |p| p.is_dir()),
             // ("file", Ok(cwd)) => self.complete_path(&cwd, ctoken, |p| p.is_file()),
             _ => vec![],
         };
@@ -993,73 +1031,60 @@ impl CompleteWord {
         (complete.delegate.is_some() && !delegated_words(cx.parsed, arg).is_empty()).then_some(arg)
     }
 
+    /// The paths under `base` that continue `ctoken`.
+    ///
+    /// A leading `~` or `$VAR` is read as the shell would read it, and the typed spelling
+    /// kept on each candidate. The shell has already removed any quoting, so a file really
+    /// named that way looks the same here: it is what answers when the expansion finds
+    /// nothing.
     fn complete_path(
         &self,
         base: &Path,
         ctoken: &str,
+        expandable: &Expandable,
         filter: impl Fn(&Path) -> bool,
     ) -> Vec<String> {
         trace!("complete_path: {ctoken}");
         let separator = rendered_separator(ctoken);
-        let path = PathBuf::from(ctoken);
-        let exact = if path.is_absolute() {
-            path.clone()
-        } else {
-            base.join(&path)
-        };
-        // A slash means "show this directory's children" only after the directory itself is
-        // exact. For an abbreviated segment (`tar/` or `target/de/`), Path still exposes the
-        // final non-empty component as `file_name`; keep completing that component first.
-        let trailing_separator = (ctoken.ends_with(std::path::MAIN_SEPARATOR)
-            || (cfg!(windows) && ctoken.ends_with('/')))
-            && exact.is_dir();
-        let (parent, prefix) = if trailing_separator {
-            (path.as_path(), "")
-        } else {
-            (
-                path.parent().unwrap_or_else(|| Path::new("")),
-                path.file_name()
-                    .unwrap_or_default()
-                    .to_str()
-                    .unwrap_or_default(),
-            )
-        };
-
-        resolve_path_dirs(base, parent)
-            .into_iter()
-            .flat_map(|dir| std::fs::read_dir(dir).ok().into_iter().flatten())
-            .filter_map(Result::ok)
-            .filter(|de| {
-                let name = de.file_name();
-                let name = name.to_string_lossy();
-                !name.starts_with('.') && name.starts_with(prefix)
-            })
-            .filter(|de| filter(&de.path()))
-            .map(|de| {
-                let p = de.path();
-                let is_dir = de
-                    .file_type()
-                    .map(|ft| ft.is_dir())
-                    .unwrap_or_else(|_| p.is_dir());
-                let mut s = p
-                    .strip_prefix(base)
-                    .unwrap_or(&p)
-                    .to_string_lossy()
-                    .replace(std::path::MAIN_SEPARATOR, separator);
-                if is_dir {
-                    s.push_str(separator);
-                }
-                s
-            })
-            .sorted()
-            .collect()
+        if let Some(expansion) = Expansion::of(ctoken) {
+            let dir = base.join(&expansion.dir);
+            let found = if expansion.prefix.ends_with(std::path::is_separator) {
+                search_path(&dir, expansion.rest, separator, &filter)
+                    .into_iter()
+                    .map(|found| format!("{}{found}", expansion.prefix))
+                    .collect()
+            } else if dir.is_dir() && filter(&dir) {
+                // A lone `~` or `~user`: finish it as the directory it names.
+                vec![format!("{}{separator}", expansion.prefix)]
+            } else {
+                vec![]
+            };
+            if !found.is_empty() {
+                let whole = !expansion.prefix.ends_with(std::path::is_separator);
+                expandable
+                    .borrow_mut()
+                    .extend(found.iter().map(|path: &String| {
+                        // A lone `~` gains its separator, which belongs to the prefix.
+                        let len = if whole {
+                            path.len()
+                        } else {
+                            expansion.prefix.len()
+                        };
+                        (path.clone(), len)
+                    }));
+                return found;
+            }
+        }
+        search_path(base, ctoken, separator, &filter)
     }
 
-    fn complete_commands(&self, ctoken: &str) -> Vec<(String, String)> {
+    fn complete_commands(&self, ctoken: &str, expandable: &Expandable) -> Vec<(String, String)> {
         if ctoken.contains(std::path::MAIN_SEPARATOR) || (cfg!(windows) && ctoken.contains('/')) {
             let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
             return self
-                .complete_path(&cwd, ctoken, |path| path.is_dir() || is_executable(path))
+                .complete_path(&cwd, ctoken, expandable, |path| {
+                    path.is_dir() || is_executable(path)
+                })
                 .into_iter()
                 .map(|value| (value, String::new()))
                 .collect();
@@ -1091,7 +1116,9 @@ impl usage_rs::Run for CompleteWord {
 
     fn run(self) -> Self::Output {
         let spec = generate::file_or_spec(&self.file, &self.spec)?;
-        let choices = self.complete_word(&spec)?;
+        let expandable = Expandable::default();
+        let choices = self.complete_word_answer(&spec, &expandable)?.candidates;
+        let expandable = expandable.into_inner();
         let shell = self.shell.as_ref();
         let any_descriptions = choices.iter().any(|(_, d)| !d.is_empty());
         for (c, description) in choices {
@@ -1120,7 +1147,7 @@ impl usage_rs::Run for CompleteWord {
                     // column 3 as the inserted match. Keeping these as three
                     // distinct fields avoids the `\:`-escaping acrobatics
                     // that `_describe`'s `value:description` format required.
-                    let insert = zsh_shell_quote(&c);
+                    let insert = zsh_insert(&c, expandable.get(&c).copied());
                     println!("{c}\t{description}\t{insert}")
                 }
                 _ => {
@@ -1154,6 +1181,91 @@ fn rendered_separator(ctoken: &str) -> &'static str {
     }
 }
 
+/// The paths under `base` that continue `typed`, read literally.
+fn search_path(
+    base: &Path,
+    typed: &str,
+    separator: &str,
+    filter: &impl Fn(&Path) -> bool,
+) -> Vec<String> {
+    // Split as text: `Path` drops a trailing `.`, which here is the start of a hidden name.
+    let (mut parent, mut prefix) = split_last_segment(typed);
+    // A slash means "show this directory's children" only after the directory itself is
+    // exact. For an abbreviated segment (`tar/` or `target/de/`), keep completing that
+    // segment first.
+    if prefix.is_empty() && !parent.is_empty() && !base.join(parent).is_dir() {
+        (parent, prefix) = split_last_segment(parent.trim_end_matches(std::path::is_separator));
+    }
+    let exact = base.join(parent).is_dir();
+    let dirs = if exact {
+        vec![base.join(parent)]
+    } else {
+        resolve_path_dirs(base, Path::new(parent))
+    };
+    dirs.into_iter()
+        .flat_map(|dir| {
+            // `read_dir` never lists `..`, so a segment spelling it out is offered here.
+            let up = (prefix == "..").then(|| (OsString::from(".."), dir.join(".."), true));
+            std::fs::read_dir(dir)
+                .ok()
+                .into_iter()
+                .flatten()
+                .filter_map(Result::ok)
+                .map(|de| {
+                    let p = de.path();
+                    let is_dir = de
+                        .file_type()
+                        .map(|ft| ft.is_dir())
+                        .unwrap_or_else(|_| p.is_dir());
+                    (de.file_name(), p, is_dir)
+                })
+                .chain(up)
+        })
+        .filter(|(name, _, _)| name_continues(&name.to_string_lossy(), prefix))
+        .filter(|(_, path, _)| filter(path))
+        .map(|(name, path, is_dir)| {
+            // An exact parent is kept as typed (`./`, `../`), so the candidate still
+            // starts with the word it completes.
+            let s = if exact {
+                format!("{parent}{}", name.to_string_lossy())
+            } else {
+                path.strip_prefix(base)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            let mut s = s.replace(std::path::MAIN_SEPARATOR, separator);
+            if is_dir {
+                s.push_str(separator);
+            }
+            s
+        })
+        .sorted()
+        .collect()
+}
+
+/// `a/b/c` as (`a/b/`, `c`), and on Windows the drive-relative `C:c` as (`C:`, `c`).
+fn split_last_segment(typed: &str) -> (&str, &str) {
+    let start = typed
+        .rfind(std::path::is_separator)
+        .map_or_else(|| drive_len(typed), |at| at + 1);
+    typed.split_at(start)
+}
+
+/// The length of the `C:` a word starts with, where the host's paths have drives.
+fn drive_len(typed: &str) -> usize {
+    match typed.as_bytes() {
+        [letter, b':', ..] if cfg!(windows) && letter.is_ascii_alphabetic() => 2,
+        _ => 0,
+    }
+}
+
+/// Whether the entry `name` continues the typed segment `prefix`. Hidden names are offered
+/// only once the segment starts with a dot.
+fn name_continues(name: &str, prefix: &str) -> bool {
+    name.starts_with(prefix) && (prefix.starts_with('.') || !name.starts_with('.'))
+}
+
 /// Existing directories described by a possibly abbreviated path.
 ///
 /// Exact parents keep the old single-directory fast path. When one does not exist, resolve its
@@ -1182,7 +1294,7 @@ fn resolve_path_dirs(base: &Path, path: &Path) -> Vec<PathBuf> {
                 && entry
                     .file_name()
                     .to_str()
-                    .is_some_and(|name| !name.starts_with('.') && name.starts_with(prefix))
+                    .is_some_and(|name| name_continues(name, prefix))
         })
         .map(|entry| entry.path())
         .collect()
@@ -1288,6 +1400,44 @@ fn is_executable(path: &Path) -> bool {
         })
 }
 
+/// What zsh inserts for a candidate: quoted, except for the first `expandable` bytes, a `~`
+/// or `$VAR` prefix that quotes would stop the shell from expanding.
+fn zsh_insert(candidate: &str, expandable: Option<usize>) -> String {
+    let Some((prefix, rest)) = expandable.and_then(|len| candidate.split_at_checked(len)) else {
+        return zsh_shell_quote(candidate);
+    };
+    if rest.is_empty() {
+        prefix.to_string()
+    } else {
+        format!("{prefix}{}", zsh_shell_quote(rest))
+    }
+}
+
+/// Drops the paths looked up through a `~`, for a value that will not start its word: behind
+/// `--flag=` or a sigil the shell leaves the `~` alone (zsh expands it after `=` only with
+/// `MAGIC_EQUAL_SUBST`), so the command would not get the path that was found. A variable
+/// expands anywhere in a word.
+fn drop_tilde_paths(found: &mut Vec<(String, String)>, expandable: &Expandable) {
+    let expandable = expandable.borrow();
+    found.retain(|(candidate, _)| {
+        !(candidate.starts_with('~') && expandable.contains_key(candidate))
+    });
+}
+
+/// Follow candidates that were given a sigil or `--flag=` in front.
+fn shift_expandable(expandable: &Expandable, before: &str) {
+    let mut expandable = expandable.borrow_mut();
+    let recorded = std::mem::take(&mut *expandable);
+    // Left unrecorded, and so quoted whole, when what went in front needs quoting itself.
+    if zsh_shell_quote(before) == before {
+        expandable.extend(
+            recorded
+                .into_iter()
+                .map(|(path, len)| (format!("{before}{path}"), before.len() + len)),
+        );
+    }
+}
+
 /// Wrap a completion value in single quotes if any character would otherwise
 /// be interpreted by the shell. The result is meant to be inserted by
 /// `compadd -Q` verbatim, so the user sees consistent single-quote quoting
@@ -1302,6 +1452,7 @@ struct Ctx<'a> {
     spec: &'a Spec,
     parsed: &'a ParseOutput,
     after_restart_token: bool,
+    expandable: &'a Expandable,
 }
 
 /// A delegated candidate as a replacement for the whole word at the cursor, or `None` when it
