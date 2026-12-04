@@ -18,6 +18,11 @@ jobs:
     runs-on: ${{ !inputs.trusted && 'ubuntu-latest' || 'namespace-profile-endev-linux-amd64;overrides.cache-tag=usage-test' }}
     # Without this, a hung step sits until GitHub's 6-hour job limit.
     timeout-minutes: 30
+    env:
+      # mbx's default store budget is 5% of the cache disk with a floor of 5 GiB,
+      # which is 5 GiB on the Namespace volume. This job stores 7.6 GiB, so
+      # without this mbx's cleanup evicts objects the next run needs.
+      MBX_GC_MAX_SIZE: 20GiB
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
