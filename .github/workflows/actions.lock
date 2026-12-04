@@ -46,6 +46,8 @@ workflows:
     '.github/workflows/test-impl.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
         - 'jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78'
+        - 'jdx/mr-boxington-action@135272c4f3b4a44642b52dab5df66a49403b8dd9'
+        - 'namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9'
         - 'swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0'
     '.github/workflows/test.yml': []
 dependencies:
@@ -108,6 +110,11 @@ dependencies:
         commit: 'sha1-924e7c586e33d7d4bae9c14e26c5d22e2beb6e78'
         owner_id: 216188
         repo_id: 738284564
+    'jdx/mr-boxington-action@135272c4f3b4a44642b52dab5df66a49403b8dd9':
+        ref: 'v1.8.0'
+        commit: 'sha1-135272c4f3b4a44642b52dab5df66a49403b8dd9'
+        owner_id: 216188
+        repo_id: 1345301886
     'jdx/packslip@9d5b1c469ba90d26b6dbd0a0162e84a95da524d5':
         ref: 'v1.11.5'
         commit: 'sha1-9d5b1c469ba90d26b6dbd0a0162e84a95da524d5'
@@ -120,6 +127,11 @@ dependencies:
         commit: 'sha1-cfa2025cb55ac202d3e329fc4cc412449de884e2'
         owner_id: 216188
         repo_id: 1259594900
+    'namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9':
+        ref: 'v1.7.0'
+        commit: 'sha1-1124a6f3ce44e5cf84cc22111530961f4d2a15f9'
+        owner_id: 90391633
+        repo_id: 661707400
     'rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9':
         ref: 'v1.0.6'
         commit: 'sha1-3268eb413133e2960fa4ae0e963ca76380c54cd9'
