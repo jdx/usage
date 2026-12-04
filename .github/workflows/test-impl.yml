@@ -147,6 +147,9 @@ jobs:
   test-windows:
     runs-on: windows-latest
     timeout-minutes: 30
+    # This job caches with rust-cache, so mbx stays off as it was.
+    env:
+      MBX_DISABLE: "1"
     steps:
       # Before the checkout, and not optional: there is no `.gitattributes`, and Windows git
       # defaults to `autocrlf=true`. The fixtures would arrive with CRLF and the help snapshots
@@ -158,7 +161,10 @@ jobs:
           submodules: recursive
           persist-credentials: false
       - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
-      - uses: jdx/mr-boxington-action@135272c4f3b4a44642b52dab5df66a49403b8dd9 # v1.8.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: test-windows
+          save-if: ${{ inputs.trusted && github.ref == 'refs/heads/main' }}
       - run: mise r build
       # `usage bash` runs whatever Windows resolves `bash` to, and `CreateProcess` searches the
       # system directory before `PATH`. On this runner that is `C:\Windows\System32\bash.exe` —
@@ -201,9 +207,9 @@ jobs:
   msrv:
     runs-on: ${{ !inputs.trusted && 'ubuntu-latest' || 'namespace-profile-endev-linux-amd64;overrides.cache-tag=cache' }}
     timeout-minutes: 15
-    # The one job that keeps mbx off and Swatinem/rust-cache: it builds with an older
-    # toolchain named per command (`cargo +<version>`), and only `test` and `test-windows`
-    # moved to the mbx action. With mbx off, the `cargo` wrapper runs plain Cargo.
+    # This job keeps mbx off and Swatinem/rust-cache: it builds with an older toolchain
+    # named per command (`cargo +<version>`), and only `test` moved to the mbx action.
+    # With mbx off, the `cargo` wrapper runs plain Cargo.
     env:
       MBX_DISABLE: "1"
     strategy:
