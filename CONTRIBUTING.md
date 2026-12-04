@@ -33,4 +33,6 @@ mise wraps `cargo` with [mbx](https://mr-boxington.jdx.dev), so compiled work is
 shared across checkouts. `mise run` tasks and `mise exec -- cargo …` use the
 wrapper; plain `cargo` does too once mise is [activated in your
 shell](https://mise.jdx.dev/getting-started.html#activate-mise). Builds that set
-`MBX_DISABLE=1`, including CI, skip the cache.
+`MBX_DISABLE=1` skip the cache. CI's `test` and `test-windows` jobs use mbx
+through [mr-boxington-action](https://github.com/jdx/mr-boxington-action); the
+`msrv` job, the perf workflows and release-plz keep it off.
