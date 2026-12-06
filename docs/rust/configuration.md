@@ -12,12 +12,31 @@ usage-rs = { version = "7", features = ["config"] }
 ```
 
 Reading config files is opt-in per format on `usage-config` itself — the facade's `config`
-feature does not pull TOML, JSON, or YAML. Add the format you need when you use `FileLayer`:
+feature does not pull TOML, JSON, YAML, or KDL. Add the format you need when you use `FileLayer`:
 
 ```toml
 [dependencies]
 usage-config = { version = "7", features = ["toml"] }
 ```
+
+### KDL config files
+
+With the `kdl` feature, `FileLayer` reads `.kdl` files, using the KDL parser usage already
+ships for specs. KDL has no table or array literal, so a node's shape says what it is:
+
+```kdl
+jobs 4                           // a scalar
+exclude "target" "dist"          // two or more arguments: a list
+task output="prefix" {           // properties and children: a table, keyed `task.output`, `task.retries`
+    retries 3
+}
+```
+
+`exclude "target"` with one argument is read as a single item, `#null` is a key that is not
+there, and type annotations like `(u8)4` are ignored — the spec says what a value is. A node
+that is both a value and a table (`jobs 4 { … }`), a key set twice, or a node with no value at
+all is an error that names the file. `.kdl` files are recognized by extension; use
+`as_format(Format::Kdl)` for any other name.
 
 ## Declaring
 
@@ -156,7 +175,7 @@ use usage_rs::config::{resolve, EnvLayer, FileLayer, FileScope, Layers, XdgBase}
 
 let (cli, cli_layer) = Ex::parse_from_with_settings(&argv)?;
 let env = EnvLayer::from_process();
-// FileLayer needs a format feature on usage-config (`toml`, `json`, or `yaml`).
+// FileLayer needs a format feature on usage-config (`toml`, `json`, `yaml`, or `kdl`).
 let user_and_system = FileLayer::xdg(XdgBase::Config, "ex/config.toml");
 let project = FileLayer::find_up("ex.toml", &cwd, None, FileScope::Project);
 let resolved = resolve(

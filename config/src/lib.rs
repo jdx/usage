@@ -61,7 +61,7 @@
 pub mod cli;
 pub mod env;
 pub mod explain;
-#[cfg(any(feature = "toml", feature = "json", feature = "yaml"))]
+#[cfg(any(feature = "toml", feature = "json", feature = "yaml", feature = "kdl"))]
 pub mod files;
 pub mod layer;
 pub mod props;
@@ -76,7 +76,7 @@ pub mod value;
 pub use cli::CliLayer;
 pub use env::EnvLayer;
 pub use explain::explain;
-#[cfg(any(feature = "toml", feature = "json", feature = "yaml"))]
+#[cfg(any(feature = "toml", feature = "json", feature = "yaml", feature = "kdl"))]
 pub use files::{FileLayer, Format, XdgBase};
 pub use layer::{Entry, Layer, LayerCtx, LayerError, LayerOutput, Warning, WarningKind};
 pub use props::{Props, concat_prop_specs, concat_props};

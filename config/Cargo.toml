@@ -20,6 +20,10 @@ serde_json = { version = "1", optional = true }
 # same `Value` and `Mapping`, still being released. The other maintained forks
 # (`serde_yaml_ng`, `serde_norway`) have not shipped since 2024.
 yaml_serde = { version = "0.10", optional = true }
+# The KDL parser usage already ships, not a second one: `usage-lib` carries a trimmed copy of
+# kdl-rs for specs, and a CLI that reads KDL config files gets the same grammar its spec is in.
+# Without the docs features, which are the weight of that crate.
+usage-lib = { workspace = true, optional = true }
 
 # Reading config files is opt-in, one format at a time, so the default is still no
 # dependencies at all: a CLI whose files are pkl or `.npmrc` writes its own layer against
@@ -29,6 +33,7 @@ default = []
 toml = ["dep:toml"]
 json = ["dep:serde_json"]
 yaml = ["dep:yaml_serde"]
+kdl = ["dep:usage-lib"]
 
 [package.metadata.release]
 shared-version = true

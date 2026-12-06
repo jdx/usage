@@ -2249,6 +2249,7 @@ version = "7.5.0"
 dependencies = [
  "serde_json",
  "toml",
+ "usage-lib",
  "yaml_serde",
 ]
 
