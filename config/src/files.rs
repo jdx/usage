@@ -1168,14 +1168,7 @@ fn kdl_syntax_error(text: &str, error: &usage::kdl::KdlError) -> String {
         .iter()
         .map(|diagnostic| {
             let offset = diagnostic.span.offset().min(text.len());
-            // Lines and columns count characters, from one, as the other formats' errors do.
-            let before = text.get(..offset).unwrap_or(text);
-            let line = before.matches('\n').count() + 1;
-            let column = before
-                .rsplit('\n')
-                .next()
-                .map_or(0, |current| current.chars().count())
-                + 1;
+            let (line, column) = kdl_position(text.get(..offset).unwrap_or(text));
             let message = diagnostic.message.as_deref().unwrap_or("unexpected input");
             match diagnostic.help.as_deref() {
                 Some(help) => format!("{message} at line {line}, column {column} ({help})"),
@@ -1187,6 +1180,29 @@ fn kdl_syntax_error(text: &str, error: &usage::kdl::KdlError) -> String {
         true => error.to_string(),
         false => format!("Failed to parse KDL document: {}", problems.join("; ")),
     }
+}
+
+/// The line and column that follow `before`, counting characters from one.
+///
+/// A line ends where the KDL parser ends one, which is more places than `\n`: a lone `\r`, a
+/// vertical tab, a form feed, and Unicode's NEL, line and paragraph separators. Counting fewer
+/// of them than the parser does names a line the problem is not on.
+#[cfg(feature = "kdl")]
+fn kdl_position(before: &str) -> (usize, usize) {
+    let (mut line, mut column) = (1, 1);
+    let mut chars = before.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            // `\r\n` is one break, counted at its `\n`.
+            '\r' if chars.peek() == Some(&'\n') => {}
+            '\n' | '\r' | '\u{000B}' | '\u{000C}' | '\u{0085}' | '\u{2028}' | '\u{2029}' => {
+                line += 1;
+                column = 1;
+            }
+            _ => column += 1,
+        }
+    }
+    (line, column)
 }
 
 #[cfg(feature = "kdl")]
@@ -2703,5 +2719,20 @@ mod tests {
         assert!(err.contains("bad.kdl"), "{err}");
         assert!(err.contains("Failed to parse KDL"), "{err}");
         assert!(err.contains("at line 2, column 6"), "{err}");
+
+        // Every break the parser accepts ends a line, and `\r\n` ends only one.
+        for (index, newline) in [
+            "\r\n", "\r", "\u{000B}", "\u{000C}", "\u{0085}", "\u{2028}", "\u{2029}",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let text = format!("jobs 4{newline}task {{{newline}    output \"x\"{newline}");
+            let path = tree.write(&format!("break{index}.kdl"), &text);
+            let layer = FileLayer::at(&path, FileScope::Project);
+            let err = resolve(REGISTRY, Layers::new().then(&layer)).expect_err("should fail");
+            let err = err.to_string();
+            assert!(err.contains("at line 2, column 6"), "{newline:?}: {err}");
+        }
     }
 }
