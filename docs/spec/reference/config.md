@@ -76,11 +76,11 @@ config {
 }
 ```
 
-| property | meaning                                                      |
-| -------- | ------------------------------------------------------------ |
-| `findup` | look for this name in the current directory and every parent |
-| `scope`  | `project` (default), `global`, or `system`                   |
-| `format` | when the extension does not say: `toml`, `json`, `yaml`      |
+| property | meaning                                                        |
+| -------- | -------------------------------------------------------------- |
+| `findup` | look for this name in the current directory and every parent   |
+| `scope`  | `project` (default), `global`, or `system`                     |
+| `format` | when the extension does not say: `toml`, `json`, `yaml`, `kdl` |
 
 `scope` is not decoration: a `prop` marked `scope="global"` refuses values from `project`
 files, so a setting a repository must not be able to change can say so.

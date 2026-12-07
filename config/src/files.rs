@@ -37,6 +37,27 @@ pub enum Format {
     Yaml,
 }
 
+/// The syntax a layer reads, which is a [`Format`] or one that enum has no variant for.
+///
+/// `Format` is public and exhaustive, so a variant added to it breaks a caller's `match`. KDL
+/// is named here until the next major release can add it there.
+#[derive(Debug, Copy, Clone)]
+enum Syntax {
+    Format(Format),
+    #[cfg(feature = "kdl")]
+    Kdl,
+}
+
+impl Syntax {
+    fn of(path: &Path) -> Option<Self> {
+        #[cfg(feature = "kdl")]
+        if path.extension().is_some_and(|extension| extension == "kdl") {
+            return Some(Self::Kdl);
+        }
+        Format::of(path).map(Self::Format)
+    }
+}
+
 /// Which XDG base directory a file lives under.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum XdgBase {
@@ -85,6 +106,9 @@ impl Format {
     /// A path with no extension, or one nobody claims, returns `None` — the caller names the
     /// format itself rather than a guess being made on its behalf. `.myclirc` is TOML in one
     /// CLI and YAML in another, and neither is discoverable from the name.
+    ///
+    /// `.kdl` returns `None` as well: [`FileLayer`] reads it with the `kdl` feature, but this
+    /// enum has no variant for it until the next major release.
     pub fn of(path: &Path) -> Option<Self> {
         match path.extension().and_then(|e| e.to_str()) {
             #[cfg(feature = "toml")]
@@ -108,7 +132,7 @@ impl Format {
 pub struct FileLayer {
     paths: Vec<PathBuf>,
     scopes: Vec<FileScope>,
-    format: Option<Format>,
+    syntax: Option<Syntax>,
     prefix: Option<String>,
     preprocess: Option<Preprocess>,
 }
@@ -119,7 +143,7 @@ impl FileLayer {
         Self {
             paths: vec![path.into()],
             scopes: vec![scope],
-            format: None,
+            syntax: None,
             prefix: None,
             preprocess: None,
         }
@@ -187,7 +211,7 @@ impl FileLayer {
         Self {
             paths,
             scopes,
-            format: None,
+            syntax: None,
             prefix: None,
             preprocess: None,
         }
@@ -239,7 +263,7 @@ impl FileLayer {
         Self {
             paths: found,
             scopes: vec![scope; found_len],
-            format: None,
+            syntax: None,
             prefix: None,
             preprocess: None,
         }
@@ -247,7 +271,17 @@ impl FileLayer {
 
     /// Read these files as `format`, whatever their names say.
     pub fn as_format(mut self, format: Format) -> Self {
-        self.format = Some(format);
+        self.syntax = Some(Syntax::Format(format));
+        self
+    }
+
+    /// Read these files as KDL, whatever their names say.
+    ///
+    /// A name ending in `.kdl` is read as KDL without this. It is a method of its own, rather
+    /// than a [`Format`] for [`as_format`](Self::as_format), until the next major release.
+    #[cfg(feature = "kdl")]
+    pub fn as_kdl(mut self) -> Self {
+        self.syntax = Some(Syntax::Kdl);
         self
     }
 
@@ -321,9 +355,9 @@ impl FileLayer {
             })?,
             None => text,
         };
-        let format =
-            self.format
-                .or_else(|| Format::of(path))
+        let syntax =
+            self.syntax
+                .or_else(|| Syntax::of(path))
                 .ok_or_else(|| LayerError::Unreadable {
                     source: path.display().to_string(),
                     why: "cannot tell what format this is; name it with `as_format`".to_string(),
@@ -341,13 +375,20 @@ impl FileLayer {
         // and nothing was said. Handing the table over lets the declared type answer: a `map`
         // takes it, a union takes it, a `uint` refuses it and that refusal is the warning.
         let names_a_setting = |key: &str| ctx.registry().names_file_value(key);
-        let flat =
-            parse(format, &text, self.prefix.as_deref(), &names_a_setting).map_err(|why| {
-                LayerError::Unreadable {
-                    source: path.display().to_string(),
-                    why,
-                }
-            })?;
+        let prefix = self.prefix.as_deref();
+        let flat = match syntax {
+            #[cfg(any(feature = "toml", feature = "json", feature = "yaml"))]
+            Syntax::Format(format) => parse(format, &text, prefix, &names_a_setting),
+            // With only `kdl` there is no `Format` to have been given.
+            #[cfg(not(any(feature = "toml", feature = "json", feature = "yaml")))]
+            Syntax::Format(format) => match format {},
+            #[cfg(feature = "kdl")]
+            Syntax::Kdl => parse_kdl(&text, prefix, &names_a_setting),
+        }
+        .map_err(|why| LayerError::Unreadable {
+            source: path.display().to_string(),
+            why,
+        })?;
         for (key, found) in flat {
             let origin = Origin::file(format!("{}#{key}", path.display()), scope);
             match found {
@@ -442,6 +483,7 @@ enum Read {
 /// `parse="list_by_comma"` reads `"a,b"` as two items whether the file said so or not, and a
 /// layer that pre-decided would disagree with the environment about the same setting. Nested
 /// tables become dotted keys, which is the shape the registry is keyed by.
+#[cfg(any(feature = "toml", feature = "json", feature = "yaml"))]
 fn parse(
     format: Format,
     text: &str,
@@ -969,6 +1011,283 @@ fn yaml_key(key: &yaml_serde::Value) -> Option<String> {
         yaml_serde::Value::Bool(b) => Some(b.to_string()),
         yaml_serde::Value::Number(n) => Some(n.to_string()),
         _ => None,
+    }
+}
+
+/// [`parse`], for KDL.
+#[cfg(feature = "kdl")]
+fn parse_kdl(
+    text: &str,
+    prefix: Option<&str>,
+    names_a_setting: &dyn Fn(&str) -> bool,
+) -> Result<Vec<(String, Read)>, String> {
+    let document = usage::kdl::KdlDocument::parse(text).map_err(|e| kdl_syntax_error(text, &e))?;
+    let root = match prefix {
+        // Only the settings table is read as settings. A file shared with the rest of a
+        // tool's configuration holds nodes these rules were never meant for —
+        // `task "build" { … }` is a value and a table at once, which is fine for a task
+        // and wrong for a setting — and converting the whole document first refused the
+        // file over a node this layer was not pointed at. TOML, JSON and YAML only look
+        // at the shape of the selected table, and so does this.
+        Some(table) => {
+            let mut found = document
+                .nodes()
+                .iter()
+                .filter(|node| node.name().value() == table);
+            let Some(node) = found.next() else {
+                // A file that leaves the table out entirely is allowed.
+                return Ok(Vec::new());
+            };
+            // Two of the table this layer reads is a file that says two things about
+            // it, and picking one would be guessing which the author meant.
+            if found.next().is_some() {
+                return Err(format!("the file sets `{table}` more than once"));
+            }
+            match kdl_node(node, table)? {
+                Kdl::Table(inner) => inner,
+                // `null` is how a file says a key is not there: the same meaning as a
+                // table left out must not be the one spelling of it that fails the read.
+                Kdl::Null => return Ok(Vec::new()),
+                _ => {
+                    return Err(format!(
+                        "`{table}` should be a table of settings, and is not"
+                    ));
+                }
+            }
+        }
+        None => kdl_entries(document.nodes(), "")?,
+    };
+    let mut flat = Vec::new();
+    for (key, value) in &root {
+        flatten_kdl(key.clone(), value, names_a_setting, &mut flat);
+    }
+    Ok(flat)
+}
+
+/// What one node of a KDL settings file holds, once its shape is settled.
+///
+/// KDL has no table or array literal, so the shape comes from how the node is written:
+///
+/// - `jobs 4` is a scalar, and `jobs null` is a key that is not there.
+/// - `exclude "target" "dist"` is a list, because a node's arguments are an ordered sequence. A
+///   list of one is written as the scalar: a list setting reads a single value as one item.
+/// - `task output="prefix" { retries 3 }` is a table, with properties and child nodes as its
+///   keys. `task { … }` and `task output="prefix"` are the same table written two ways.
+///
+/// A node that is both a value and a table — `jobs 4 { … }` — says two things about one key and
+/// is refused rather than half-read. Type annotations like `(u8)4` are ignored, as YAML tags
+/// are: the types here come from the spec.
+#[cfg(feature = "kdl")]
+enum Kdl {
+    Null,
+    Scalar(usage::kdl::KdlValue),
+    List(Vec<usage::kdl::KdlValue>),
+    Table(Vec<(String, Kdl)>),
+}
+
+/// The nodes of a document or of a node's children block, as the keys they set.
+///
+/// `at` is the dotted key they sit under, for the message that says where a problem is.
+#[cfg(feature = "kdl")]
+fn kdl_entries(nodes: &[usage::kdl::KdlNode], at: &str) -> Result<Vec<(String, Kdl)>, String> {
+    let mut entries: Vec<(String, Kdl)> = Vec::new();
+    for node in nodes {
+        let key = node.name().value().to_string();
+        if entries.iter().any(|(existing, _)| *existing == key) {
+            return Err(format!("{} sets `{key}` more than once", kdl_where(at)));
+        }
+        let value = kdl_node(node, &joined(at, &key))?;
+        entries.push((key, value));
+    }
+    Ok(entries)
+}
+
+#[cfg(feature = "kdl")]
+fn kdl_node(node: &usage::kdl::KdlNode, at: &str) -> Result<Kdl, String> {
+    let mut args = Vec::new();
+    let mut props = Vec::new();
+    // A null argument is an item that is not there, so it is dropped *before* the node's shape is
+    // settled. Dropped after, it still counted: `exclude "a" #null` became a list rather than the
+    // one value it says, a node of nothing but nulls became an empty list that overrode a
+    // default, and a null beside a table was refused as a value next to one.
+    let mut nulls = false;
+    for entry in node.entries() {
+        match (entry.name(), entry.value()) {
+            (Some(name), value) => props.push((name.value().to_string(), value)),
+            (None, usage::kdl::KdlValue::Null) => nulls = true,
+            (None, value) => args.push(value.clone()),
+        }
+    }
+    let children = node.children();
+    if !args.is_empty() && (!props.is_empty() || children.is_some()) {
+        return Err(format!(
+            "`{at}` is given both a value and a table of settings"
+        ));
+    }
+    if args.is_empty() && props.is_empty() && children.is_none() {
+        // `jobs #null` is a key that is not there, as it is in every other format; a bare `jobs`
+        // says nothing at all.
+        return match nulls {
+            true => Ok(Kdl::Null),
+            false => Err(format!("`{at}` has no value")),
+        };
+    }
+    match args.len() {
+        0 => {
+            let mut table: Vec<(String, Kdl)> = Vec::new();
+            for (key, value) in props {
+                if table.iter().any(|(existing, _)| *existing == key) {
+                    return Err(format!("`{at}` sets `{key}` more than once"));
+                }
+                table.push((key, kdl_scalar(value)));
+            }
+            if let Some(children) = children {
+                for (key, value) in kdl_entries(children.nodes(), at)? {
+                    if table.iter().any(|(existing, _)| *existing == key) {
+                        return Err(format!("`{at}` sets `{key}` more than once"));
+                    }
+                    table.push((key, value));
+                }
+            }
+            Ok(Kdl::Table(table))
+        }
+        1 => Ok(kdl_scalar(&args[0])),
+        _ => Ok(Kdl::List(args)),
+    }
+}
+
+/// A KDL syntax error as text that says where in the file it is.
+///
+/// `KdlError`'s own `Display` keeps the first message and drops the span the parser found it at,
+/// so a read error named the file and not the place in it, where TOML, JSON and YAML all give a
+/// line and column.
+#[cfg(feature = "kdl")]
+fn kdl_syntax_error(text: &str, error: &usage::kdl::KdlError) -> String {
+    let problems = error
+        .diagnostics
+        .iter()
+        .map(|diagnostic| {
+            let offset = diagnostic.span.offset().min(text.len());
+            let (line, column) = kdl_position(text.get(..offset).unwrap_or(text));
+            let message = diagnostic.message.as_deref().unwrap_or("unexpected input");
+            match diagnostic.help.as_deref() {
+                Some(help) => format!("{message} at line {line}, column {column} ({help})"),
+                None => format!("{message} at line {line}, column {column}"),
+            }
+        })
+        .collect::<Vec<_>>();
+    match problems.is_empty() {
+        true => error.to_string(),
+        false => format!("Failed to parse KDL document: {}", problems.join("; ")),
+    }
+}
+
+/// The line and column that follow `before`, counting characters from one.
+///
+/// A line ends where the KDL parser ends one, which is more places than `\n`: a lone `\r`, a
+/// vertical tab, a form feed, and Unicode's NEL, line and paragraph separators. Counting fewer
+/// of them than the parser does names a line the problem is not on.
+#[cfg(feature = "kdl")]
+fn kdl_position(before: &str) -> (usize, usize) {
+    let (mut line, mut column) = (1, 1);
+    let mut chars = before.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            // `\r\n` is one break, counted at its `\n`.
+            '\r' if chars.peek() == Some(&'\n') => {}
+            '\n' | '\r' | '\u{000B}' | '\u{000C}' | '\u{0085}' | '\u{2028}' | '\u{2029}' => {
+                line += 1;
+                column = 1;
+            }
+            _ => column += 1,
+        }
+    }
+    (line, column)
+}
+
+#[cfg(feature = "kdl")]
+fn kdl_scalar(value: &usage::kdl::KdlValue) -> Kdl {
+    match value {
+        usage::kdl::KdlValue::Null => Kdl::Null,
+        other => Kdl::Scalar(other.clone()),
+    }
+}
+
+/// How a message names the table a problem is in.
+#[cfg(feature = "kdl")]
+fn kdl_where(at: &str) -> String {
+    match at.is_empty() {
+        true => "the file".to_string(),
+        false => format!("`{at}`"),
+    }
+}
+
+#[cfg(feature = "kdl")]
+fn flatten_kdl(
+    prefix: String,
+    value: &Kdl,
+    names_a_setting: &dyn Fn(&str) -> bool,
+    out: &mut Vec<(String, Read)>,
+) {
+    match value {
+        Kdl::Table(_) if names_a_setting(&prefix) => {
+            out.push((prefix, Read::Shaped(table_kdl(value))));
+        }
+        Kdl::Null => {}
+        Kdl::Table(entries) => {
+            for (key, inner) in entries {
+                flatten_kdl(joined(&prefix, key), inner, names_a_setting, out);
+            }
+        }
+        Kdl::List(_) => out.push((prefix, Read::Shaped(table_kdl(value)))),
+        Kdl::Scalar(scalar) => out.push((prefix, Read::Text(scalar_kdl(scalar)))),
+    }
+}
+
+/// A KDL node as a [`Value`], for a setting declared to hold a table or a list.
+#[cfg(feature = "kdl")]
+fn table_kdl(value: &Kdl) -> Value {
+    match value {
+        // Filtered out of a table's entries below, and not a list item, so nothing holds one.
+        Kdl::Null => Value::String(String::new()),
+        // A null entry is one that is not there, inside a declared table as anywhere else.
+        Kdl::Table(entries) => Value::Map(
+            entries
+                .iter()
+                .filter(|(_, inner)| !matches!(inner, Kdl::Null))
+                .map(|(key, inner)| (key.clone(), table_kdl(inner)))
+                .collect(),
+        ),
+        Kdl::List(items) => Value::List(items.iter().map(value_kdl).collect()),
+        Kdl::Scalar(scalar) => value_kdl(scalar),
+    }
+}
+
+#[cfg(feature = "kdl")]
+fn value_kdl(value: &usage::kdl::KdlValue) -> Value {
+    match value {
+        usage::kdl::KdlValue::Bool(b) => Value::Bool(*b),
+        usage::kdl::KdlValue::Integer(i) => match i64::try_from(*i) {
+            Ok(i) => Value::Int(i),
+            // Past what a setting can hold: its text, so the declared type refuses it by name.
+            Err(_) => Value::String(i.to_string()),
+        },
+        usage::kdl::KdlValue::Float(f) => Value::Float(*f),
+        other => Value::String(scalar_kdl(other)),
+    }
+}
+
+#[cfg(feature = "kdl")]
+fn scalar_kdl(value: &usage::kdl::KdlValue) -> String {
+    match value {
+        usage::kdl::KdlValue::String(s) => s.clone(),
+        usage::kdl::KdlValue::Integer(i) => i.to_string(),
+        // The text `Value` gives a float, so `2.0` stays `2.0` and `1e16` reads the same here as
+        // in a choice or a map. Rust's `{:?}` switches to exponent form at the extremes, so a
+        // `choice 1e16` refused the `1e16` a file wrote.
+        usage::kdl::KdlValue::Float(f) => Value::Float(*f).display(),
+        usage::kdl::KdlValue::Bool(b) => b.to_string(),
+        usage::kdl::KdlValue::Null => "null".to_string(),
     }
 }
 
@@ -2132,5 +2451,288 @@ mod tests {
         let layer = FileLayer::at(&path, FileScope::Project).as_format(Format::Toml);
         let resolved = resolve(REGISTRY, Layers::new().then(&layer)).expect("should resolve");
         assert_eq!(resolved.get_key("jobs"), Some(&Value::Int(5)));
+    }
+
+    #[cfg(feature = "kdl")]
+    #[test]
+    fn kdl_reads_the_same_settings_as_toml() {
+        let tree = Tree::new("kdl");
+        let path = tree.write(
+            "hk.kdl",
+            "jobs 4\nexclude \"a,b\" \"c\"\ntask {\n    output \"prefix\"\n}\n",
+        );
+        let layer = FileLayer::at(&path, FileScope::Project);
+        let resolved = resolve(REGISTRY, Layers::new().then(&layer)).expect("should resolve");
+        assert_eq!(resolved.get_key("jobs"), Some(&Value::Int(4)));
+        assert_eq!(
+            resolved.get_key("task.output"),
+            Some(&Value::from("prefix"))
+        );
+        // Several arguments keep the boundaries the file gave them, comma inside an item and all.
+        assert_eq!(
+            resolved.get_key("exclude"),
+            Some(&Value::List(vec![Value::from("a,b"), Value::from("c")]))
+        );
+        let origin = resolved.origin_key("jobs").unwrap();
+        assert!(origin.describe().ends_with("hk.kdl#jobs"), "{origin:?}");
+
+        // One argument is one item, a property is a key of its own table, and a settings table
+        // within the file works the same way as in the other formats.
+        let path = tree.write(
+            "mise.kdl",
+            "tools node=\"20\"\nsettings jobs=9 {\n    exclude \"target\"\n    task output=\"prefix\"\n}\n",
+        );
+        let layer = FileLayer::at(&path, FileScope::Project).under("settings");
+        let resolved = resolve(REGISTRY, Layers::new().then(&layer)).expect("should resolve");
+        assert_eq!(resolved.get_key("jobs"), Some(&Value::Int(9)));
+        assert_eq!(
+            resolved.get_key("exclude"),
+            Some(&Value::List(vec![Value::from("target")]))
+        );
+        assert_eq!(
+            resolved.get_key("task.output"),
+            Some(&Value::from("prefix"))
+        );
+        assert!(resolved.warnings.is_empty(), "{:?}", resolved.warnings);
+    }
+
+    #[cfg(feature = "kdl")]
+    #[test]
+    fn a_kdl_file_that_says_nothing_is_not_a_file_that_is_wrong() {
+        let tree = Tree::new("kdl_empty");
+        for (name, text) in [
+            ("empty.kdl", ""),
+            ("comments.kdl", "// nothing to see\n/* at all */\n"),
+        ] {
+            let path = tree.write(name, text);
+            let layer = FileLayer::at(&path, FileScope::Project);
+            let resolved = resolve(REGISTRY, Layers::new().then(&layer)).expect("should resolve");
+            assert_eq!(resolved.get_key("jobs"), None, "{name}");
+            assert!(
+                resolved.warnings.is_empty(),
+                "{name}: {:?}",
+                resolved.warnings
+            );
+        }
+
+        // A settings table that is absent, or null, is the same file.
+        let path = tree.write("other.kdl", "tools node=\"20\"\nsettings #null\n");
+        let layer = FileLayer::at(&path, FileScope::Project).under("settings");
+        let resolved = resolve(REGISTRY, Layers::new().then(&layer)).expect("should resolve");
+        assert_eq!(resolved.get_key("jobs"), None);
+        let path = tree.write("absent.kdl", "tools node=\"20\"\n");
+        let layer = FileLayer::at(&path, FileScope::Project).under("settings");
+        let resolved = resolve(REGISTRY, Layers::new().then(&layer)).expect("should resolve");
+        assert_eq!(resolved.get_key("jobs"), None);
+
+        // And a null is a key that is not there, not the word.
+        let path = tree.write("null.kdl", "jobs 3\nexclude #null\n");
+        let layer = FileLayer::at(&path, FileScope::Project);
+        let resolved = resolve(REGISTRY, Layers::new().then(&layer)).expect("should resolve");
+        assert_eq!(resolved.get_key("jobs"), Some(&Value::Int(3)));
+        assert_eq!(resolved.get_key("exclude"), None);
+        assert!(resolved.warnings.is_empty(), "{:?}", resolved.warnings);
+    }
+
+    #[cfg(feature = "kdl")]
+    #[test]
+    fn a_kdl_file_that_cannot_be_read_says_where() {
+        let tree = Tree::new("kdl_bad");
+        let cases = [
+            ("syntax.kdl", "jobs {", "Failed to parse KDL"),
+            ("twice.kdl", "jobs 1\njobs 2\n", "`jobs` more than once"),
+            (
+                "both.kdl",
+                "task 1 output=\"x\"\n",
+                "`task` is given both a value and a table",
+            ),
+            ("bare.kdl", "jobs\n", "`jobs` has no value"),
+            (
+                "prop.kdl",
+                "task output=\"x\" output=\"y\"\n",
+                "`task` sets `output` more than once",
+            ),
+            (
+                "child.kdl",
+                "task output=\"x\" {\n    output \"y\"\n}\n",
+                "`task` sets `output` more than once",
+            ),
+        ];
+        for (name, text, message) in cases {
+            let path = tree.write(name, text);
+            let layer = FileLayer::at(&path, FileScope::Project);
+            let err = resolve(REGISTRY, Layers::new().then(&layer)).expect_err(name);
+            assert!(err.to_string().contains(message), "{name}: {err}");
+            assert!(err.to_string().contains(name), "{name}: {err}");
+        }
+
+        // A settings table that is a value rather than a table.
+        let path = tree.write("under.kdl", "settings 4\n");
+        let layer = FileLayer::at(&path, FileScope::Project).under("settings");
+        let err = resolve(REGISTRY, Layers::new().then(&layer)).expect_err("should fail");
+        assert!(
+            err.to_string().contains("`settings` should be a table"),
+            "{err}"
+        );
+    }
+
+    #[cfg(feature = "kdl")]
+    #[test]
+    fn a_kdl_file_by_another_name_is_named_as_kdl() {
+        let tree = Tree::new("kdl_rc");
+        let path = tree.write(".hkrc", "jobs 5\n");
+        let layer = FileLayer::at(&path, FileScope::Project).as_kdl();
+        let resolved = resolve(REGISTRY, Layers::new().then(&layer)).expect("should resolve");
+        assert_eq!(resolved.get_key("jobs"), Some(&Value::Int(5)));
+    }
+
+    #[cfg(feature = "kdl")]
+    #[test]
+    fn a_kdl_table_is_a_map_when_the_spec_says_so() {
+        let tree = Tree::new("kdl_map");
+        let path = tree.write(
+            "hk.kdl",
+            "jobs (u8)4\nurl_replacements a=\"b\" {\n    c \"d\"\n}\n",
+        );
+        let layer = FileLayer::at(&path, FileScope::Project);
+        let resolved = resolve(REGISTRY, Layers::new().then(&layer)).expect("should resolve");
+        // A type annotation changes nothing: the spec says what a value is.
+        assert_eq!(resolved.get_key("jobs"), Some(&Value::Int(4)));
+        assert_eq!(
+            resolved.get_key("url_replacements"),
+            Some(&Value::Map(
+                [
+                    ("a".to_string(), Value::from("b")),
+                    ("c".to_string(), Value::from("d"))
+                ]
+                .into_iter()
+                .collect()
+            ))
+        );
+        assert!(resolved.warnings.is_empty(), "{:?}", resolved.warnings);
+    }
+
+    #[cfg(feature = "kdl")]
+    #[test]
+    fn a_shared_kdl_file_reads_only_its_settings_table() {
+        // The rest of a tool's configuration is not settings, and need not be shaped like them:
+        // a task is a value and a table at once, and a list of tools may repeat a name.
+        let tree = Tree::new("kdl_shared");
+        let path = tree.write(
+            "mise.kdl",
+            "task \"build\" command=\"make\"\ntask \"test\" {\n    run \"cargo test\"\n}\nsettings jobs=4\n",
+        );
+        let layer = FileLayer::at(&path, FileScope::Project).under("settings");
+        let resolved = resolve(REGISTRY, Layers::new().then(&layer)).expect("should resolve");
+        assert_eq!(resolved.get_key("jobs"), Some(&Value::Int(4)));
+        assert!(resolved.warnings.is_empty(), "{:?}", resolved.warnings);
+
+        // The table it reads is still held to the rules, and two of it is two answers.
+        for (name, text, message) in [
+            (
+                "inner.kdl",
+                "task \"build\" command=\"make\"\nsettings {\n    jobs 1\n    jobs 2\n}\n",
+                "`settings` sets `jobs` more than once",
+            ),
+            (
+                "twice.kdl",
+                "settings jobs=1\nsettings jobs=2\n",
+                "sets `settings` more than once",
+            ),
+        ] {
+            let path = tree.write(name, text);
+            let layer = FileLayer::at(&path, FileScope::Project).under("settings");
+            let err = resolve(REGISTRY, Layers::new().then(&layer)).expect_err(name);
+            assert!(err.to_string().contains(message), "{name}: {err}");
+        }
+    }
+
+    #[cfg(feature = "kdl")]
+    #[test]
+    fn a_kdl_null_argument_is_an_item_that_is_not_there() {
+        let tree = Tree::new("kdl_null_args");
+        // One value beside a null is that value, read through the named parser as a scalar is.
+        let path = tree.write("one.kdl", "exclude \"a,b\" #null\n");
+        let layer = FileLayer::at(&path, FileScope::Project);
+        let resolved = resolve(REGISTRY, Layers::new().then(&layer)).expect("should resolve");
+        assert_eq!(
+            resolved.get_key("exclude"),
+            Some(&Value::List(vec![Value::from("a"), Value::from("b")]))
+        );
+
+        // Nothing but nulls is a key that is not there, not an empty list.
+        let path = tree.write("none.kdl", "exclude #null #null\n");
+        let layer = FileLayer::at(&path, FileScope::Project);
+        let resolved = resolve(REGISTRY, Layers::new().then(&layer)).expect("should resolve");
+        assert_eq!(resolved.get_key("exclude"), None);
+
+        // And a null beside a table is not a value beside one.
+        let path = tree.write("table.kdl", "task #null output=\"prefix\"\n");
+        let layer = FileLayer::at(&path, FileScope::Project);
+        let resolved = resolve(REGISTRY, Layers::new().then(&layer)).expect("should resolve");
+        assert_eq!(
+            resolved.get_key("task.output"),
+            Some(&Value::from("prefix"))
+        );
+        assert!(resolved.warnings.is_empty(), "{:?}", resolved.warnings);
+    }
+
+    #[cfg(feature = "kdl")]
+    #[test]
+    fn a_kdl_float_is_the_same_text_wherever_it_appears() {
+        use crate::value::Const;
+        static PROPS: &[PropMeta] = &[PropMeta {
+            choices: &[Const::Float(1e16), Const::Float(1e-7), Const::Float(2.0)],
+            ..PropMeta::new("level", Ty::String)
+        }];
+        const REGISTRY: Registry = Registry::new(PROPS);
+        let tree = Tree::new("kdl_float");
+        for (name, text, want) in [
+            ("big.kdl", "level 1e16\n", "10000000000000000.0"),
+            ("small.kdl", "level 1e-7\n", "0.0000001"),
+            ("whole.kdl", "level 2.0\n", "2.0"),
+        ] {
+            let path = tree.write(name, text);
+            let layer = FileLayer::at(&path, FileScope::Project);
+            let resolved = resolve(REGISTRY, Layers::new().then(&layer)).expect(name);
+            assert_eq!(
+                resolved.get_key("level"),
+                Some(&Value::from(want)),
+                "{name}"
+            );
+            assert!(
+                resolved.warnings.is_empty(),
+                "{name}: {:?}",
+                resolved.warnings
+            );
+        }
+    }
+
+    #[cfg(feature = "kdl")]
+    #[test]
+    fn a_kdl_syntax_error_says_where_in_the_file() {
+        let tree = Tree::new("kdl_syntax_where");
+        let path = tree.write("bad.kdl", "jobs 4\ntask {\n    output \"x\"\n");
+        let layer = FileLayer::at(&path, FileScope::Project);
+        let err = resolve(REGISTRY, Layers::new().then(&layer)).expect_err("should fail");
+        let err = err.to_string();
+        assert!(err.contains("bad.kdl"), "{err}");
+        assert!(err.contains("Failed to parse KDL"), "{err}");
+        assert!(err.contains("at line 2, column 6"), "{err}");
+
+        // Every break the parser accepts ends a line, and `\r\n` ends only one.
+        for (index, newline) in [
+            "\r\n", "\r", "\u{000B}", "\u{000C}", "\u{0085}", "\u{2028}", "\u{2029}",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let text = format!("jobs 4{newline}task {{{newline}    output \"x\"{newline}");
+            let path = tree.write(&format!("break{index}.kdl"), &text);
+            let layer = FileLayer::at(&path, FileScope::Project);
+            let err = resolve(REGISTRY, Layers::new().then(&layer)).expect_err("should fail");
+            let err = err.to_string();
+            assert!(err.contains("at line 2, column 6"), "{newline:?}: {err}");
+        }
     }
 }
