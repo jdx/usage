@@ -2,7 +2,7 @@
 
 # `usage`
 
-**Version:** 7.5.0
+**Version:** 7.6.0
 
 **Repository:** https://github.com/jdx/usage
 

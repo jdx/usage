@@ -1,5 +1,35 @@
 # Changelog
 
+## [7.6.0](https://github.com/jdx/usage/compare/v7.5.0..v7.6.0) - 2026-12-07
+
+### 🚀 Features
+
+- **(lib)** read KDL config files in usage-config by [@jdx](https://github.com/jdx) in [#1705](https://github.com/jdx/usage/pull/1705)
+
+### 🐛 Bug Fixes
+
+- **(complete)** complete paths after ~ and $VAR, and hidden file names by [@jdx](https://github.com/jdx) in [#1692](https://github.com/jdx/usage/pull/1692)
+
+### 🛡️ Security
+
+- **(agents)** stop requiring review before AI-assisted content is posted by [@jdx](https://github.com/jdx) in [#1702](https://github.com/jdx/usage/pull/1702)
+- **(deps)** update github actions by [@renovate[bot]](https://github.com/renovate[bot]) in [#1696](https://github.com/jdx/usage/pull/1696)
+- **(deps)** update module github.com/expr-lang/expr to v1.18.1 by [@renovate[bot]](https://github.com/renovate[bot]) in [#1697](https://github.com/jdx/usage/pull/1697)
+
+### 🔍 Other Changes
+
+- link discussions on push to main so merged pull requests update them again by [@jdx](https://github.com/jdx) in [#1699](https://github.com/jdx/usage/pull/1699)
+- cache the test job with the mbx action instead of rust-cache by [@jdx](https://github.com/jdx) in [#1703](https://github.com/jdx/usage/pull/1703)
+
+### 📦️ Dependency Updates
+
+- update dependency communique to latest by [@renovate[bot]](https://github.com/renovate[bot]) in [#1695](https://github.com/jdx/usage/pull/1695)
+- update npm packages by [@renovate[bot]](https://github.com/renovate[bot]) in [#1694](https://github.com/jdx/usage/pull/1694)
+- lock file maintenance by [@renovate[bot]](https://github.com/renovate[bot]) in [#1698](https://github.com/jdx/usage/pull/1698)
+- lock file maintenance by [@renovate[bot]](https://github.com/renovate[bot]) in [#1700](https://github.com/jdx/usage/pull/1700)
+- bump mbx to 2.0.0 by [@jdx](https://github.com/jdx) in [#1701](https://github.com/jdx/usage/pull/1701)
+- update serde_json to 1.0.157 for RUSTSEC-2026-0649 and -0650 by [@jdx](https://github.com/jdx) in [#1706](https://github.com/jdx/usage/pull/1706)
+
 ## [7.5.0](https://github.com/jdx/usage/compare/v7.4.1..v7.5.0) - 2026-11-30
 
 ### 🚀 Features
