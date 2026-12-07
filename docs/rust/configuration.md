@@ -32,10 +32,12 @@ task output="prefix" {           // properties and children: a table, keyed `tas
 }
 ```
 
-`exclude "target"` with one argument is read as a single item, `#null` is a key that is not
-there, and type annotations like `(u8)4` are ignored — the spec says what a value is. A node
-that is both a value and a table (`jobs 4 { … }`), a key set twice, or a node with no value at
-all is an error that names the file. `.kdl` files are recognized by extension; use
+`exclude "target"` with one argument is read as a single item, `#null` is a key or an item
+that is not there, and type annotations like `(u8)4` are ignored — the spec says what a value
+is. A node that is both a value and a table (`jobs 4 { … }`), a key set twice, or a node with no
+value at all is an error that names the file, and a syntax error also gives the line and column.
+With `under("settings")`, only the `settings` node is read as settings, so the rest of a shared
+file can be shaped however its own reader needs. `.kdl` files are recognized by extension; use
 `as_format(Format::Kdl)` for any other name.
 
 ## Declaring
