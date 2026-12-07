@@ -35,8 +35,27 @@ pub enum Format {
     Json,
     #[cfg(feature = "yaml")]
     Yaml,
+}
+
+/// The syntax a layer reads, which is a [`Format`] or one that enum has no variant for.
+///
+/// `Format` is public and exhaustive, so a variant added to it breaks a caller's `match`. KDL
+/// is named here until the next major release can add it there.
+#[derive(Debug, Copy, Clone)]
+enum Syntax {
+    Format(Format),
     #[cfg(feature = "kdl")]
     Kdl,
+}
+
+impl Syntax {
+    fn of(path: &Path) -> Option<Self> {
+        #[cfg(feature = "kdl")]
+        if path.extension().is_some_and(|extension| extension == "kdl") {
+            return Some(Self::Kdl);
+        }
+        Format::of(path).map(Self::Format)
+    }
 }
 
 /// Which XDG base directory a file lives under.
@@ -87,6 +106,9 @@ impl Format {
     /// A path with no extension, or one nobody claims, returns `None` — the caller names the
     /// format itself rather than a guess being made on its behalf. `.myclirc` is TOML in one
     /// CLI and YAML in another, and neither is discoverable from the name.
+    ///
+    /// `.kdl` returns `None` as well: [`FileLayer`] reads it with the `kdl` feature, but this
+    /// enum has no variant for it until the next major release.
     pub fn of(path: &Path) -> Option<Self> {
         match path.extension().and_then(|e| e.to_str()) {
             #[cfg(feature = "toml")]
@@ -97,8 +119,6 @@ impl Format {
             // file is `.yml` and the config next to it is `.yaml` as often as not.
             #[cfg(feature = "yaml")]
             Some("yaml") | Some("yml") => Some(Self::Yaml),
-            #[cfg(feature = "kdl")]
-            Some("kdl") => Some(Self::Kdl),
             _ => None,
         }
     }
@@ -112,7 +132,7 @@ impl Format {
 pub struct FileLayer {
     paths: Vec<PathBuf>,
     scopes: Vec<FileScope>,
-    format: Option<Format>,
+    syntax: Option<Syntax>,
     prefix: Option<String>,
     preprocess: Option<Preprocess>,
 }
@@ -123,7 +143,7 @@ impl FileLayer {
         Self {
             paths: vec![path.into()],
             scopes: vec![scope],
-            format: None,
+            syntax: None,
             prefix: None,
             preprocess: None,
         }
@@ -191,7 +211,7 @@ impl FileLayer {
         Self {
             paths,
             scopes,
-            format: None,
+            syntax: None,
             prefix: None,
             preprocess: None,
         }
@@ -243,7 +263,7 @@ impl FileLayer {
         Self {
             paths: found,
             scopes: vec![scope; found_len],
-            format: None,
+            syntax: None,
             prefix: None,
             preprocess: None,
         }
@@ -251,7 +271,17 @@ impl FileLayer {
 
     /// Read these files as `format`, whatever their names say.
     pub fn as_format(mut self, format: Format) -> Self {
-        self.format = Some(format);
+        self.syntax = Some(Syntax::Format(format));
+        self
+    }
+
+    /// Read these files as KDL, whatever their names say.
+    ///
+    /// A name ending in `.kdl` is read as KDL without this. It is a method of its own, rather
+    /// than a [`Format`] for [`as_format`](Self::as_format), until the next major release.
+    #[cfg(feature = "kdl")]
+    pub fn as_kdl(mut self) -> Self {
+        self.syntax = Some(Syntax::Kdl);
         self
     }
 
@@ -325,9 +355,9 @@ impl FileLayer {
             })?,
             None => text,
         };
-        let format =
-            self.format
-                .or_else(|| Format::of(path))
+        let syntax =
+            self.syntax
+                .or_else(|| Syntax::of(path))
                 .ok_or_else(|| LayerError::Unreadable {
                     source: path.display().to_string(),
                     why: "cannot tell what format this is; name it with `as_format`".to_string(),
@@ -345,13 +375,20 @@ impl FileLayer {
         // and nothing was said. Handing the table over lets the declared type answer: a `map`
         // takes it, a union takes it, a `uint` refuses it and that refusal is the warning.
         let names_a_setting = |key: &str| ctx.registry().names_file_value(key);
-        let flat =
-            parse(format, &text, self.prefix.as_deref(), &names_a_setting).map_err(|why| {
-                LayerError::Unreadable {
-                    source: path.display().to_string(),
-                    why,
-                }
-            })?;
+        let prefix = self.prefix.as_deref();
+        let flat = match syntax {
+            #[cfg(any(feature = "toml", feature = "json", feature = "yaml"))]
+            Syntax::Format(format) => parse(format, &text, prefix, &names_a_setting),
+            // With only `kdl` there is no `Format` to have been given.
+            #[cfg(not(any(feature = "toml", feature = "json", feature = "yaml")))]
+            Syntax::Format(format) => match format {},
+            #[cfg(feature = "kdl")]
+            Syntax::Kdl => parse_kdl(&text, prefix, &names_a_setting),
+        }
+        .map_err(|why| LayerError::Unreadable {
+            source: path.display().to_string(),
+            why,
+        })?;
         for (key, found) in flat {
             let origin = Origin::file(format!("{}#{key}", path.display()), scope);
             match found {
@@ -446,6 +483,7 @@ enum Read {
 /// `parse="list_by_comma"` reads `"a,b"` as two items whether the file said so or not, and a
 /// layer that pre-decided would disagree with the environment about the same setting. Nested
 /// tables become dotted keys, which is the shape the registry is keyed by.
+#[cfg(any(feature = "toml", feature = "json", feature = "yaml"))]
 fn parse(
     format: Format,
     text: &str,
@@ -557,51 +595,6 @@ fn parse(
             };
             let mut flat = Vec::new();
             flatten_yaml(String::new(), value, names_a_setting, &mut flat)?;
-            Ok(flat)
-        }
-        #[cfg(feature = "kdl")]
-        Format::Kdl => {
-            let document =
-                usage::kdl::KdlDocument::parse(text).map_err(|e| kdl_syntax_error(text, &e))?;
-            let root = match prefix {
-                // Only the settings table is read as settings. A file shared with the rest of a
-                // tool's configuration holds nodes these rules were never meant for —
-                // `task "build" { … }` is a value and a table at once, which is fine for a task
-                // and wrong for a setting — and converting the whole document first refused the
-                // file over a node this layer was not pointed at. TOML, JSON and YAML only look
-                // at the shape of the selected table, and so does this.
-                Some(table) => {
-                    let mut found = document
-                        .nodes()
-                        .iter()
-                        .filter(|node| node.name().value() == table);
-                    let Some(node) = found.next() else {
-                        // A file that leaves the table out entirely is allowed.
-                        return Ok(Vec::new());
-                    };
-                    // Two of the table this layer reads is a file that says two things about
-                    // it, and picking one would be guessing which the author meant.
-                    if found.next().is_some() {
-                        return Err(format!("the file sets `{table}` more than once"));
-                    }
-                    match kdl_node(node, table)? {
-                        Kdl::Table(inner) => inner,
-                        // `null` is how a file says a key is not there: the same meaning as a
-                        // table left out must not be the one spelling of it that fails the read.
-                        Kdl::Null => return Ok(Vec::new()),
-                        _ => {
-                            return Err(format!(
-                                "`{table}` should be a table of settings, and is not"
-                            ));
-                        }
-                    }
-                }
-                None => kdl_entries(document.nodes(), "")?,
-            };
-            let mut flat = Vec::new();
-            for (key, value) in &root {
-                flatten_kdl(key.clone(), value, names_a_setting, &mut flat);
-            }
             Ok(flat)
         }
     }
@@ -1019,6 +1012,56 @@ fn yaml_key(key: &yaml_serde::Value) -> Option<String> {
         yaml_serde::Value::Number(n) => Some(n.to_string()),
         _ => None,
     }
+}
+
+/// [`parse`], for KDL.
+#[cfg(feature = "kdl")]
+fn parse_kdl(
+    text: &str,
+    prefix: Option<&str>,
+    names_a_setting: &dyn Fn(&str) -> bool,
+) -> Result<Vec<(String, Read)>, String> {
+    let document = usage::kdl::KdlDocument::parse(text).map_err(|e| kdl_syntax_error(text, &e))?;
+    let root = match prefix {
+        // Only the settings table is read as settings. A file shared with the rest of a
+        // tool's configuration holds nodes these rules were never meant for —
+        // `task "build" { … }` is a value and a table at once, which is fine for a task
+        // and wrong for a setting — and converting the whole document first refused the
+        // file over a node this layer was not pointed at. TOML, JSON and YAML only look
+        // at the shape of the selected table, and so does this.
+        Some(table) => {
+            let mut found = document
+                .nodes()
+                .iter()
+                .filter(|node| node.name().value() == table);
+            let Some(node) = found.next() else {
+                // A file that leaves the table out entirely is allowed.
+                return Ok(Vec::new());
+            };
+            // Two of the table this layer reads is a file that says two things about
+            // it, and picking one would be guessing which the author meant.
+            if found.next().is_some() {
+                return Err(format!("the file sets `{table}` more than once"));
+            }
+            match kdl_node(node, table)? {
+                Kdl::Table(inner) => inner,
+                // `null` is how a file says a key is not there: the same meaning as a
+                // table left out must not be the one spelling of it that fails the read.
+                Kdl::Null => return Ok(Vec::new()),
+                _ => {
+                    return Err(format!(
+                        "`{table}` should be a table of settings, and is not"
+                    ));
+                }
+            }
+        }
+        None => kdl_entries(document.nodes(), "")?,
+    };
+    let mut flat = Vec::new();
+    for (key, value) in &root {
+        flatten_kdl(key.clone(), value, names_a_setting, &mut flat);
+    }
+    Ok(flat)
 }
 
 /// What one node of a KDL settings file holds, once its shape is settled.
@@ -2515,6 +2558,16 @@ mod tests {
             err.to_string().contains("`settings` should be a table"),
             "{err}"
         );
+    }
+
+    #[cfg(feature = "kdl")]
+    #[test]
+    fn a_kdl_file_by_another_name_is_named_as_kdl() {
+        let tree = Tree::new("kdl_rc");
+        let path = tree.write(".hkrc", "jobs 5\n");
+        let layer = FileLayer::at(&path, FileScope::Project).as_kdl();
+        let resolved = resolve(REGISTRY, Layers::new().then(&layer)).expect("should resolve");
+        assert_eq!(resolved.get_key("jobs"), Some(&Value::Int(5)));
     }
 
     #[cfg(feature = "kdl")]
