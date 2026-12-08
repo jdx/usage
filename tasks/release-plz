@@ -86,13 +86,15 @@ if ! echo "$released_versions" | grep -q "^v$cur_version$"; then
     # Dependency order: leaves first, then crates that re-export or depend on them.
     # usage-rs lists usage-config / usage-validation / usage-test as optional deps;
     # cargo publish still requires those packages to exist on crates.io.
+    # usage-lib needs usage-argv and usage-validation; usage-config's `kdl` feature
+    # needs usage-lib at the same version, so usage-lib goes before usage-config.
     publish_crate_if_needed usage-argv
     publish_crate_if_needed usage-derive
-    publish_crate_if_needed usage-config
     publish_crate_if_needed usage-validation
     publish_crate_if_needed usage-test
-    publish_crate_if_needed usage-rs
     publish_crate_if_needed usage-lib
+    publish_crate_if_needed usage-config
+    publish_crate_if_needed usage-rs
     publish_crate_if_needed usage-dynamic
     publish_crate_if_needed clap_usage
     publish_crate_if_needed usage-cli
