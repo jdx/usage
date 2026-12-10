@@ -29,7 +29,7 @@ jobs:
           submodules: recursive
           fetch-depth: 0
           persist-credentials: false
-      - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
         with:
           cache: false
       - name: Create draft release
@@ -99,7 +99,7 @@ jobs:
       - name: Install Rust target
         if: ${{ matrix.target != 'universal-apple-darwin' }}
         run: rustup target add ${{ matrix.target }}
-      - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
         with:
           experimental: true
           cache: false
@@ -283,7 +283,7 @@ jobs:
           gh release upload "$GITHUB_REF_NAME" usage.usage.kdl usage.bash usage.zsh usage.fish usage.powershell --repo "$REPO" --clobber
         env:
           REPO: ${{ github.repository }}
-      - uses: jdx/packslip@9d5b1c469ba90d26b6dbd0a0162e84a95da524d5 # v1.11.5
+      - uses: jdx/packslip@85105b1b987eb6f1e7c90e8a7bb84ac204370749 # v1.11.6
         with:
           commit: ${{ steps.source.outputs.commit }}
           artifacts: dist/usage-*.tar.gz dist/usage-*.zip
@@ -309,7 +309,7 @@ jobs:
         with:
           submodules: recursive
           persist-credentials: false
-      - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
         with:
           cache: false
       - run: gh release edit "${GITHUB_REF_NAME}" --draft=false
@@ -327,7 +327,7 @@ jobs:
           submodules: recursive
           fetch-depth: 0
           persist-credentials: false
-      - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
         with:
           cache: false
       - run: |
@@ -389,7 +389,7 @@ jobs:
       pull-requests: read
       issues: write
       discussions: write
-    uses: jdx/workflows/.github/workflows/comment-release-fixes.yml@5b19a61a1d7ef89cd1f66e08d3578fd78827e463 # v1.3.1
+    uses: jdx/workflows/.github/workflows/comment-release-fixes.yml@292d647ab33822f4f2f10b6704310f979ef80fb4 # v1.3.2
     with:
       tag: ${{ github.ref_name }}
       marker_prefix: usage-fixed-in
