@@ -266,7 +266,8 @@ jobs:
             bin/usage --completions "$shell" > usage.$shell
             test -s usage.$shell
             grep -Fq '__complete_word__' usage.$shell
-            bin/usage __complete_word__ --shell "$shell" --line 'usage ge' | grep -Fq -- 'generate'
+            candidates=$(bin/usage __complete_word__ --shell "$shell" --line 'usage ge')
+            grep -Fq -- 'generate' <<< "$candidates"
           done
           bash -n usage.bash
           zsh -n usage.zsh
