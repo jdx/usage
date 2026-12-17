@@ -33,8 +33,8 @@
     "effect": ">=4.0.0 <5"
   },
   "devDependencies": {
-    "@types/node": "26.6.11",
-    "effect": "4.2.0",
+    "@types/node": "26.6.12",
+    "effect": "4.2.1",
     "typescript": "7.0.2"
   }
 }
