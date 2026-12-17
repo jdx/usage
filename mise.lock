@@ -290,37 +290,37 @@ url = "https://github.com/obi1kenobi/cargo-semver-checks/releases/download/v0.52
 url_api = "https://api.github.com/repos/obi1kenobi/cargo-semver-checks/releases/assets/821018984"
 
 [[tools.go]]
-version = "1.27.4"
+version = "1.27.5"
 backend = "core:go"
-specifiers = ["1.27.4"]
+specifiers = ["1.27.5"]
 
 [tools.go."platforms.linux-arm64"]
-checksum = "sha256:3392582988a273a87ab5043ee1b2c9c17a2c3c00580bf9326c47a2e0aaaeac92"
-url = "https://dl.google.com/go/go1.27.4.linux-arm64.tar.gz"
+checksum = "sha256:6646f0fca41f88090aef3ebbfc2b93a80b33c329f16f8a140302809eea0ebbdb"
+url = "https://dl.google.com/go/go1.27.5.linux-arm64.tar.gz"
 
 [tools.go."platforms.linux-arm64-musl"]
-checksum = "sha256:3392582988a273a87ab5043ee1b2c9c17a2c3c00580bf9326c47a2e0aaaeac92"
-url = "https://dl.google.com/go/go1.27.4.linux-arm64.tar.gz"
+checksum = "sha256:6646f0fca41f88090aef3ebbfc2b93a80b33c329f16f8a140302809eea0ebbdb"
+url = "https://dl.google.com/go/go1.27.5.linux-arm64.tar.gz"
 
 [tools.go."platforms.linux-x64"]
-checksum = "sha256:7226736c2339719cda28fbf3a54d71aa63bcefe376e98cef00034268dab24840"
-url = "https://dl.google.com/go/go1.27.4.linux-amd64.tar.gz"
+checksum = "sha256:174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91"
+url = "https://dl.google.com/go/go1.27.5.linux-amd64.tar.gz"
 
 [tools.go."platforms.linux-x64-musl"]
-checksum = "sha256:7226736c2339719cda28fbf3a54d71aa63bcefe376e98cef00034268dab24840"
-url = "https://dl.google.com/go/go1.27.4.linux-amd64.tar.gz"
+checksum = "sha256:174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91"
+url = "https://dl.google.com/go/go1.27.5.linux-amd64.tar.gz"
 
 [tools.go."platforms.macos-arm64"]
-checksum = "sha256:91a44a2b8a716600ad94a4f143e156116620db8828086a6e3602291be9bd0bb4"
-url = "https://dl.google.com/go/go1.27.4.darwin-arm64.tar.gz"
+checksum = "sha256:fc3e42ad253316ca380b8c79650e5949a2070035240bcba14020400eef19d2b0"
+url = "https://dl.google.com/go/go1.27.5.darwin-arm64.tar.gz"
 
 [tools.go."platforms.macos-x64"]
-checksum = "sha256:2b799377704ef12db39bd254995d5c348c9cc8d86562ca817724390e56c38f43"
-url = "https://dl.google.com/go/go1.27.4.darwin-amd64.tar.gz"
+checksum = "sha256:830cfc7aa9cac957f03908131bee2a0e0e5d5b22f1596e2b5dcdd8740e1ee597"
+url = "https://dl.google.com/go/go1.27.5.darwin-amd64.tar.gz"
 
 [tools.go."platforms.windows-x64"]
-checksum = "sha256:178ab98950ac69ab25069307dc6ade79f3816e414cce95b4da166a115cde1e7e"
-url = "https://dl.google.com/go/go1.27.4.windows-amd64.zip"
+checksum = "sha256:d32fac0b088b92c35df5c230fd5e8a71f3b68c5196c5c53dd349cbcb989e1847"
+url = "https://dl.google.com/go/go1.27.5.windows-amd64.zip"
 
 [[tools.gofumpt]]
 version = "0.12.0"
@@ -363,86 +363,86 @@ url = "https://github.com/mvdan/gofumpt/releases/download/v0.12.0/gofumpt_v0.12.
 url_api = "https://api.github.com/repos/mvdan/gofumpt/releases/assets/549473475"
 
 [[tools.golangci-lint]]
-version = "2.15.0"
+version = "2.16.0"
 backend = "aqua:golangci/golangci-lint"
-specifiers = ["2.15.0"]
+specifiers = ["2.16.0"]
 
 [tools.golangci-lint."platforms.linux-arm64"]
-checksum = "sha256:b4d8f17068b35ee6060cc2f69a16fb48740d706fbba81661c318649c114a6998"
-url = "https://github.com/golangci/golangci-lint/releases/download/v2.15.0/golangci-lint-2.15.0-linux-arm64.tar.gz"
-url_api = "https://api.github.com/repos/golangci/golangci-lint/releases/assets/647132775"
+checksum = "sha256:528fd13315d32c624407cbd1f8e0193cbb469c3911ff5c998fbc5a40091e1066"
+url = "https://github.com/golangci/golangci-lint/releases/download/v2.16.0/golangci-lint-2.16.0-linux-arm64.tar.gz"
+url_api = "https://api.github.com/repos/golangci/golangci-lint/releases/assets/855358713"
 provenance = "github-attestations"
 
 [tools.golangci-lint."platforms.linux-arm64-musl"]
-checksum = "sha256:b4d8f17068b35ee6060cc2f69a16fb48740d706fbba81661c318649c114a6998"
-url = "https://github.com/golangci/golangci-lint/releases/download/v2.15.0/golangci-lint-2.15.0-linux-arm64.tar.gz"
-url_api = "https://api.github.com/repos/golangci/golangci-lint/releases/assets/647132775"
+checksum = "sha256:528fd13315d32c624407cbd1f8e0193cbb469c3911ff5c998fbc5a40091e1066"
+url = "https://github.com/golangci/golangci-lint/releases/download/v2.16.0/golangci-lint-2.16.0-linux-arm64.tar.gz"
+url_api = "https://api.github.com/repos/golangci/golangci-lint/releases/assets/855358713"
 provenance = "github-attestations"
 
 [tools.golangci-lint."platforms.linux-x64"]
-checksum = "sha256:9b7fe6a6bf6334b98decf8d86b11415ea7889afdabdd1959fdce23af2a9ebcea"
-url = "https://github.com/golangci/golangci-lint/releases/download/v2.15.0/golangci-lint-2.15.0-linux-amd64.tar.gz"
-url_api = "https://api.github.com/repos/golangci/golangci-lint/releases/assets/647132535"
+checksum = "sha256:9bb2f6f4a1d527a30f4dbf185efcb6435e86578f3bef62eb0a476467ca15e758"
+url = "https://github.com/golangci/golangci-lint/releases/download/v2.16.0/golangci-lint-2.16.0-linux-amd64.tar.gz"
+url_api = "https://api.github.com/repos/golangci/golangci-lint/releases/assets/855358433"
 provenance = "github-attestations"
 
 [tools.golangci-lint."platforms.linux-x64-musl"]
-checksum = "sha256:9b7fe6a6bf6334b98decf8d86b11415ea7889afdabdd1959fdce23af2a9ebcea"
-url = "https://github.com/golangci/golangci-lint/releases/download/v2.15.0/golangci-lint-2.15.0-linux-amd64.tar.gz"
-url_api = "https://api.github.com/repos/golangci/golangci-lint/releases/assets/647132535"
+checksum = "sha256:9bb2f6f4a1d527a30f4dbf185efcb6435e86578f3bef62eb0a476467ca15e758"
+url = "https://github.com/golangci/golangci-lint/releases/download/v2.16.0/golangci-lint-2.16.0-linux-amd64.tar.gz"
+url_api = "https://api.github.com/repos/golangci/golangci-lint/releases/assets/855358433"
 provenance = "github-attestations"
 
 [tools.golangci-lint."platforms.macos-arm64"]
-checksum = "sha256:d1e409481a8ca846c4bc97e781eb5cb1bd5c23353a0b3977a1cbda1b1b6447d5"
-url = "https://github.com/golangci/golangci-lint/releases/download/v2.15.0/golangci-lint-2.15.0-darwin-arm64.tar.gz"
-url_api = "https://api.github.com/repos/golangci/golangci-lint/releases/assets/647132534"
+checksum = "sha256:8f3104e0d219eab74e020263cc3b7a19f5b8868bbf4778ccce2eaaa86bfe5bcf"
+url = "https://github.com/golangci/golangci-lint/releases/download/v2.16.0/golangci-lint-2.16.0-darwin-arm64.tar.gz"
+url_api = "https://api.github.com/repos/golangci/golangci-lint/releases/assets/855358600"
 provenance = "github-attestations"
 
 [tools.golangci-lint."platforms.macos-x64"]
-checksum = "sha256:767b899a28285e88ded2823d5dcc4bc5ef681173eb2d80f029a7b17ee4ece3b8"
-url = "https://github.com/golangci/golangci-lint/releases/download/v2.15.0/golangci-lint-2.15.0-darwin-amd64.tar.gz"
-url_api = "https://api.github.com/repos/golangci/golangci-lint/releases/assets/647132753"
+checksum = "sha256:7710ab59de86192b35ec8426689c2f872a76ee4bd9bb32d1b5250a46bcdbe073"
+url = "https://github.com/golangci/golangci-lint/releases/download/v2.16.0/golangci-lint-2.16.0-darwin-amd64.tar.gz"
+url_api = "https://api.github.com/repos/golangci/golangci-lint/releases/assets/855358190"
 provenance = "github-attestations"
 
 [tools.golangci-lint."platforms.windows-x64"]
-checksum = "sha256:cd7ea6063c95de245e17e5246e42bdc14bb221792c429dbd239ab3a6ade6ca6a"
-url = "https://github.com/golangci/golangci-lint/releases/download/v2.15.0/golangci-lint-2.15.0-windows-amd64.zip"
-url_api = "https://api.github.com/repos/golangci/golangci-lint/releases/assets/647132900"
+checksum = "sha256:56481aba18cd0c47d93598c85e369090375e83c0ee1da0b4e08f381d6cec8219"
+url = "https://github.com/golangci/golangci-lint/releases/download/v2.16.0/golangci-lint-2.16.0-windows-amd64.zip"
+url_api = "https://api.github.com/repos/golangci/golangci-lint/releases/assets/855358401"
 provenance = "github-attestations"
 
 [[tools.hk]]
-version = "2.16.0"
+version = "2.17.0"
 backend = "packslip:github.com/jdx/hk"
 specifiers = ["latest"]
 unsupported_platforms = ["macos-x64"]
 
 [tools.hk."platforms.linux-arm64"]
-checksum = "sha256:9085cf9a8eaaf9b29044490c61f496042fda8d154520c738e169d98b1f04bdd1"
-url = "https://github.com/jdx/hk/releases/download/v2.16.0/hk-aarch64-unknown-linux-gnu.tar.gz"
+checksum = "sha256:4047c05417dc301a932798982522f14f72a78cdc860eeb599b89bcf077c93e8a"
+url = "https://github.com/jdx/hk/releases/download/v2.17.0/hk-aarch64-unknown-linux-gnu.tar.gz"
 signer = "sigstore-oidc:https://github.com/jdx/hk/.github/workflows/release.yml"
 
 [tools.hk."platforms.linux-arm64-musl"]
-checksum = "sha256:70d743e389f82e235af8a82ce6713fd476df2cf1e87f3f9205e3766bc916e2c2"
-url = "https://github.com/jdx/hk/releases/download/v2.16.0/hk-aarch64-unknown-linux-musl.tar.gz"
+checksum = "sha256:e1281eb807a5669883f9e780df75946a5afa256eb57a9ad1dd14de8274648d8e"
+url = "https://github.com/jdx/hk/releases/download/v2.17.0/hk-aarch64-unknown-linux-musl.tar.gz"
 signer = "sigstore-oidc:https://github.com/jdx/hk/.github/workflows/release.yml"
 
 [tools.hk."platforms.linux-x64"]
-checksum = "sha256:d6c0cc24138dadf16ac63f815316db3a7d596868f49b6ac11cde2f7c9add1a33"
-url = "https://github.com/jdx/hk/releases/download/v2.16.0/hk-x86_64-unknown-linux-gnu.tar.gz"
+checksum = "sha256:4b26bcfcd51d96dbaa40ef0e879a3c2bb85afdc8a02a5d0557b16a81d1de6ea8"
+url = "https://github.com/jdx/hk/releases/download/v2.17.0/hk-x86_64-unknown-linux-gnu.tar.gz"
 signer = "sigstore-oidc:https://github.com/jdx/hk/.github/workflows/release.yml"
 
 [tools.hk."platforms.linux-x64-musl"]
-checksum = "sha256:07c6788856b0edac082560da781104e12352521b3d020e5cde52cf40306ccd43"
-url = "https://github.com/jdx/hk/releases/download/v2.16.0/hk-x86_64-unknown-linux-musl.tar.gz"
+checksum = "sha256:3a0d34071dc225bb2bc56dd830e7962e68d9e05478197e1f9675bd53cdb913d9"
+url = "https://github.com/jdx/hk/releases/download/v2.17.0/hk-x86_64-unknown-linux-musl.tar.gz"
 signer = "sigstore-oidc:https://github.com/jdx/hk/.github/workflows/release.yml"
 
 [tools.hk."platforms.macos-arm64"]
-checksum = "sha256:490bf2fe9746f50843066825d7b3e0d0cd66b7d9f84d3bcba74fb3d66e271aaf"
-url = "https://github.com/jdx/hk/releases/download/v2.16.0/hk-aarch64-apple-darwin.tar.gz"
+checksum = "sha256:94db40b99a4d05aed3050790f97338401302f29f161f354aee1e79bcd4a3389a"
+url = "https://github.com/jdx/hk/releases/download/v2.17.0/hk-aarch64-apple-darwin.tar.gz"
 signer = "sigstore-oidc:https://github.com/jdx/hk/.github/workflows/release.yml"
 
 [tools.hk."platforms.windows-x64"]
-checksum = "sha256:5b2f5ec85f960d9c25ee066a54b18351fa92e46cb6ed46f4fad21d68caa10bd0"
-url = "https://github.com/jdx/hk/releases/download/v2.16.0/hk-x86_64-pc-windows-msvc.zip"
+checksum = "sha256:9da1c6ba2225b7e8f0677cfcab94073a0d16cc5587e31a30e58340513636fda8"
+url = "https://github.com/jdx/hk/releases/download/v2.17.0/hk-x86_64-pc-windows-msvc.zip"
 signer = "sigstore-oidc:https://github.com/jdx/hk/.github/workflows/release.yml"
 
 [[tools.jactionlint]]
