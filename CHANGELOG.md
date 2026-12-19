@@ -1,5 +1,15 @@
 # Changelog
 
+## [7.6.2](https://github.com/jdx/usage/compare/v7.6.1..v7.6.2) - 2026-12-19
+
+### 🛡️ Security
+
+- replace jactionlint with arbitre by [@jdx](https://github.com/jdx) in [#1725](https://github.com/jdx/usage/pull/1725)
+
+### 🔍 Other Changes
+
+- use the hk arbitre builtin by [@jdx](https://github.com/jdx) in [#1727](https://github.com/jdx/usage/pull/1727)
+
 ## [7.6.1](https://github.com/jdx/usage/compare/v7.6.0..v7.6.1) - 2026-12-18
 
 ### 🛡️ Security
