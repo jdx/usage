@@ -93,8 +93,9 @@ documentation for resolvers the CLI already owns, not extra runtime layers:
 | --------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `prefix = "task"`                                                           | Prefix every field's key in this struct                                                                                                                                    |
 | `rename_all_keys = "kebab-case"`                                            | Case the keys taken from field names (same values as `rename_all`). `key`, `prefix`, `alias`, `env` and a flag's `setting` stay as written; a flattened group sets its own |
+| `file_format = "toml"`                                                      | Default format applied to every `file(...)` on this struct that omits `format = "…"`                                                                                       |
 | `source(kind = "git", name = "git config", doc_hint = "…", set_hint = "…")` | A custom source kind's display metadata. Repeatable; kinds are written in sorted order                                                                                     |
-| `file(path = "ex.toml", findup, scope = "project", format = "toml")`        | A config file in the documented precedence chain. Repeatable; **declaration order is precedence**, last wins                                                               |
+| `file(path = "ex.toml", findup, scope = "project", format = "toml")`        | A config file in the documented precedence chain. Repeatable; **declaration order is precedence**, last wins. Use `paths("a.toml", "b.toml")` to list several in one block |
 | `file(path = "ex/config.toml", xdg = "config", format = "toml")`            | XDG config, data, state, cache, or runtime locations; expands into their standard precedence in the emitted spec                                                           |
 
 `source` and `file` belong to the struct they are written on. Flattening another `Config`
@@ -179,7 +180,12 @@ let (cli, cli_layer) = Ex::parse_from_with_settings(&argv)?;
 let env = EnvLayer::from_process();
 // FileLayer needs a format feature on usage-config (`toml`, `json`, `yaml`, or `kdl`).
 let user_and_system = FileLayer::xdg(XdgBase::Config, "ex/config.toml");
-let project = FileLayer::find_up("ex.toml", &cwd, None, FileScope::Project);
+let project = FileLayer::find_up_all(
+    &[".config/ex.toml", ".config/ex.local.toml", "ex.toml", "ex.local.toml"],
+    &cwd,
+    None,
+    FileScope::Project,
+);
 let resolved = resolve(
     Settings::SETTINGS_REGISTRY,
     Layers::new()

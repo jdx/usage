@@ -783,3 +783,42 @@ fn rename_all_keys_cases_field_names_and_leaves_written_keys_alone() {
     );
     assert_eq!(Cased::SETTINGS_PROPS[2].aliases, ["ui.old_name"]);
 }
+
+#[derive(Config)]
+#[usage(
+    file_format = "toml",
+    file(path = "ex/config.toml", xdg = "config"),
+    file(
+        paths(".config/ex.toml", ".config/ex.local.toml", "ex.toml", "ex.local.toml"),
+        findup
+    )
+)]
+#[allow(dead_code)]
+struct MultiPathSettings {
+    #[usage(default = 4)]
+    jobs: u64,
+}
+
+#[test]
+fn multi_path_file_declarations_expand_in_order_without_duplicated_attributes() {
+    let kdl = MultiPathSettings::spec_kdl();
+    let expected = [
+        "file \"$XDG_CONFIG_DIRS/ex/config.toml\" scope=\"system\" format=\"toml\"",
+        "file \"$XDG_CONFIG_HOME/ex/config.toml\" scope=\"global\" format=\"toml\"",
+        "file \".config/ex.toml\" findup=#true format=\"toml\"",
+        "file \".config/ex.local.toml\" findup=#true format=\"toml\"",
+        "file \"ex.toml\" findup=#true format=\"toml\"",
+        "file \"ex.local.toml\" findup=#true format=\"toml\"",
+    ];
+    let positions: Vec<usize> = expected
+        .iter()
+        .map(|entry| {
+            kdl.find(entry)
+                .unwrap_or_else(|| panic!("missing `{entry}` in:\n{kdl}"))
+        })
+        .collect();
+    assert!(
+        positions.windows(2).all(|pair| pair[0] < pair[1]),
+        "files must appear in ascending precedence:\n{kdl}"
+    );
+}

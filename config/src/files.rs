@@ -98,6 +98,32 @@ impl XdgEnv {
             runtime_dir: std::env::var_os("XDG_RUNTIME_DIR"),
         }
     }
+
+    fn from_iter<K, V>(vars: impl IntoIterator<Item = (K, V)>) -> Self
+    where
+        K: AsRef<std::ffi::OsStr>,
+        V: AsRef<std::ffi::OsStr>,
+    {
+        let mut env = Self::default();
+        for (key, val) in vars {
+            let Some(name) = key.as_ref().to_str() else {
+                continue;
+            };
+            let value = val.as_ref().to_os_string();
+            match name {
+                "HOME" => env.home = Some(value),
+                "XDG_CONFIG_HOME" => env.config_home = Some(value),
+                "XDG_CONFIG_DIRS" => env.config_dirs = Some(value),
+                "XDG_DATA_HOME" => env.data_home = Some(value),
+                "XDG_DATA_DIRS" => env.data_dirs = Some(value),
+                "XDG_STATE_HOME" => env.state_home = Some(value),
+                "XDG_CACHE_HOME" => env.cache_home = Some(value),
+                "XDG_RUNTIME_DIR" => env.runtime_dir = Some(value),
+                _ => {}
+            }
+        }
+        env
+    }
 }
 
 impl Format {
@@ -168,9 +194,27 @@ impl FileLayer {
         Self::xdg_from(base, path, XdgEnv::from_process())
     }
 
+    /// [`FileLayer::xdg`] reading XDG variables from `vars` instead of the
+    /// process environment, so tests never need to mutate process state.
+    pub fn xdg_with_env<K, V>(
+        base: XdgBase,
+        path: impl AsRef<Path>,
+        vars: impl IntoIterator<Item = (K, V)>,
+    ) -> Self
+    where
+        K: AsRef<std::ffi::OsStr>,
+        V: AsRef<std::ffi::OsStr>,
+    {
+        let path = path.as_ref();
+        assert!(
+            is_xdg_relative(path),
+            "an XDG path must be relative to its base and cannot traverse a parent"
+        );
+        Self::xdg_from(base, path, XdgEnv::from_iter(vars))
+    }
+
     fn xdg_from(base: XdgBase, path: &Path, env: XdgEnv) -> Self {
-        let mut paths = Vec::new();
-        let mut scopes = Vec::new();
+        let mut candidates: Vec<(PathBuf, FileScope)> = Vec::new();
 
         let system_dirs: Vec<PathBuf> = match base {
             XdgBase::Config => xdg_dirs(env.config_dirs, &["/etc/xdg"]),
@@ -180,8 +224,7 @@ impl FileLayer {
         // XDG *_DIRS are highest-precedence first, while one FileLayer is merged in the order
         // stored. Reverse them so the first directory gets the last word.
         for dir in system_dirs.into_iter().rev() {
-            paths.push(dir.join(path));
-            scopes.push(FileScope::System);
+            candidates.push((dir.join(path), FileScope::System));
         }
 
         let (user, fallback) = match base {
@@ -204,9 +247,20 @@ impl FileLayer {
                 .map(|(dir, suffix)| dir.join(suffix)),
         };
         if let Some(dir) = user_dir {
-            paths.push(dir.join(path));
-            scopes.push(FileScope::Global);
+            candidates.push((dir.join(path), FileScope::Global));
         }
+
+        // Deduplicate while keeping the highest-precedence (latest) entry, so
+        // `XDG_CONFIG_DIRS` repeating a directory or overlapping `XDG_CONFIG_HOME`
+        // does not read the same file twice or duplicate its warnings.
+        let mut kept: Vec<(PathBuf, FileScope)> = Vec::with_capacity(candidates.len());
+        for (candidate, scope) in candidates.into_iter().rev() {
+            if !kept.iter().any(|(existing, _)| existing == &candidate) {
+                kept.push((candidate, scope));
+            }
+        }
+        kept.reverse();
+        let (paths, scopes) = kept.into_iter().unzip();
 
         Self {
             paths,
@@ -232,6 +286,23 @@ impl FileLayer {
         ceiling: Option<&Path>,
         scope: FileScope,
     ) -> Self {
+        Self::find_up_all(&[name], from, ceiling, scope)
+    }
+
+    /// Several file names looked for in `from` and every directory above it, stopping at
+    /// `ceiling`.
+    ///
+    /// `names` are ordered from lowest to highest precedence within one directory — for
+    /// example `&[".config/ex.toml", ".config/ex.local.toml", "ex.toml", "ex.local.toml"]` —
+    /// and every file in a nearer directory outranks every file in a farther one. Calling
+    /// [`FileLayer::find_up`] separately for each name would instead let a parent directory's
+    /// `.local.toml` beat a child directory's base file.
+    pub fn find_up_all(
+        names: &[&str],
+        from: impl AsRef<Path>,
+        ceiling: Option<&Path>,
+        scope: FileScope,
+    ) -> Self {
         // The same normalization on both sides, because the comparison below is between path
         // components: a caller who passed a relative ceiling — or one reached through a symlink,
         // or one holding a `..` — matched nothing and either walked to the filesystem root or
@@ -240,7 +311,7 @@ impl FileLayer {
         let from = normalize(from.as_ref());
         let ceiling = ceiling.map(normalize);
 
-        let mut found = Vec::new();
+        let mut dirs = Vec::new();
         let mut dir = Some(from.as_path());
         while let Some(current) = dir {
             // Above the ceiling, or never inside it: stop without reading. A ceiling that is
@@ -252,13 +323,20 @@ impl FileLayer {
             {
                 break;
             }
-            found.push(current.join(name));
+            dirs.push(current);
             if ceiling.as_deref() == Some(current) {
                 break;
             }
             dir = current.parent();
         }
-        found.reverse();
+        dirs.reverse();
+
+        let mut found = Vec::with_capacity(dirs.len() * names.len());
+        for current in dirs {
+            for name in names {
+                found.push(current.join(name));
+            }
+        }
         let found_len = found.len();
         Self {
             paths: found,
@@ -1974,6 +2052,64 @@ mod tests {
             unbounded.paths().len() > 3,
             "without a ceiling the walk reaches the root: {:?}",
             unbounded.paths()
+        );
+    }
+
+    #[cfg(feature = "toml")]
+    #[test]
+    fn find_up_all_orders_names_within_each_dir_and_nearer_dir_beats_farther() {
+        let tree = Tree::new("findup_all");
+        tree.write("ex.local.toml", "jobs = 2\n");
+        tree.write(
+            ".config/ex.toml",
+            "jobs = 1\n[task]\noutput = \"interleave\"\n",
+        );
+        let deep = tree.0.join("sub");
+        std::fs::create_dir_all(&deep).expect("dirs");
+        tree.write("sub/.config/ex.toml", "jobs = 9\n");
+
+        let layer = FileLayer::find_up_all(
+            &[
+                ".config/ex.toml",
+                ".config/ex.local.toml",
+                "ex.toml",
+                "ex.local.toml",
+            ],
+            &deep,
+            Some(&tree.0),
+            FileScope::Project,
+        );
+        let resolved = resolve(REGISTRY, Layers::new().then(&layer)).expect("should resolve");
+        // sub/.config/ex.toml outranks root/ex.local.toml.
+        assert_eq!(resolved.get_key("jobs"), Some(&Value::Int(9)));
+        // Keys only set in root/.config/ex.toml still apply.
+        assert_eq!(
+            resolved.get_key("task.output"),
+            Some(&Value::String("interleave".into()))
+        );
+    }
+
+    #[cfg(feature = "toml")]
+    #[test]
+    fn xdg_with_env_deduplicates_overlapping_config_dirs_and_config_home() {
+        let tree = Tree::new("xdg_dedup");
+        tree.write("cfg/ex/config.toml", "jobs = 7\nunknown_key = true\n");
+        let cfg_dir = tree.0.join("cfg").to_string_lossy().into_owned();
+        let layer = FileLayer::xdg_with_env(
+            XdgBase::Config,
+            "ex/config.toml",
+            [
+                ("XDG_CONFIG_HOME", cfg_dir.as_str()),
+                ("XDG_CONFIG_DIRS", cfg_dir.as_str()),
+            ],
+        );
+        assert_eq!(layer.paths().len(), 1, "{:?}", layer.paths());
+        let resolved = resolve(REGISTRY, Layers::new().then(&layer)).expect("should resolve");
+        assert_eq!(resolved.get_key("jobs"), Some(&Value::Int(7)));
+        assert_eq!(resolved.warnings.len(), 1, "{:?}", resolved.warnings);
+        assert_eq!(
+            resolved.origin_key("jobs").unwrap().trust,
+            crate::source::Trust::Operator
         );
     }
 

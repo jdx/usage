@@ -318,6 +318,7 @@ impl Config {
 
         let mut prefix = None;
         let mut rename_all_keys = None;
+        let mut file_format = None;
         let mut sources = Vec::new();
         let mut files = Vec::new();
         for attr in attrs(&input.attrs) {
@@ -325,14 +326,30 @@ impl Config {
                 match ident_of(meta.path()).as_str() {
                     "prefix" => prefix = Some(string_value(&meta)?),
                     "rename_all_keys" => rename_all_keys = Some(CasingStyle::parse(&meta)?),
+                    "file_format" => {
+                        if file_format.is_some() {
+                            return Err(syn::Error::new_spanned(
+                                &meta,
+                                "`file_format` is given twice",
+                            ));
+                        }
+                        file_format = Some(string_value(&meta)?);
+                    }
                     "source" => sources.push(source_decl(&meta)?),
-                    "file" => files.push(file_decl(&meta)?),
+                    "file" => files.extend(file_decl(&meta)?),
                     other => {
                         return Err(syn::Error::new_spanned(
                             meta.path(),
                             format!("usage::Config does not understand `{other}` on the struct"),
                         ));
                     }
+                }
+            }
+        }
+        if let Some(default_fmt) = &file_format {
+            for file in &mut files {
+                if file.format.is_none() {
+                    file.format = Some(default_fmt.clone());
                 }
             }
         }
@@ -483,14 +500,14 @@ fn source_decl(meta: &Meta) -> syn::Result<Source> {
     })
 }
 
-fn file_decl(meta: &Meta) -> syn::Result<File> {
+fn file_decl(meta: &Meta) -> syn::Result<Vec<File>> {
     let Meta::List(_) = meta else {
         return Err(syn::Error::new_spanned(
             meta,
             "a config file is `file(path = \"ex.toml\", findup, scope = \"project\")`",
         ));
     };
-    let mut path = None;
+    let mut paths: Option<Vec<String>> = None;
     let mut findup = false;
     let mut saw_findup = false;
     let mut xdg = None;
@@ -499,11 +516,18 @@ fn file_decl(meta: &Meta) -> syn::Result<File> {
     let mut format = None;
     for item in nested_meta(meta)? {
         match ident_of(item.path()).as_str() {
-            "path" => {
-                if path.is_some() {
+            "path" | "paths" => {
+                if paths.is_some() {
                     return Err(syn::Error::new_spanned(&item, "`path` is given twice"));
                 }
-                path = Some(string_value(&item)?);
+                let list = strings(&item)?;
+                if list.is_empty() {
+                    return Err(syn::Error::new_spanned(
+                        &item,
+                        "a config file needs at least one path",
+                    ));
+                }
+                paths = Some(list);
             }
             "findup" => {
                 if saw_findup {
@@ -565,21 +589,15 @@ fn file_decl(meta: &Meta) -> syn::Result<File> {
                 return Err(syn::Error::new_spanned(
                     item.path(),
                     format!(
-                        "a config file does not understand `{other}`; use `path`, `findup`, \
-                         `xdg`, `scope`, or `format`"
+                        "a config file does not understand `{other}`; use `path`, `paths`, \
+                         `findup`, `xdg`, `scope`, or `format`"
                     ),
                 ));
             }
         }
     }
-    let path =
-        path.ok_or_else(|| syn::Error::new_spanned(meta, "a config file needs `path = \"...\"`"))?;
-    if path.is_empty() {
-        return Err(syn::Error::new_spanned(
-            meta,
-            "a config file path cannot be empty",
-        ));
-    }
+    let paths = paths
+        .ok_or_else(|| syn::Error::new_spanned(meta, "a config file needs `path = \"...\"`"))?;
     if xdg.is_some() && (saw_findup || saw_scope) {
         return Err(syn::Error::new_spanned(
             meta,
@@ -587,19 +605,29 @@ fn file_decl(meta: &Meta) -> syn::Result<File> {
              `scope`",
         ));
     }
-    if xdg.is_some() && std::path::Path::new(&path).is_absolute() {
-        return Err(syn::Error::new_spanned(
-            meta,
-            "an XDG config file path must be relative to the XDG config directories",
-        ));
+    let mut out = Vec::with_capacity(paths.len());
+    for path in paths {
+        if path.is_empty() {
+            return Err(syn::Error::new_spanned(
+                meta,
+                "a config file path cannot be empty",
+            ));
+        }
+        if xdg.is_some() && std::path::Path::new(&path).is_absolute() {
+            return Err(syn::Error::new_spanned(
+                meta,
+                "an XDG config file path must be relative to the XDG config directories",
+            ));
+        }
+        out.push(File {
+            path,
+            findup,
+            xdg,
+            scope,
+            format: format.clone(),
+        });
     }
-    Ok(File {
-        path,
-        findup,
-        xdg,
-        scope,
-        format,
-    })
+    Ok(out)
 }
 
 impl Field {
@@ -2481,6 +2509,19 @@ mod tests {
             #[usage(file(path = "ex.toml", findup, scope = "project"))]
             #[usage(file(path = "ex/config.toml", xdg = "config", format = "toml"))]
             struct Settings {
+                jobs: u64,
+            }
+        "#,
+        );
+
+        accepted(
+            r#"
+            #[usage(
+                file_format = "toml",
+                file(path = "ex/config.toml", xdg = "config"),
+                file(paths(".config/ex.toml", ".config/ex.local.toml", "ex.toml", "ex.local.toml"), findup),
+            )]
+            struct MultiFileSettings {
                 jobs: u64,
             }
         "#,
