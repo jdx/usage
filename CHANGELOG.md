@@ -1,5 +1,23 @@
 # Changelog
 
+## [7.7.0](https://github.com/jdx/usage/compare/v7.6.1..v7.7.0) - 2026-12-20
+
+### 🚀 Features
+
+- **(config)** support multi-path find-up and file declarations by [@jdx](https://github.com/jdx) in [#1729](https://github.com/jdx/usage/pull/1729)
+
+### 🛡️ Security
+
+- replace jactionlint with arbitre by [@jdx](https://github.com/jdx) in [#1725](https://github.com/jdx/usage/pull/1725)
+
+### 🔍 Other Changes
+
+- use the hk arbitre builtin by [@jdx](https://github.com/jdx) in [#1727](https://github.com/jdx/usage/pull/1727)
+
+### 📦️ Dependency Updates
+
+- bump mbx to 2.4.0 by [@jdx](https://github.com/jdx) in [#1728](https://github.com/jdx/usage/pull/1728)
+
 ## [7.6.1](https://github.com/jdx/usage/compare/v7.6.0..v7.6.1) - 2026-12-18
 
 ### 🛡️ Security
