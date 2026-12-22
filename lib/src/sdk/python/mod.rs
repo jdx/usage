@@ -1017,6 +1017,9 @@ fn render_flag_build_py(flag: &SpecFlag, w: &mut CodeWriter) {
         format!("--{}", escape_py_string(long))
     } else if let Some(short) = flag.short.first() {
         format!("-{short}")
+    } else if let Some(negate) = flag.negate.as_ref().filter(|_| flag.count) {
+        // A count flag with no other spelling is counted by its negation.
+        escape_py_string(negate)
     } else {
         format!("--{}", escape_py_string(&flag.name))
     };

@@ -812,6 +812,7 @@ bin "demo"
 flag "color:" negate="--color"
 flag "raw:" negate="--no-raw" var=#true default=#true
 flag "quiet:" negate="--quiet" count=#true
+flag "loud:" negate="--no-loud" count=#true
 "#
         .parse()
         .unwrap();
@@ -856,6 +857,9 @@ flag "quiet:" negate="--quiet" count=#true
                 SdkLanguage::TypeScript => r#"i < flags.quiet; i++) { result.push("--quiet"); }"#,
             };
             assert!(client.contains(count), "{file} lacks {count}:\n{client}");
+            // The name is not a spelling, so a count is sent as the negation.
+            assert!(client.contains(r#""--no-loud""#), "{client}");
+            assert!(!client.contains(r#""--loud""#), "{client}");
             if matches!(language, SdkLanguage::Python) {
                 let types = &output
                     .files
