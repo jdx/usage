@@ -268,27 +268,44 @@ pub(crate) fn output_methods(
         .collect()
 }
 
-/// A selector as the words a client puts on the command line, joined into `--flag=value`
-/// where the selecting flag refuses a detached value.
+/// A selector as the words a client puts on the command line: the flag in its dashed
+/// spelling, joined into `--flag=value` where it refuses a detached value.
 fn selector_words(spec: &Spec, chain: &[&SpecCommand], selector: &Selector) -> Vec<String> {
-    let Selector::Value { flag, value } = selector else {
-        return selector.argv();
-    };
+    let name = selector.flag();
     // Nearest declaration first; only a global is inherited from further up.
     let own = chain.last().copied().unwrap_or(&spec.cmd);
     let inherited = std::iter::once(&spec.cmd)
         .chain(chain.iter().copied())
         .rev()
         .flat_map(|cmd| cmd.flags.iter().filter(|f| f.global));
-    let declared = own
+    let Some(declared) = own
         .flags
         .iter()
         .chain(inherited)
-        .find(|f| flag_names(f, flag));
-    if declared.is_some_and(|f| f.require_equals) {
-        vec![format!("{flag}={value}")]
+        .find(|f| flag_names(f, name))
+    else {
+        return selector.argv();
+    };
+    // `select "format"` names the flag without its dashes, which a CLI would not read.
+    let spelling = if name.starts_with('-') {
+        name.to_string()
+    } else if declared.long.iter().any(|l| l == name) {
+        format!("--{name}")
+    } else if declared.short.iter().any(|s| s.to_string() == name) {
+        format!("-{name}")
+    } else if let Some(long) = declared.long.first() {
+        format!("--{long}")
+    } else if let Some(short) = declared.short.first() {
+        format!("-{short}")
     } else {
-        selector.argv()
+        name.to_string()
+    };
+    match selector {
+        Selector::Present { .. } => vec![spelling],
+        Selector::Value { value, .. } if declared.require_equals => {
+            vec![format!("{spelling}={value}")]
+        }
+        Selector::Value { value, .. } => vec![spelling, value.clone()],
     }
 }
 
@@ -756,5 +773,28 @@ cmd "show" {
                 assert!(client.contains(line), "{file} lacks {line}:\n{client}");
             }
         }
+    }
+
+    #[test]
+    fn dashless_selectors_take_the_declared_spelling() {
+        let spec: Spec = r#"
+bin "demo"
+cmd "show" {
+    flag "--format <FORMAT>" require_equals=#true
+    flag "--lines"
+    select "format"
+    output "json" framing="json"
+    output "ndjson" framing="jsonl" select="lines"
+}
+"#
+        .parse()
+        .unwrap();
+        let cmd = &spec.cmd.subcommands["show"];
+        let words: Vec<_> = output_methods(cmd, &spec, "demo")
+            .into_iter()
+            .map(|method| method.select)
+            .collect();
+
+        assert_eq!(words, [vec!["--format=json"], vec!["--lines"]]);
     }
 }
