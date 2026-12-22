@@ -1022,16 +1022,23 @@ fn render_flag_build_py(flag: &SpecFlag, w: &mut CodeWriter) {
     };
 
     if flag.arg.is_some() {
+        // A `require_equals` flag refuses a detached value, so the two travel as one word.
+        let add = |value: &str| {
+            if flag.require_equals {
+                format!("result.append(\"{flag_arg_name}=\" + str({value}))")
+            } else {
+                format!("result.extend([\"{flag_arg_name}\", str({value})])")
+            }
+        };
         if flag.var {
             w.line(&format!("if flags.{prop_name} is not None:"));
             w.indent();
-            w.line(&format!(
-                "for v in flags.{prop_name}: result.extend([\"{flag_arg_name}\", str(v)])"
-            ));
+            w.line(&format!("for v in flags.{prop_name}: {}", add("v")));
             w.dedent();
         } else {
             w.line(&format!(
-                "if flags.{prop_name} is not None: result.extend([\"{flag_arg_name}\", str(flags.{prop_name})])"
+                "if flags.{prop_name} is not None: {}",
+                add(&format!("flags.{prop_name}"))
             ));
         }
     } else if let Some(negate) = flag.negation_only_spelling() {
