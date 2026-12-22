@@ -390,7 +390,7 @@ fn render_flags_dataclass(
                             sanitize_py_comment(default_val)
                         )
                     }
-                } else if flag.arg.is_none() {
+                } else if flag.arg.is_none() && !flag.var {
                     // boolean with default
                     match default_val.as_str() {
                         "true" | "#true" => format!("{prop_name}: {py_type} = True"),
@@ -405,7 +405,7 @@ fn render_flags_dataclass(
                         }
                     }
                 } else if flag.var {
-                    // var flag with a default — list defaults are mutable and forbidden in dataclasses.
+                    // var flag, boolean or not, with a default — list defaults are mutable and forbidden in dataclasses.
                     // use None and preserve the intended default in a comment.
                     format!(
                         "{prop_name}: Optional[{py_type}] = None  # default: {}",
