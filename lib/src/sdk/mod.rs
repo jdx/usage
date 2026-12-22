@@ -259,13 +259,37 @@ pub(crate) fn output_methods(
                     Selector::Value { flag, .. } => Some(flag.trim_start_matches('-').to_string()),
                     Selector::Present { .. } => None,
                 },
-                select: selector.argv(),
+                select: selector_words(spec, &chain, &selector),
                 suffix,
                 framing: output.framing,
                 help: output.help.clone(),
             })
         })
         .collect()
+}
+
+/// A selector as the words a client puts on the command line, joined into `--flag=value`
+/// where the selecting flag refuses a detached value.
+fn selector_words(spec: &Spec, chain: &[&SpecCommand], selector: &Selector) -> Vec<String> {
+    let Selector::Value { flag, value } = selector else {
+        return selector.argv();
+    };
+    // Nearest declaration first; only a global is inherited from further up.
+    let own = chain.last().copied().unwrap_or(&spec.cmd);
+    let inherited = std::iter::once(&spec.cmd)
+        .chain(chain.iter().copied())
+        .rev()
+        .flat_map(|cmd| cmd.flags.iter().filter(|f| f.global));
+    let declared = own
+        .flags
+        .iter()
+        .chain(inherited)
+        .find(|f| flag_names(f, flag));
+    if declared.is_some_and(|f| f.require_equals) {
+        vec![format!("{flag}={value}")]
+    } else {
+        selector.argv()
+    }
 }
 
 /// Whether a flag answers to a selector spelling, dashes or not.
@@ -674,5 +698,63 @@ mod tests {
                 .collect::<Vec<_>>(),
             [130, 2, 3]
         );
+    }
+
+    #[test]
+    fn require_equals_joins_the_flag_and_its_value() {
+        let spec: Spec = r#"
+bin "demo"
+flag "--format <FORMAT>" global=#true require_equals=#true
+cmd "show" {
+    flag "--mode <MODE>" require_equals=#true
+    flag "-t <TAG>" require_equals=#true var=#true
+    flag "--plain <PLAIN>"
+    select "--format"
+    output "json" framing="json"
+}
+"#
+        .parse()
+        .unwrap();
+
+        for (language, file, expected) in [
+            (
+                SdkLanguage::Python,
+                "client.py",
+                [
+                    r#"result.append("--mode=" + str(flags.mode))"#,
+                    r#"for v in flags.t: result.append("-t=" + str(v))"#,
+                    r#"result.extend(["--plain", str(flags.plain)])"#,
+                    r#"cmd_args.extend(["--format=json"])"#,
+                ],
+            ),
+            (
+                SdkLanguage::TypeScript,
+                "client.ts",
+                [
+                    r#"result.push("--mode=" + String(flags.mode));"#,
+                    r#"result.push("-t=" + String(v));"#,
+                    r#"result.push("--plain", String(flags.plain));"#,
+                    r#"cmdArgs.push("--format=json");"#,
+                ],
+            ),
+        ] {
+            let output = generate(
+                &spec,
+                &SdkOptions {
+                    language,
+                    package_name: None,
+                    source_file: None,
+                },
+            );
+            let client = &output
+                .files
+                .iter()
+                .find(|f| f.path.to_str() == Some(file))
+                .unwrap()
+                .content;
+            for line in expected {
+                assert!(client.contains(line), "{file} lacks {line}:\n{client}");
+            }
+        }
     }
 }
