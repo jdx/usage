@@ -298,7 +298,8 @@ fn selector_words(spec: &Spec, chain: &[&SpecCommand], selector: &Selector) -> V
     } else if let Some(short) = declared.short.first() {
         format!("-{short}")
     } else {
-        name.to_string()
+        // A negation-only flag has no other spelling.
+        declared.negate.clone().unwrap_or_else(|| name.to_string())
     };
     match selector {
         Selector::Present { .. } => vec![spelling],
@@ -786,15 +787,21 @@ cmd "show" {
     output "json" framing="json"
     output "ndjson" framing="jsonl" select="lines"
 }
+cmd "list" {
+    flag "raw:" negate="--raw"
+    output "json" framing="json" select="raw"
+}
 "#
         .parse()
         .unwrap();
-        let cmd = &spec.cmd.subcommands["show"];
-        let words: Vec<_> = output_methods(cmd, &spec, "demo")
-            .into_iter()
-            .map(|method| method.select)
-            .collect();
+        let words = |name: &str| -> Vec<_> {
+            output_methods(&spec.cmd.subcommands[name], &spec, "demo")
+                .into_iter()
+                .map(|method| method.select)
+                .collect()
+        };
 
-        assert_eq!(words, [vec!["--format=json"], vec!["--lines"]]);
+        assert_eq!(words("show"), [vec!["--format=json"], vec!["--lines"]]);
+        assert_eq!(words("list"), [vec!["--raw"]]);
     }
 }
