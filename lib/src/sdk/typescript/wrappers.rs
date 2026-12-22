@@ -518,15 +518,25 @@ fn render_flag_build(flag: &SpecFlag, w: &mut CodeWriter) {
     };
 
     if flag.arg.is_some() {
+        // A `require_equals` flag refuses a detached value, so the two travel as one word.
+        let words = |value: &str| {
+            if flag.require_equals {
+                format!("\"{flag_arg_name}=\" + String({value})")
+            } else {
+                format!("\"{flag_arg_name}\", String({value})")
+            }
+        };
         if flag.var {
             // repeatable value flag: --flag val1 --flag val2
             w.line(&format!(
-                "if (flags.{prop_name} !== undefined) {{ for (const v of flags.{prop_name}) {{ result.push(\"{flag_arg_name}\", String(v)); }} }}"
+                "if (flags.{prop_name} !== undefined) {{ for (const v of flags.{prop_name}) {{ result.push({}); }} }}",
+                words("v")
             ));
         } else {
             // single value flag
             w.line(&format!(
-                "if (flags.{prop_name} !== undefined) {{ result.push(\"{flag_arg_name}\", String(flags.{prop_name})); }}"
+                "if (flags.{prop_name} !== undefined) {{ result.push({}); }}",
+                words(&format!("flags.{prop_name}"))
             ));
         }
     } else if flag.count {

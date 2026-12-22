@@ -259,13 +259,55 @@ pub(crate) fn output_methods(
                     Selector::Value { flag, .. } => Some(flag.trim_start_matches('-').to_string()),
                     Selector::Present { .. } => None,
                 },
-                select: selector.argv(),
+                select: selector_words(spec, &chain, &selector),
                 suffix,
                 framing: output.framing,
                 help: output.help.clone(),
             })
         })
         .collect()
+}
+
+/// A selector as the words a client puts on the command line: the flag in its dashed
+/// spelling, joined into `--flag=value` where it refuses a detached value.
+fn selector_words(spec: &Spec, chain: &[&SpecCommand], selector: &Selector) -> Vec<String> {
+    let name = selector.flag();
+    // Nearest declaration first; only a global is inherited from further up.
+    let own = chain.last().copied().unwrap_or(&spec.cmd);
+    let inherited = std::iter::once(&spec.cmd)
+        .chain(chain.iter().copied())
+        .rev()
+        .flat_map(|cmd| cmd.flags.iter().filter(|f| f.global));
+    let Some(declared) = own
+        .flags
+        .iter()
+        .chain(inherited)
+        .find(|f| flag_names(f, name))
+    else {
+        return selector.argv();
+    };
+    // `select "format"` names the flag without its dashes, which a CLI would not read.
+    let spelling = if name.starts_with('-') {
+        name.to_string()
+    } else if declared.long.iter().any(|l| l == name) {
+        format!("--{name}")
+    } else if declared.short.iter().any(|s| s.to_string() == name) {
+        format!("-{name}")
+    } else if let Some(long) = declared.long.first() {
+        format!("--{long}")
+    } else if let Some(short) = declared.short.first() {
+        format!("-{short}")
+    } else {
+        // A negation-only flag has no other spelling.
+        declared.negate.clone().unwrap_or_else(|| name.to_string())
+    };
+    match selector {
+        Selector::Present { .. } => vec![spelling],
+        Selector::Value { value, .. } if declared.require_equals => {
+            vec![format!("{spelling}={value}")]
+        }
+        Selector::Value { value, .. } => vec![spelling, value.clone()],
+    }
 }
 
 /// Whether a flag answers to a selector spelling, dashes or not.
@@ -674,5 +716,92 @@ mod tests {
                 .collect::<Vec<_>>(),
             [130, 2, 3]
         );
+    }
+
+    #[test]
+    fn require_equals_joins_the_flag_and_its_value() {
+        let spec: Spec = r#"
+bin "demo"
+flag "--format <FORMAT>" global=#true require_equals=#true
+cmd "show" {
+    flag "--mode <MODE>" require_equals=#true
+    flag "-t <TAG>" require_equals=#true var=#true
+    flag "--plain <PLAIN>"
+    select "--format"
+    output "json" framing="json"
+}
+"#
+        .parse()
+        .unwrap();
+
+        for (language, file, expected) in [
+            (
+                SdkLanguage::Python,
+                "client.py",
+                [
+                    r#"result.append("--mode=" + str(flags.mode))"#,
+                    r#"for v in flags.t: result.append("-t=" + str(v))"#,
+                    r#"result.extend(["--plain", str(flags.plain)])"#,
+                    r#"cmd_args.extend(["--format=json"])"#,
+                ],
+            ),
+            (
+                SdkLanguage::TypeScript,
+                "client.ts",
+                [
+                    r#"result.push("--mode=" + String(flags.mode));"#,
+                    r#"result.push("-t=" + String(v));"#,
+                    r#"result.push("--plain", String(flags.plain));"#,
+                    r#"cmdArgs.push("--format=json");"#,
+                ],
+            ),
+        ] {
+            let output = generate(
+                &spec,
+                &SdkOptions {
+                    language,
+                    package_name: None,
+                    source_file: None,
+                },
+            );
+            let client = &output
+                .files
+                .iter()
+                .find(|f| f.path.to_str() == Some(file))
+                .unwrap()
+                .content;
+            for line in expected {
+                assert!(client.contains(line), "{file} lacks {line}:\n{client}");
+            }
+        }
+    }
+
+    #[test]
+    fn dashless_selectors_take_the_declared_spelling() {
+        let spec: Spec = r#"
+bin "demo"
+cmd "show" {
+    flag "--format <FORMAT>" require_equals=#true
+    flag "--lines"
+    select "format"
+    output "json" framing="json"
+    output "ndjson" framing="jsonl" select="lines"
+}
+cmd "list" {
+    flag "raw:" negate="--raw"
+    output "json" framing="json" select="raw"
+}
+"#
+        .parse()
+        .unwrap();
+        let words = |name: &str| -> Vec<_> {
+            output_methods(&spec.cmd.subcommands[name], &spec, "demo")
+                .into_iter()
+                .map(|method| method.select)
+                .collect()
+        };
+
+        assert_eq!(words("show"), [vec!["--format=json"], vec!["--lines"]]);
+        assert_eq!(words("list"), [vec!["--raw"]]);
     }
 }
