@@ -390,7 +390,7 @@ fn render_flags_dataclass(
                             sanitize_py_comment(default_val)
                         )
                     }
-                } else if flag.arg.is_none() {
+                } else if flag.arg.is_none() && !flag.var {
                     // boolean with default
                     match default_val.as_str() {
                         "true" | "#true" => format!("{prop_name}: {py_type} = True"),
@@ -405,7 +405,7 @@ fn render_flags_dataclass(
                         }
                     }
                 } else if flag.var {
-                    // var flag with a default — list defaults are mutable and forbidden in dataclasses.
+                    // var flag, boolean or not, with a default — list defaults are mutable and forbidden in dataclasses.
                     // use None and preserve the intended default in a comment.
                     format!(
                         "{prop_name}: Optional[{py_type}] = None  # default: {}",
@@ -1017,6 +1017,9 @@ fn render_flag_build_py(flag: &SpecFlag, w: &mut CodeWriter) {
         format!("--{}", escape_py_string(long))
     } else if let Some(short) = flag.short.first() {
         format!("-{short}")
+    } else if let Some(negate) = flag.negate.as_ref().filter(|_| flag.count) {
+        // A count flag with no other spelling is counted by its negation.
+        escape_py_string(negate)
     } else {
         format!("--{}", escape_py_string(&flag.name))
     };
@@ -1039,6 +1042,22 @@ fn render_flag_build_py(flag: &SpecFlag, w: &mut CodeWriter) {
             w.line(&format!(
                 "if flags.{prop_name} is not None: {}",
                 add(&format!("flags.{prop_name}"))
+            ));
+        }
+    } else if let Some(negate) = flag.negation_only_spelling() {
+        // Its only spelling means `false`; `true` is what leaving it off says.
+        let negate = escape_py_string(negate);
+        if flag.var {
+            w.line(&format!("if flags.{prop_name} is not None:"));
+            w.indent();
+            w.line(&format!("for v in flags.{prop_name}:"));
+            w.indent();
+            w.line(&format!("if v is False: result.append(\"{negate}\")"));
+            w.dedent();
+            w.dedent();
+        } else {
+            w.line(&format!(
+                "if flags.{prop_name} is False: result.append(\"{negate}\")"
             ));
         }
     } else if flag.count {

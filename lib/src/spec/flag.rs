@@ -921,6 +921,16 @@ impl SpecFlag {
         }
     }
 
+    /// The negation of a flag that has no other spelling, as clap's `SetFalse` imports.
+    pub(crate) fn negation_only_spelling(&self) -> Option<&str> {
+        // A count flag's value is how many times to send it, so it is not a `false` switch.
+        if !self.count && self.short.is_empty() && self.long.is_empty() {
+            self.negate.as_deref()
+        } else {
+            None
+        }
+    }
+
     pub fn usage(&self) -> String {
         let mut parts = vec![];
         let name = get_name_from_short_and_long(&self.short, &self.long).unwrap_or_default();

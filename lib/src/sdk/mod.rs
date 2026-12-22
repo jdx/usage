@@ -804,4 +804,77 @@ cmd "list" {
         assert_eq!(words("show"), [vec!["--format=json"], vec!["--lines"]]);
         assert_eq!(words("list"), [vec!["--raw"]]);
     }
+
+    #[test]
+    fn negation_only_flags_are_passed_only_when_false() {
+        let spec: Spec = r#"
+bin "demo"
+flag "color:" negate="--color"
+flag "raw:" negate="--no-raw" var=#true default=#true
+flag "quiet:" negate="--quiet" count=#true
+flag "loud:" negate="--no-loud" count=#true
+"#
+        .parse()
+        .unwrap();
+
+        for (language, file, expected) in [
+            (
+                SdkLanguage::Python,
+                "client.py",
+                [
+                    r#"if flags.color is False: result.append("--color")"#,
+                    r#"if v is False: result.append("--no-raw")"#,
+                ],
+            ),
+            (
+                SdkLanguage::TypeScript,
+                "client.ts",
+                [
+                    r#"if (flags.color === false) { result.push("--color"); }"#,
+                    r#"if (v === false) result.push("--no-raw");"#,
+                ],
+            ),
+        ] {
+            let output = generate(
+                &spec,
+                &SdkOptions {
+                    language: language.clone(),
+                    package_name: None,
+                    source_file: None,
+                },
+            );
+            let client = &output
+                .files
+                .iter()
+                .find(|f| f.path.to_str() == Some(file))
+                .unwrap()
+                .content;
+            for line in expected {
+                assert!(client.contains(line), "{file} lacks {line}:\n{client}");
+            }
+            let count = match language {
+                SdkLanguage::Python => r#"result.extend(["--quiet"] * flags.quiet)"#,
+                SdkLanguage::TypeScript => r#"i < flags.quiet; i++) { result.push("--quiet"); }"#,
+            };
+            assert!(client.contains(count), "{file} lacks {count}:\n{client}");
+            // The name is not a spelling, so a count is sent as the negation.
+            assert!(client.contains(r#""--no-loud""#), "{client}");
+            assert!(!client.contains(r#""--loud""#), "{client}");
+            if matches!(language, SdkLanguage::Python) {
+                let types = &output
+                    .files
+                    .iter()
+                    .find(|f| f.path.to_str() == Some("types.py"))
+                    .unwrap()
+                    .content;
+                assert!(
+                    types.contains("raw: Optional[list[bool]] = None"),
+                    "{types}"
+                );
+            }
+            // `true` has no spelling, so nothing is sent for it.
+            assert!(!client.contains("if flags.color:"), "{client}");
+            assert!(!client.contains("if (flags.color) "), "{client}");
+        }
+    }
 }

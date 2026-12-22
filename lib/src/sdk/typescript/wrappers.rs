@@ -513,6 +513,9 @@ fn render_flag_build(flag: &SpecFlag, w: &mut CodeWriter) {
         format!("--{}", escape_ts_string(long))
     } else if let Some(short) = flag.short.first() {
         format!("-{short}")
+    } else if let Some(negate) = flag.negate.as_ref().filter(|_| flag.count) {
+        // A count flag with no other spelling is counted by its negation.
+        escape_ts_string(negate)
     } else {
         format!("--{}", escape_ts_string(&flag.name))
     };
@@ -537,6 +540,18 @@ fn render_flag_build(flag: &SpecFlag, w: &mut CodeWriter) {
             w.line(&format!(
                 "if (flags.{prop_name} !== undefined) {{ result.push({}); }}",
                 words(&format!("flags.{prop_name}"))
+            ));
+        }
+    } else if let Some(negate) = flag.negation_only_spelling() {
+        // Its only spelling means `false`; `true` is what leaving it off says.
+        let negate = escape_ts_string(negate);
+        if flag.var {
+            w.line(&format!(
+                "if (flags.{prop_name} !== undefined) {{ for (const v of flags.{prop_name}) {{ if (v === false) result.push(\"{negate}\"); }} }}"
+            ));
+        } else {
+            w.line(&format!(
+                "if (flags.{prop_name} === false) {{ result.push(\"{negate}\"); }}"
             ));
         }
     } else if flag.count {
