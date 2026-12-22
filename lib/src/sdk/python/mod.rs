@@ -1034,6 +1034,22 @@ fn render_flag_build_py(flag: &SpecFlag, w: &mut CodeWriter) {
                 "if flags.{prop_name} is not None: result.extend([\"{flag_arg_name}\", str(flags.{prop_name})])"
             ));
         }
+    } else if let Some(negate) = flag.negation_only_spelling() {
+        // Its only spelling means `false`; `true` is what leaving it off says.
+        let negate = escape_py_string(negate);
+        if flag.var {
+            w.line(&format!("if flags.{prop_name} is not None:"));
+            w.indent();
+            w.line(&format!("for v in flags.{prop_name}:"));
+            w.indent();
+            w.line(&format!("if v is False: result.append(\"{negate}\")"));
+            w.dedent();
+            w.dedent();
+        } else {
+            w.line(&format!(
+                "if flags.{prop_name} is False: result.append(\"{negate}\")"
+            ));
+        }
     } else if flag.count {
         w.line(&format!(
             "if flags.{prop_name} is not None and flags.{prop_name} > 0: result.extend([\"{flag_arg_name}\"] * flags.{prop_name})"

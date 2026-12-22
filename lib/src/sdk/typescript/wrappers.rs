@@ -529,6 +529,18 @@ fn render_flag_build(flag: &SpecFlag, w: &mut CodeWriter) {
                 "if (flags.{prop_name} !== undefined) {{ result.push(\"{flag_arg_name}\", String(flags.{prop_name})); }}"
             ));
         }
+    } else if let Some(negate) = flag.negation_only_spelling() {
+        // Its only spelling means `false`; `true` is what leaving it off says.
+        let negate = escape_ts_string(negate);
+        if flag.var {
+            w.line(&format!(
+                "if (flags.{prop_name} !== undefined) {{ for (const v of flags.{prop_name}) {{ if (v === false) result.push(\"{negate}\"); }} }}"
+            ));
+        } else {
+            w.line(&format!(
+                "if (flags.{prop_name} === false) {{ result.push(\"{negate}\"); }}"
+            ));
+        }
     } else if flag.count {
         w.line(&format!(
             "if (flags.{prop_name} !== undefined && flags.{prop_name} > 0) {{ for (let i = 0; i < flags.{prop_name}; i++) {{ result.push(\"{flag_arg_name}\"); }} }}"

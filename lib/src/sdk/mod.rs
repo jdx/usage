@@ -675,4 +675,55 @@ mod tests {
             [130, 2, 3]
         );
     }
+
+    #[test]
+    fn negation_only_flags_are_passed_only_when_false() {
+        let spec: Spec = r#"
+bin "demo"
+flag "color:" negate="--color"
+flag "raw:" negate="--no-raw" var=#true
+"#
+        .parse()
+        .unwrap();
+
+        for (language, file, expected) in [
+            (
+                SdkLanguage::Python,
+                "client.py",
+                [
+                    r#"if flags.color is False: result.append("--color")"#,
+                    r#"if v is False: result.append("--no-raw")"#,
+                ],
+            ),
+            (
+                SdkLanguage::TypeScript,
+                "client.ts",
+                [
+                    r#"if (flags.color === false) { result.push("--color"); }"#,
+                    r#"if (v === false) result.push("--no-raw");"#,
+                ],
+            ),
+        ] {
+            let output = generate(
+                &spec,
+                &SdkOptions {
+                    language,
+                    package_name: None,
+                    source_file: None,
+                },
+            );
+            let client = &output
+                .files
+                .iter()
+                .find(|f| f.path.to_str() == Some(file))
+                .unwrap()
+                .content;
+            for line in expected {
+                assert!(client.contains(line), "{file} lacks {line}:\n{client}");
+            }
+            // `true` has no spelling, so nothing is sent for it.
+            assert!(!client.contains("if flags.color:"), "{client}");
+            assert!(!client.contains("if (flags.color) "), "{client}");
+        }
+    }
 }
