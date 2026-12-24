@@ -361,9 +361,12 @@ git checkout -B release
 git commit -m "chore: release $version"
 git push origin release --force
 
-# Look the PR up by branch, not by label, so one without the label is still found
-if [[ "$(gh pr list --head release --state open)" == "" ]]; then
+# Look the PR up by branch, not by label, so one without the label is still found.
+# `--head` also matches a fork's `release` branch, so check the owner too.
+PR_NUMBER="$(gh pr list --head release --state open --json number,headRepositoryOwner \
+  --jq '[.[] | select(.headRepositoryOwner.login == "jdx")][0].number // empty')"
+if [[ "$PR_NUMBER" == "" ]]; then
   gh pr create --title "chore: release $version" --body "$PR_BODY" --label "release" --head release
 else
-  gh pr edit release --title "chore: release $version" --body "$PR_BODY" --add-label "release"
+  gh pr edit "$PR_NUMBER" --title "chore: release $version" --body "$PR_BODY" --add-label "release"
 fi
