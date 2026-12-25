@@ -151,5 +151,6 @@ mycli __usage_spec__ | usage generate markdown --file - --out-file reference.md
 commonly expose `--usage-spec`; use the command your application provides.
 
 Before a release, [compare the old and new specs](/cli/diff) to identify breaking
-interface changes. Use the [spec reference](/spec/reference/) to add global flags,
-configuration, dynamic completion, and other features.
+interface changes, and [check the commands your docs show](/cli/lint). Use the
+[spec reference](/spec/reference/) to add global flags, configuration, dynamic completion, and
+other features.

@@ -8,6 +8,8 @@ use usage::{Parser, Spec, SpecArg, SpecCommand, SpecFlag, SpecFlagAction};
 use crate::cli::generate::parse_file_or_stdin;
 use crate::cli::{OutputFormat, empty_mount_answers};
 
+mod docs;
+
 /// Lint a usage spec for mistakes that still parse
 ///
 /// A spec can be valid KDL and still be wrong: a flag or subcommand declared twice, a required
@@ -44,6 +46,19 @@ pub struct Lint {
     /// loop over many specs prints nothing for the clean ones.
     #[usage(long, short)]
     quiet: bool,
+
+    /// Also check the commands these Markdown docs show, repeatable
+    ///
+    /// Reports a subcommand, flag, or argument that the spec does not declare, so a page that
+    /// still shows a renamed flag fails in CI. Takes a file, or a directory to search for
+    /// Markdown. Commands are read from shell blocks, blocks with no language, and inline code.
+    /// Values and missing arguments are not checked.
+    ///
+    /// Skip a command that is wrong on purpose, or a line the program prints, with
+    /// `<!-- cli: skip -->`: on a line of its own above the block or heading, or directly after
+    /// the inline code.
+    #[usage(long, var = true, value_name = "PATH", value_hint = usage_rs::ValueHint::AnyPath)]
+    docs: Vec<PathBuf>,
 }
 
 /// The rules that only run when asked for.
@@ -151,12 +166,15 @@ impl usage_rs::Run for Lint {
 
     fn run(self) -> Self::Output {
         let spec = parse_file_or_stdin(&self.file)?;
-        let issues = lint_spec(
+        let mut issues = lint_spec(
             &spec,
             LintOptions {
                 sorted: self.sorted,
             },
         );
+        if !self.docs.is_empty() {
+            issues.extend(docs::lint_docs(&spec, &self.docs)?);
+        }
 
         match self.format {
             OutputFormat::Text => self.print_text(&issues),

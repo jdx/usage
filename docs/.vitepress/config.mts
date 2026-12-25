@@ -151,6 +151,7 @@ export default defineConfig({
             { text: "Man pages", link: "/cli/manpages" },
             { text: "TypeScript and Python SDKs", link: "/cli/sdk" },
             { text: "Compare specs", link: "/cli/diff" },
+            { text: "Lint specs and docs", link: "/cli/lint" },
           ],
         },
         {

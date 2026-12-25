@@ -35,7 +35,8 @@ usage lint greet.usage.kdl --warnings-as-errors
 usage explain --file greet.usage.kdl --format json -- greet --style formal Ada
 ```
 
-`lint` catches semantic mistakes beyond KDL syntax. `explain` shows argument
+`lint` catches semantic mistakes beyond KDL syntax. With `--docs <path>` it also
+reports commands in Markdown that the spec does not declare. `explain` shows argument
 binding, defaults, environment fallbacks, and errors without running the target
 command. Inspect its report: it exits successfully even when the explained
 argv is invalid. Put `--` before the program name so a later separator belongs
