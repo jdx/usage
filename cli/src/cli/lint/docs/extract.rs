@@ -146,20 +146,23 @@ fn heredoc_ends(line: &str) -> Vec<&str> {
                 chars.next();
             }
             '\'' | '"' if quote.is_none() => *quote = Some(c),
+            ')' if depth > 1 && (quote.is_none() || *quote == Some(')')) => {
+                quotes.pop();
+            }
             _ if *quote == Some(c) => *quote = None,
             '$' if *quote != Some('\'') && chars.next_if(|(_, c)| *c == '(').is_some() => {
-                // `$((1 << 2))` is arithmetic up to its first `)`, which is read like a quote
-                let shift = chars.next_if(|(_, c)| *c == '(').map(|_| ')');
-                quotes.push(shift);
+                quotes.push(None);
+                // `$((1 << 2))` is arithmetic, which is read like a quote
+                if chars.next_if(|(_, c)| *c == '(').is_some() {
+                    quotes.push(Some(')'));
+                }
             }
+            '(' if *quote == Some(')') => quotes.push(Some(')')),
             // the rest of the line is a comment
             '#' if quote.is_none()
                 && !line[..at].ends_with(|c: char| !c.is_whitespace() && !";&|()".contains(c)) =>
             {
                 break;
-            }
-            ')' if quote.is_none() && depth > 1 => {
-                quotes.pop();
             }
             '<' if quote.is_none() && chars.next_if(|(_, c)| *c == '<').is_some() => {
                 ends.extend(heredoc_end(&line[at + 2..]));
@@ -664,7 +667,7 @@ mod tests {
         let markdown = "```sh\nmycli set \\\\\nmycli ls\ncat <<'EOF' > x\nmycli bogus\nEOF\n\
                         mycli prune\necho $((1 << 2))\nmycli doctor\n\
                         cat <<A>x; cat\nmycli bogus\nA\ncat <<\"B C\"|cat\nmycli bogus\nB C\n\
-                        mycli root\necho '<<Z' \"<<Z\"\nmycli tasks\nZ\n: $((1 << 2)); a#b # <<C\nmycli env\n2\nC\ncat <<A <<B\nA\nmycli bogus\nB\n\
+                        mycli root\necho '<<Z' \"<<Z\"\nmycli tasks\nZ\n: $(((1) << 2)); a#b # <<C\nmycli env\n2\nC\ncat <<A <<B\nA\nmycli bogus\nB\n\
                         git commit -m \"$(cat <<'M'\nmycli bogus\nM\n)\"\nmycli up\n```\n";
         assert_eq!(
             found(markdown),

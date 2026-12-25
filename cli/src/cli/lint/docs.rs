@@ -156,7 +156,7 @@ fn programs(spec: &Spec) -> Vec<Program> {
     for view in spec.views.values() {
         // one that cannot be built has a finding of its own
         if let Ok(spec) = spec.for_view(&view.id) {
-            programs.push(program(&[&view.bin, &view.name, &view.id], spec));
+            programs.push(program(&[&view.bin, &view.id], spec));
         }
     }
     programs
@@ -235,6 +235,13 @@ fn check(program: &Program, applet: Option<&SpecCommand>, words: &[Word]) -> Res
             // `mycli -- x`: what takes `x` depends on the program
             if !place.started && !cmd.subcommands.is_empty() {
                 return Ok(());
+            }
+            // the parser goes on at the argument that has to follow it
+            let after = |arg: &SpecArg| arg.double_dash == SpecDoubleDashChoices::Required;
+            if let Some(target) = active_args(cmd).iter().position(after)
+                && target > place.arg
+            {
+                (place.arg, place.taken) = (target, 0);
             }
             continue;
         }
@@ -398,7 +405,7 @@ fn positional(
             }
         }
         // a clause without a separator has one argument, and starts again with each
-        if cmd.clause.as_ref().is_some_and(|c| c.separator.is_none()) {
+        if counted && cmd.clause.as_ref().is_some_and(|c| c.separator.is_none()) {
             (place.arg, place.taken) = (0, 0);
             return Ok(Taken::Clause);
         }
@@ -769,6 +776,7 @@ cmd "sh" {
             ("demo copy \"$@\" a b c", "c"),
             ("demo copy a -- -b -c", "-c"),
             ("demo sh box -- ls x", "x"),
+            ("demo sh -- ls x", "x"),
         ] {
             let found = problems(spec, line);
             let expected = format!("takes no argument `{arg}`");
@@ -909,6 +917,7 @@ cmd "use" {
                 "demo add node 24 , --dev npm 11",
                 "demo add node 24 --note , npm 11",
                 "demo use node --dev npm deno",
+                "demo use -- \"$@\" --bad",
             ],
         );
         for (line, expected) in [
@@ -935,15 +944,17 @@ cmd "use" {
     }
 
     #[test]
-    fn knows_a_view_by_each_of_its_names() {
+    fn knows_a_view_by_what_runs_it() {
         let spec = "bin \"demo\"\ncmd \"exec\" { arg \"<file>\"; }\n\
                     view \"x\" root=\"exec\" name=\"dev-x\" bin=\"dx\"\n";
-        for name in ["x", "dev-x", "dx"] {
+        for name in ["x", "dx"] {
             assert_eq!(
                 problems(spec, &format!("{name} a b")),
                 ["unexpected-doc-arg: `dx` takes no argument `b`"]
             );
         }
+        // its display name may be another program's
+        assert_eq!(problems(spec, "dev-x a b"), [""; 0]);
     }
 
     /// How many words belong to a flag decides whether the next one is an argument.
