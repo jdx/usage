@@ -162,7 +162,7 @@ fn heredoc_ends(line: &str) -> Vec<&str> {
             '#' if quote.is_none()
                 && !line[..at].ends_with(|c: char| !c.is_whitespace() && !";&|()".contains(c)) =>
             {
-                break;
+                while chars.next_if(|(_, c)| *c != '\n').is_some() {}
             }
             '<' if quote.is_none() && chars.next_if(|(_, c)| *c == '<').is_some() => {
                 ends.extend(heredoc_end(&line[at + 2..]));
@@ -191,11 +191,6 @@ fn heredoc_end(after: &str) -> Option<&str> {
 pub(super) fn commands_in(markdown: &str) -> Vec<(usize, Vec<Word>)> {
     let lines: Vec<&str> = markdown.lines().collect();
     let mut found = vec![];
-    let mut read = |line: usize, text: &str| {
-        for command in simple_commands(text) {
-            found.push((line, command));
-        }
-    };
     // the paragraph being read, and the line it starts on; inline code may wrap
     let mut prose = String::new();
     let mut prose_line = 0;
@@ -212,7 +207,8 @@ pub(super) fn commands_in(markdown: &str) -> Vec<(usize, Vec<Word>)> {
         if ends || fence.is_some() || comment {
             for (at, span) in code_spans(&prose) {
                 let line = prose_line + prose[..at].matches('\n').count();
-                read(line, &span.replace('\n', " "));
+                let commands = simple_commands(&span.replace('\n', " "));
+                found.extend(commands.into_iter().map(|command| (line, command)));
             }
             prose.clear();
         }
@@ -262,8 +258,9 @@ pub(super) fn commands_in(markdown: &str) -> Vec<(usize, Vec<Word>)> {
         let prompted = block.iter().any(|line| after_prompt(line).is_some());
         let mut n = 0;
         while n < block.len() {
-            let start = first + n;
             let mut command = String::new();
+            // the lines of the page that the command is on
+            let mut on = vec![first + n];
             // the here-documents whose lines were passed
             let mut inputs = 0;
             while n < block.len() {
@@ -271,7 +268,7 @@ pub(super) fn commands_in(markdown: &str) -> Vec<(usize, Vec<Word>)> {
                 n += 1;
                 // a line ending in a backslash continues on the next one; two are an escaped one
                 let head = line.trim_end_matches('\\');
-                if (line.len() - head.len()) % 2 == 1 {
+                if (line.len() - head.len()) % 2 == 1 && n < block.len() {
                     command.push_str(&line[..line.len() - 1]);
                     command.push(' ');
                     continue;
@@ -285,32 +282,34 @@ pub(super) fn commands_in(markdown: &str) -> Vec<(usize, Vec<Word>)> {
                 let Some(typed) = typed else {
                     break;
                 };
-                // the lines of a here-document are what a command reads
-                for word in heredoc_ends(typed).into_iter().skip(inputs) {
-                    inputs += 1;
-                    if let Some(lines) = block[n..].iter().position(|line| line.trim() == word) {
-                        n += lines + 1;
+                let read = split(typed);
+                let closes = |n: usize| {
+                    read.open.is_some_and(|quote| {
+                        block[n..]
+                            .iter()
+                            .take_while(|line| !prompted || after_prompt(line).is_none())
+                            .any(|line| line.contains(quote))
+                    })
+                };
+                // the lines of a here-document are what a command reads; they come after the
+                // line that closes a quote opened next to it
+                if !(read.quoted && closes(n)) {
+                    for word in heredoc_ends(typed).into_iter().skip(inputs) {
+                        inputs += 1;
+                        if let Some(lines) = block[n..].iter().position(|line| line.trim() == word)
+                        {
+                            n += lines + 1;
+                        }
                     }
                 }
                 // a quote left open goes on up to the line that closes it
-                let closes = split(typed).1.is_some_and(|quote| {
-                    block[n..]
-                        .iter()
-                        .take_while(|line| !prompted || after_prompt(line).is_none())
-                        .any(|line| line.contains(quote))
-                });
-                if !closes {
+                if !closes(n) {
+                    let commands = read.commands.into_iter();
+                    found.extend(commands.map(|(line, command)| (on[line], command)));
                     break;
                 }
                 command.push('\n');
-            }
-            let typed = if prompted {
-                after_prompt(&command)
-            } else {
-                Some(command.as_str())
-            };
-            if let Some(typed) = typed {
-                read(start, typed);
+                on.push(first + n);
             }
         }
     }
@@ -354,11 +353,21 @@ fn code_spans(text: &str) -> Vec<(usize, &str)> {
 /// Splits a shell line into its simple commands, each the program and the words after it.
 /// Redirections are left out, and a comment ends the line.
 pub(super) fn simple_commands(line: &str) -> Vec<Vec<Word>> {
-    split(line).0
+    let commands = split(line).commands.into_iter();
+    commands.map(|(_, command)| command).collect()
 }
 
-/// The commands of a line, and the quote it ends inside.
-fn split(line: &str) -> (Vec<Vec<Word>>, Option<char>) {
+/// What `split` reads from a command, which has several lines when a quote in it does.
+struct Read {
+    /// The simple commands, each with the number of line breaks before it.
+    commands: Vec<(usize, Vec<Word>)>,
+    /// The quote it ends inside.
+    open: Option<char>,
+    /// That quote is open in the innermost command, not around a substitution.
+    quoted: bool,
+}
+
+fn split(line: &str) -> Read {
     let mut split = Splitter::default();
     let chars: Vec<char> = line.chars().collect();
     let mut i = 0;
@@ -385,6 +394,7 @@ fn split(line: &str) -> (Vec<Vec<Word>>, Option<char>) {
         }
         let now = &mut split.now;
         if let Some(q) = now.quote {
+            split.line += usize::from(c == '\n');
             match next {
                 _ if c == q => now.quote = None,
                 Some(escaped) if c == '\\' && q == '"' => {
@@ -403,7 +413,10 @@ fn split(line: &str) -> (Vec<Vec<Word>>, Option<char>) {
                 now.apostrophe = c == '\'' && now.cur.ends_with(char::is_alphanumeric);
             }
             // only a command with a quote in it has several lines
-            '\n' => split.end_command(),
+            '\n' => {
+                split.line += 1;
+                split.end_command();
+            }
             c if c.is_whitespace() => now.end_word(),
             // a shebang line names the command that runs the script
             '#' if bare
@@ -413,7 +426,11 @@ fn split(line: &str) -> (Vec<Vec<Word>>, Option<char>) {
             {
                 i += 1;
             }
-            '#' if bare => break,
+            '#' if bare => {
+                while chars.get(i).is_some_and(|c| *c != '\n') {
+                    i += 1;
+                }
+            }
             // `2>&1` and `&>` are redirections, not the end of a command
             '&' if now.cur.is_empty() && (now.redirected || next == Some('>')) => {}
             '(' => {
@@ -462,13 +479,18 @@ fn split(line: &str) -> (Vec<Vec<Word>>, Option<char>) {
         }
     }
     let open = |reading: &Reading| reading.quote.filter(|_| !reading.apostrophe);
-    let quote = open(&split.now).or_else(|| split.outer.iter().rev().find_map(open));
+    let quoted = open(&split.now).is_some();
+    let open = open(&split.now).or_else(|| split.outer.iter().rev().find_map(open));
     // a substitution left open ends with the line
     while !split.outer.is_empty() {
         split.leave();
     }
     split.end_command();
-    (split.commands, quote)
+    Read {
+        commands: split.commands,
+        open,
+        quoted,
+    }
 }
 
 /// How many words come before the program a command runs.
@@ -498,7 +520,9 @@ fn prefix_len(words: &[Word]) -> usize {
 /// The state of `simple_commands` between characters.
 #[derive(Default)]
 struct Splitter {
-    commands: Vec<Vec<Word>>,
+    commands: Vec<(usize, Vec<Word>)>,
+    /// The line breaks read so far.
+    line: usize,
     now: Reading,
     /// The commands around the substitution being read, innermost last.
     outer: Vec<Reading>,
@@ -508,6 +532,8 @@ struct Splitter {
 #[derive(Default)]
 struct Reading {
     words: Vec<Word>,
+    /// The line breaks before the command.
+    line: usize,
     cur: String,
     /// The word in `cur` starts with a quote, so it is a word even when empty.
     quoted: bool,
@@ -543,6 +569,7 @@ impl Splitter {
     fn enter(&mut self, backtick: bool) {
         self.outer.push(std::mem::take(&mut self.now));
         self.now.backtick = backtick;
+        self.now.line = self.line;
     }
 
     /// Ends the substitution and goes back to the command around it, where it stands for a
@@ -560,8 +587,9 @@ impl Splitter {
         let mut words = std::mem::take(&mut self.now.words);
         words.drain(..prefix_len(&words));
         if !words.is_empty() {
-            self.commands.push(words);
+            self.commands.push((self.now.line, words));
         }
+        self.now.line = self.line;
     }
 }
 
@@ -623,8 +651,12 @@ mod tests {
         // the line that closes the quote can continue, and a substitution in it has its own lines
         let page = "```sh\nmycli msg=\"a\nmycli --bogus\" \\\n  end\nmycli ls\n```";
         assert_eq!(found(page).len(), 2, "{page}");
-        let page = "echo \"$(\nprintf x\nmycli ls -a\n)\"";
-        assert_eq!(found(&format!("```sh\n{page}\n```")).len(), 1, "{page}");
+        let page = "```sh\necho \"$(\n# it's <<X\ncat <<A\nmycli bogus\nA\nmycli ls -a\n)\"\n```";
+        assert_eq!(found(page), [(7, words[1].clone())]);
+        assert_eq!(found("```sh\nmycli ls \\\n```"), [(2, words[1].clone())]);
+        // a here-document starts after the quote that is open next to it
+        let page = "```sh\ncat <<A | sed '\ns/a/b/\n'\nmycli bogus\nA\nmycli ls\necho 'x'\n```";
+        assert_eq!(found(page), [(7, words[1].clone())]);
         // an apostrophe opens nothing that a later line closes, and neither does a quote that
         // no line of the command closes
         for page in [
