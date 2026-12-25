@@ -422,6 +422,7 @@ fn split(line: &str) -> Read {
             '#' if bare
                 && next == Some('!')
                 && now.words.is_empty()
+                && split.line == 0
                 && split.commands.is_empty() =>
             {
                 i += 1;
@@ -594,10 +595,11 @@ impl Splitter {
 }
 
 /// How much of the text after a `<` belongs to a placeholder such as `<tool>`, up to and with its
-/// `>`, or nothing when the `<` is a redirection: a name of several words has no flags, and the
+/// `>` on the same line, or nothing when the `<` is a redirection: a name of several words has no flags, and the
 /// `2>` of `<in 2>log` is a redirection of its own.
 fn placeholder_len(rest: &[char]) -> Option<usize> {
-    let end = rest.iter().position(|c| *c == '>')?;
+    let mut line = rest.iter().take_while(|c| **c != '\n');
+    let end = line.position(|c| *c == '>')?;
     let name = &rest[..end];
     let named = !name.first()?.is_whitespace() && !name.last()?.is_whitespace();
     let several = name.iter().any(|c| c.is_whitespace());
@@ -654,6 +656,12 @@ mod tests {
         let page = "```sh\necho \"$(\n# it's <<X\ncat <<A\nmycli bogus\nA\nmycli ls -a\n)\"\n```";
         assert_eq!(found(page), [(7, words[1].clone())]);
         assert_eq!(found("```sh\nmycli ls \\\n```"), [(2, words[1].clone())]);
+        // only the first line is a shebang
+        let page = "```sh\n\"$(\n#! mycli bogus\nmycli ls\n)\"\n```";
+        assert_eq!(found(page), [(4, words[1].clone())]);
+        // a placeholder is on one line
+        let page = "```sh\necho \"$(\nsort <in\nmycli ls\nmycli ls >out\n)\"\n```";
+        assert_eq!(found(page), [(4, words[1].clone()), (5, words[1].clone())]);
         // a here-document starts after the quote that is open next to it
         let page = "```sh\ncat <<A | sed '\ns/a/b/\n'\nmycli bogus\nA\nmycli ls\necho 'x'\n```";
         assert_eq!(found(page), [(7, words[1].clone())]);
