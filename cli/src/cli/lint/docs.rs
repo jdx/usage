@@ -16,7 +16,6 @@
 
 mod extract;
 
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use usage::miette::{Result, bail, miette};
@@ -32,7 +31,7 @@ const LOG_LEVELS: &[&str] = &["TRACE", "DEBUG", "INFO", "WARN", "ERROR"];
 
 /// The findings for every command under `paths`, in the order the pages show them.
 pub(super) fn lint_docs(spec: &Spec, paths: &[PathBuf]) -> Result<Vec<LintIssue>> {
-    let programs = programs(spec)?;
+    let programs = programs(spec);
     let mut issues = vec![];
     let mut checked = 0;
     for page in pages(paths)? {
@@ -78,38 +77,43 @@ fn pages(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
         if path.is_dir() {
             search(path, &mut found)?;
         } else if path.exists() {
-            found.push(path.clone());
+            add(&mut found, path.clone());
         } else {
             bail!("No docs at {}", path.display());
         }
     }
-    let mut seen = HashSet::new();
-    found.retain(|page| seen.insert(page.clone()));
     Ok(found)
 }
 
+/// Adds a page that is not there yet, as `docs` and `docs/cli.md` would both name one.
+fn add(found: &mut Vec<PathBuf>, page: PathBuf) {
+    if !found.contains(&page) {
+        found.push(page);
+    }
+}
+
 fn search(dir: &Path, found: &mut Vec<PathBuf>) -> Result<()> {
-    let read = || -> std::io::Result<Vec<_>> {
-        std::fs::read_dir(dir)?
-            .map(|entry| entry.and_then(|entry| Ok((entry.path(), entry.file_type()?))))
-            .collect()
-    };
-    let mut entries = read().map_err(|err| miette!("Failed to read {}: {err}", dir.display()))?;
-    entries.sort_by(|(a, _), (b, _)| a.cmp(b));
-    for (path, kind) in entries {
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let failed = |err| miette!("Failed to read {}: {err}", dir.display());
+    let mut names = vec![];
+    for entry in std::fs::read_dir(dir).map_err(failed)? {
+        let name = entry.map_err(failed)?.file_name();
+        names.push(name.to_string_lossy().into_owned());
+    }
+    names.sort();
+    for name in names {
+        let path = dir.join(&name);
         // dependencies and site output (`.vitepress`) hold pages about other programs, or copies
         // of these; a symlink could lead back up the tree
-        if name.starts_with('.') || name == "node_modules" || kind.is_symlink() {
+        if name.starts_with('.') || name == "node_modules" || path.is_symlink() {
             continue;
         }
-        if kind.is_dir() {
+        if path.is_dir() {
             search(&path, found)?;
-        } else if path
-            .extension()
-            .is_some_and(|ext| ext == "md" || ext == "mdx" || ext == "markdown")
+        } else if [".md", ".mdx", ".markdown"]
+            .iter()
+            .any(|ext| name.ends_with(ext))
         {
-            found.push(path);
+            add(found, path);
         }
     }
     Ok(())
@@ -121,7 +125,7 @@ struct Program {
     spec: Spec,
 }
 
-fn programs(spec: &Spec) -> Result<Vec<Program>> {
+fn programs(spec: &Spec) -> Vec<Program> {
     let program = |bin: &str, name: &str, spec: Spec| {
         let mut names: Vec<String> = [bin, name]
             .into_iter()
@@ -133,9 +137,12 @@ fn programs(spec: &Spec) -> Result<Vec<Program>> {
     };
     let mut programs = vec![program(&spec.bin, &spec.name, spec.clone())];
     for view in spec.views.values() {
-        programs.push(program(&view.bin, &view.name, spec.for_view(&view.id)?));
+        // one that cannot be built has a finding of its own
+        if let Ok(spec) = spec.for_view(&view.id) {
+            programs.push(program(&view.bin, &view.name, spec));
+        }
     }
-    Ok(programs)
+    programs
 }
 
 /// The program a command runs and the words after it. A program named on its own is prose, and
@@ -168,6 +175,8 @@ fn check(program: &Program, words: &[Word]) -> Result<(), Problem> {
     // the commands entered so far; a global flag of any of them is accepted
     let mut path = vec![&spec.cmd];
     let mut positionals = 0;
+    // after `--`, every word is an argument
+    let mut trailing = false;
     let mut i = 0;
     while i < words.len() {
         let word = &words[i];
@@ -179,11 +188,16 @@ fn check(program: &Program, words: &[Word]) -> Result<(), Problem> {
         if !word.quoted && (text.starts_with('[') || text.starts_with("<-") || text == "<FLAGS>") {
             return Ok(());
         }
-        if text == "--" {
-            return Ok(());
+        if text == "--" && !trailing {
+            trailing = true;
+            // `mycli -- x`: what takes `x` depends on the program
+            if positionals == 0 && !cmd.subcommands.is_empty() {
+                return Ok(());
+            }
+            continue;
         }
         // a flag is checked by its name, also when its value is a placeholder
-        if is_flag(text) {
+        if !trailing && (is_flag(text) || is_numeric_short(&path, text)) {
             match flag_values(spec, &path, text, &words[i..]) {
                 FlagWord::Known { values } => i += values,
                 FlagWord::Help => return Ok(()),
@@ -206,7 +220,7 @@ fn check(program: &Program, words: &[Word]) -> Result<(), Problem> {
                             code: "unknown-doc-flag",
                             message: format!("{} has no flag {flag}", name_of(program, &path)),
                         });
-                    } else if positional(program, &path, &mut positionals, text)? {
+                    } else if positional(program, &path, &mut positionals, trailing, text)? {
                         return Ok(());
                     }
                 }
@@ -215,9 +229,10 @@ fn check(program: &Program, words: &[Word]) -> Result<(), Problem> {
         }
         if cmd.restart_token.as_deref() == Some(text) {
             positionals = 0;
+            trailing = false;
             continue;
         }
-        if positionals == 0 {
+        if positionals == 0 && !trailing {
             if let Some(sub) = cmd.find_subcommand(text) {
                 path.push(sub);
                 continue;
@@ -227,12 +242,17 @@ fn check(program: &Program, words: &[Word]) -> Result<(), Problem> {
             }
             if path.len() == 1
                 && !is_placeholder(text)
+                // a mount can name commands that come before the default one
+                && !cmd.mounts.iter().any(|mount| mount.overrides_default)
                 && let Some(default) = default_subcommand(spec)
             {
+                // the word may name a command of the default one
                 path.push(default);
+                i -= 1;
+                continue;
             }
         }
-        if positional(program, &path, &mut positionals, text)? {
+        if positional(program, &path, &mut positionals, trailing, text)? {
             return Ok(());
         }
     }
@@ -249,8 +269,10 @@ fn help_target<'a>(
         if word.text.starts_with(['-', '[']) || is_placeholder(&word.text) {
             return Ok(());
         }
-        match path.last().unwrap().find_subcommand(&word.text) {
+        let cmd = *path.last().unwrap();
+        match cmd.find_subcommand(&word.text) {
             Some(sub) => path.push(sub),
+            None if !cmd.mounts.is_empty() || cmd.external_subcommand => return Ok(()),
             None => return Err(unknown_command(program, &path, &word.text)),
         }
     }
@@ -263,25 +285,28 @@ fn positional(
     program: &Program,
     path: &[&SpecCommand],
     positionals: &mut usize,
+    trailing: bool,
     text: &str,
 ) -> Result<bool, Problem> {
     let cmd = *path.last().unwrap();
-    let index = *positionals;
-    *positionals += 1;
     // the word names a command the mounted program declares, and the rest are its own
     if !cmd.mounts.is_empty() {
         return Ok(true);
     }
-    if cmd.clause.as_ref().is_some_and(|c| !c.args.is_empty())
-        || cmd
-            .args
-            .iter()
-            .filter_map(|arg| arg.sigil.as_deref())
-            .any(|sigil| text.starts_with(sigil))
-    {
+    // a word with a sigil goes to its own argument, and the others keep their places
+    let sigil = |arg: &SpecArg| {
+        let rest = arg.sigil.as_deref().and_then(|s| text.strip_prefix(s));
+        rest.is_some_and(|rest| !rest.is_empty())
+    };
+    if path.iter().flat_map(|cmd| &cmd.args).any(sigil) {
         return Ok(false);
     }
-    if let Some(arg) = arg_at(cmd, index) {
+    let index = *positionals;
+    *positionals += 1;
+    if cmd.clause.as_ref().is_some_and(|c| !c.args.is_empty()) {
+        return Ok(false);
+    }
+    if let Some(arg) = arg_at(cmd, index, trailing) {
         return Ok(arg.double_dash == SpecDoubleDashChoices::Automatic);
     }
     if index == 0 {
@@ -308,22 +333,32 @@ fn positional(
 }
 
 /// The argument that takes the word at `index`. With a variadic one, the words around it cannot
-/// be told apart without parsing the whole line, so it takes them all.
-fn arg_at(cmd: &SpecCommand, index: usize) -> Option<&SpecArg> {
+/// be told apart without parsing the whole line, so it takes as many as it may.
+fn arg_at(cmd: &SpecCommand, index: usize, trailing: bool) -> Option<&SpecArg> {
     let mut left = index;
-    // an argument that has to follow `--` takes nothing before it
-    for arg in cmd
-        .args
-        .iter()
-        .filter(|arg| arg.double_dash != SpecDoubleDashChoices::Required)
-    {
-        let takes = arg.value_names.len().max(1);
-        if arg.var || left < takes {
+    for arg in &cmd.args {
+        // an argument that has to follow `--` takes nothing before it, and one with a sigil
+        // only takes words that start with it
+        if arg.sigil.is_some() || (arg.double_dash == SpecDoubleDashChoices::Required && !trailing)
+        {
+            continue;
+        }
+        let takes = most_values(arg);
+        if left < takes {
             return Some(arg);
         }
         left -= takes;
     }
     None
+}
+
+/// The most words an argument takes.
+fn most_values(arg: &SpecArg) -> usize {
+    if arg.var {
+        arg.var_max.unwrap_or(usize::MAX)
+    } else {
+        arg.value_names.len().max(1)
+    }
 }
 
 fn unknown_command(program: &Program, path: &[&SpecCommand], text: &str) -> Problem {
@@ -371,7 +406,7 @@ fn flag_values(spec: &Spec, path: &[&SpecCommand], text: &str, rest: &[Word]) ->
             None => (long, false),
         };
         let negated = format!("--{name}");
-        let flag = find_flag(path, |f| {
+        let flag = find_flag(path, &|f| {
             f.long.iter().chain(&f.hidden_aliases).any(|l| l == name)
                 || f.negate.as_deref() == Some(&negated)
         });
@@ -388,10 +423,7 @@ fn flag_values(spec: &Spec, path: &[&SpecCommand], text: &str, rest: &[Word]) ->
     }
     let mut cluster = text[1..].chars().peekable();
     while let Some(c) = cluster.next() {
-        let flag = find_flag(path, |f| {
-            f.short.contains(&c) || f.hidden_short_aliases.contains(&c)
-        });
-        match flag {
+        match find_short(path, c) {
             // the rest of the cluster is the value, or else the words after it
             Some(flag) if flag.arg.is_some() || cluster.peek() == Some(&'=') => {
                 let values = match cluster.peek() {
@@ -412,7 +444,7 @@ fn flag_values(spec: &Spec, path: &[&SpecCommand], text: &str, rest: &[Word]) ->
 /// A flag of the innermost command, or a global flag of one it sits under.
 fn find_flag<'a>(
     path: &[&'a SpecCommand],
-    matches: impl Fn(&SpecFlag) -> bool,
+    matches: &dyn Fn(&SpecFlag) -> bool,
 ) -> Option<&'a SpecFlag> {
     let (cmd, parents) = path.split_last()?;
     // a clause is a group of flags and arguments that repeats
@@ -430,6 +462,17 @@ fn find_flag<'a>(
         })
 }
 
+fn find_short<'a>(path: &[&'a SpecCommand], c: char) -> Option<&'a SpecFlag> {
+    find_flag(path, &|f| {
+        f.short.contains(&c) || f.hidden_short_aliases.contains(&c)
+    })
+}
+
+/// Whether a word such as `-1` is a flag that is declared, and not a negative number.
+fn is_numeric_short(path: &[&SpecCommand], text: &str) -> bool {
+    matches!(text.as_bytes(), [b'-', c] if c.is_ascii_digit() && find_short(path, *c as char).is_some())
+}
+
 /// How many of the words after a flag are its values.
 fn values_taken(flag: &SpecFlag, cmd: &SpecCommand, rest: &[Word]) -> usize {
     let Some(arg) = &flag.arg else {
@@ -438,7 +481,8 @@ fn values_taken(flag: &SpecFlag, cmd: &SpecCommand, rest: &[Word]) -> usize {
     if flag.require_equals {
         return 0;
     }
-    // a value that may be left out is only taken when the next word is not a command
+    // a value that may be left out is only taken when the next word is not a command, nor a
+    // negative number unless the value says it can be one
     let optional = !arg.required || flag.value_optional || flag.default_missing.is_some();
     if optional
         && rest
@@ -447,17 +491,16 @@ fn values_taken(flag: &SpecFlag, cmd: &SpecCommand, rest: &[Word]) -> usize {
     {
         return 0;
     }
-    let most = if arg.var {
-        arg.var_max.unwrap_or(usize::MAX)
-    } else {
-        arg.value_names.len().max(1)
+    let numbers = !optional || arg.allow_negative_numbers;
+    let is_value = |word: &Word| {
+        let text = word.text.as_str();
+        flag.allow_hyphen_values()
+            || text == "-"
+            || !text.starts_with('-')
+            || (numbers && text != "--" && !is_flag(text))
     };
-    rest.iter()
-        .take(most)
-        .take_while(|word| {
-            flag.allow_hyphen_values() || !(word.text == "--" || is_flag(&word.text))
-        })
-        .count()
+    let taken = rest.iter().position(|word| !is_value(word));
+    taken.unwrap_or(rest.len()).min(most_values(arg))
 }
 
 /// What the command, the nearest one above it that says, or else the spec does with a flag it
@@ -473,7 +516,7 @@ fn unknown_flags(spec: &Spec, path: &[&SpecCommand]) -> Option<UnknownFlags> {
 /// flags still refuses one that comes before that argument has started.
 fn starts_trailing_args(spec: &Spec, path: &[&SpecCommand], positionals: usize) -> bool {
     unknown_flags(spec, path) != Some(UnknownFlags::Error)
-        && arg_at(path.last().unwrap(), positionals)
+        && arg_at(path.last().unwrap(), positionals, false)
             .is_some_and(|arg| arg.double_dash == SpecDoubleDashChoices::Automatic)
 }
 
@@ -538,7 +581,7 @@ cmd "with" {
 
     /// The findings for one command line, as `code: message`.
     fn problems(spec: &str, line: &str) -> Vec<String> {
-        let programs = programs(&spec.parse().unwrap()).unwrap();
+        let programs = programs(&spec.parse().unwrap());
         extract::simple_commands(line)
             .iter()
             .filter_map(|words| invoked(&programs, words))
@@ -576,6 +619,55 @@ cmd "with" {
                 "demo install -- --not-a-flag",
             ],
         );
+    }
+
+    /// The parser's rules for which argument a word goes to.
+    #[test]
+    fn counts_arguments_as_the_parser_does() {
+        let spec = r#"
+name "demo"
+bin "demo"
+unknown_flags "error"
+cmd "ask" {
+    flag "-1 --one"
+    flag "--limit <n>" value_optional=#true
+    arg "<name>" sigil="@"
+    arg "[file]"
+    cmd "again"
+}
+cmd "copy" {
+    arg "<file>..." var_max=2
+}
+cmd "sh" {
+    arg "[name]"
+    arg "[-- command]" double_dash="required"
+}
+"#;
+        accepts(
+            spec,
+            &[
+                "demo ask @me again",
+                "demo ask @me notes.txt",
+                "demo ask -1 again",
+                "demo ask --limit -5",
+                "demo copy a b",
+                "demo sh box -- ls",
+            ],
+        );
+        for (line, arg) in [
+            ("demo ask @me a.txt b.txt", "b.txt"),
+            ("demo ask --limit -5 a.txt", "a.txt"),
+            ("demo copy a b c", "c"),
+            ("demo copy a -- -b -c", "-c"),
+            ("demo sh box -- ls x", "x"),
+        ] {
+            let found = problems(spec, line);
+            let expected = format!("takes no argument `{arg}`");
+            assert!(
+                found.len() == 1 && found[0].ends_with(&expected),
+                "{line}: {found:?}"
+            );
+        }
     }
 
     /// A page describes commands as well as showing ones to type, and shows output.
@@ -677,7 +769,10 @@ cmd "run" {
     #[test]
     fn accepts_a_word_the_program_looks_up_itself() {
         let external = "name \"demo\"\nbin \"demo\"\nexternal_subcommand #true\ncmd \"install\"\n";
-        accepts(external, &["demo build --watch", "demo install"]);
+        accepts(
+            external,
+            &["demo build --watch", "demo install", "demo help build"],
+        );
         assert_eq!(
             problems(external, "demo install --made-up"),
             ["unknown-doc-flag: `demo install` has no flag --made-up"]
@@ -700,5 +795,44 @@ cmd "install"
             problems(default, "demo run --made-up build"),
             ["unknown-doc-flag: `demo run` has no flag --made-up"]
         );
+        let nested = r#"
+name "demo"
+bin "demo"
+default_subcommand "run"
+arg "[tool]..." sigil="+"
+cmd "run" {
+    cmd "say" {
+        arg "<word>"
+        flag "--loud"
+    }
+}
+cmd "build" {
+    flag "--fast"
+}
+"#;
+        accepts(
+            nested,
+            &[
+                "demo say hello --loud",
+                "demo run +node say hello",
+                "demo +node say hello",
+            ],
+        );
+        assert_eq!(
+            problems(nested, "demo sing hello"),
+            ["unknown-doc-command: `demo run` has no command `sing`"]
+        );
+        let sigil = nested.replace("default_subcommand \"run\"\n", "");
+        accepts(&sigil, &["demo +node build --fast"]);
+        let outranked = r#"
+name "demo"
+bin "demo"
+default_subcommand "run"
+mount run="demo tasks" overrides_default=#true
+cmd "run" {
+    flag "--force"
+}
+"#;
+        accepts(outranked, &["demo build --watch", "demo help build"]);
     }
 }

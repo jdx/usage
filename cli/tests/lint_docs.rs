@@ -35,12 +35,16 @@ impl Drop for Dir {
 }
 
 fn lint(dir: &Path, args: &[&str]) -> Output {
+    lint_spec(SPEC, dir, args)
+}
+
+fn lint_spec(spec: &str, dir: &Path, args: &[&str]) -> Output {
     assert_cmd::Command::new(assert_cmd::cargo::cargo_bin!("usage"))
         .current_dir(dir)
         .arg("lint")
         .args(args)
         .arg("-")
-        .write_stdin(SPEC)
+        .write_stdin(spec)
         .output()
         .unwrap()
 }
@@ -145,4 +149,21 @@ fn usage_docs_show_commands_usage_has() {
         .map(|issue| format!("{}: {}", issue["location"], issue["message"]))
         .collect();
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The view is already a finding, so it does not end the run without a report.
+#[test]
+fn a_view_that_cannot_be_built_keeps_the_other_findings() {
+    let dir = Dir::new("view");
+    std::fs::write(dir.path().join("README.md"), "`t run --slow`\n").unwrap();
+    let spec = format!("{SPEC}view \"bad\" root=\"missing\"\n");
+    let output = lint_spec(
+        &spec,
+        dir.path(),
+        &["--format", "json", "--docs", "README.md"],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("invalid-view"), "{stdout}");
+    assert!(stdout.contains("unknown-doc-flag"), "{stdout}");
 }

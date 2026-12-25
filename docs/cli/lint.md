@@ -39,7 +39,8 @@ mycli __usage_spec__ | usage lint - --docs docs
 ### What is checked
 
 Commands are read from fenced blocks in a shell language or with no language, and from inline code.
-In a block that shows a prompt such as `$`, only the lines after a prompt are read.
+In a block that shows a prompt such as `$` or `PS>`, only the lines after a prompt are read. The
+text of a here-document and HTML comments are not read.
 
 | code                  | reported when                                                    |
 | --------------------- | ---------------------------------------------------------------- |
