@@ -15,7 +15,7 @@ things a CLI ships with, and runs scripts that carry a spec in their own comment
 | A shell script with parsed arguments and `--help`           | `usage bash`, `usage exec`   | [Scripts](/cli/scripts)                          |
 | What changed between two versions of an interface           | `usage diff`                 | [Comparing specs](/cli/diff)                     |
 | What a command line binds to, and why                       | `usage explain`              | [reference](/cli/reference/explain)              |
-| Mistakes a spec can have and still parse                    | `usage lint`                 | [reference](/cli/reference/lint)                 |
+| Mistakes in a spec, and commands in docs that do not exist  | `usage lint`                 | [Linting](/cli/lint)                             |
 | A CLI described to an AI agent, with each command's effect  | `usage mcp`                  | [reference](/cli/reference/mcp)                  |
 
 Most of these read a spec the same way: `-f` takes a `.usage.kdl` file, a script whose `#USAGE`

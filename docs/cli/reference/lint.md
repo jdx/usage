@@ -33,4 +33,10 @@ Exits 1 when there is an error, or a warning under `--warnings-as-errors`.
 
   Applies to the text format. The exit code and `--format json` are unchanged, so a loop over many specs prints nothing for the clean ones.
 
+- **`--docs <PATH>`** — Also check the commands these Markdown docs show, repeatable
+
+  Reports a subcommand, flag, or argument that the spec does not declare, so a page that still shows a renamed flag fails in CI. Takes a file, or a directory to search for Markdown. Commands are read from shell blocks, blocks with no language, and inline code. Values and missing arguments are not checked.
+
+  Skip a command that is wrong on purpose, or a line the program prints, with `<!-- cli: skip -->`: on a line of its own above the block or heading, or directly after the inline code.
+
 - **`-h --help`** — Print help
