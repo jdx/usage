@@ -60,15 +60,18 @@ fn after_marker(text: &str) -> Option<&str> {
     rest.strip_prefix("skip")?.trim_start().strip_prefix("-->")
 }
 
-/// The fence a line opens: its character, a backtick or a tilde, and how many
-/// of them the line starts with. Fewer than three are not a fence.
-fn fence(line: &str) -> Option<(char, usize)> {
-    let trimmed = line.trim_start();
+/// The fence a line opens, also after a list marker: its character, a backtick or a tilde, how
+/// many of them there are, and what follows. Fewer than three are not a fence.
+fn fence(line: &str) -> Option<(char, usize, &str)> {
+    let trimmed = match line.split_once(' ') {
+        Some((marker, item)) if is_list_marker(marker) => item.trim_start(),
+        _ => line,
+    };
     let marker = trimmed.chars().next().filter(|c| matches!(c, '`' | '~'))?;
     let len = trimmed.len() - trimmed.trim_start_matches(marker).len();
     // ```` ```mycli ls``` ```` on one line is inline code
     let inline = marker == '`' && trimmed[len..].contains(marker);
-    (len >= 3 && !inline).then_some((marker, len))
+    (len >= 3 && !inline).then_some((marker, len, &trimmed[len..]))
 }
 
 /// A line without up to `most` of the `>` that quote it, and how many it had.
@@ -87,10 +90,12 @@ fn unquote(line: &str, most: usize) -> (usize, &str) {
 /// Whether a line starts a heading, a table row or a list item, which ends the paragraph
 /// before it.
 fn starts_block(line: &str) -> bool {
-    let word = line.split(' ').next().unwrap_or(line);
+    line.starts_with(['#', '|']) || line.split(' ').next().is_some_and(is_list_marker)
+}
+
+fn is_list_marker(word: &str) -> bool {
     let number = word.trim_end_matches(['.', ')']);
-    line.starts_with(['#', '|'])
-        || matches!(word, "-" | "*" | "+")
+    matches!(word, "-" | "*" | "+")
         || (number.len() < word.len() && number.chars().all(|c| c.is_ascii_digit()))
 }
 
@@ -125,12 +130,49 @@ fn after_prompt(line: &str) -> Option<&str> {
     PROMPTS.iter().find_map(|prompt| line.strip_prefix(prompt))
 }
 
-/// The word that ends the here-document a line starts.
-fn heredoc_end(line: &str) -> Option<&str> {
-    let (_, after) = line.split_once("<<")?;
-    let word = after.trim_start_matches('-').split_whitespace().next()?;
-    let word = word.trim_matches(['\'', '"', '\\']);
-    (!word.is_empty() && !word.starts_with('<')).then_some(word)
+/// The words that end the here-documents a line starts, in order. A `<<` in quotes starts none.
+fn heredoc_ends(line: &str) -> Vec<&str> {
+    let mut ends = vec![];
+    // the quote being read in the line itself and in each `$(` inside it, where quotes start over
+    let mut quotes = vec![None];
+    let mut chars = line.char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
+        let depth = quotes.len();
+        let Some(quote) = quotes.last_mut() else {
+            break;
+        };
+        match c {
+            '\\' if *quote != Some('\'') => {
+                chars.next();
+            }
+            '\'' | '"' if quote.is_none() => *quote = Some(c),
+            _ if *quote == Some(c) => *quote = None,
+            '$' if *quote != Some('\'') && chars.next_if(|(_, c)| *c == '(').is_some() => {
+                quotes.push(None);
+            }
+            ')' if quote.is_none() && depth > 1 => {
+                quotes.pop();
+            }
+            '<' if quote.is_none() && chars.next_if(|(_, c)| *c == '<').is_some() => {
+                ends.extend(heredoc_end(&line[at + 2..]));
+            }
+            _ => {}
+        }
+    }
+    ends
+}
+
+/// The word that ends a here-document, from the text after its `<<`.
+fn heredoc_end(after: &str) -> Option<&str> {
+    let word = after.trim_start_matches('-').trim_start();
+    let word = match word.chars().next()? {
+        quote @ ('\'' | '"') => word[1..].split(quote).next()?,
+        _ => word
+            .trim_start_matches('\\')
+            .split(|c: char| c.is_whitespace() || ";&|<>()".contains(c))
+            .next()?,
+    };
+    (!word.is_empty()).then_some(word)
 }
 
 /// The commands a Markdown document shows, with their 1-based line: the program, then the
@@ -175,17 +217,18 @@ pub(super) fn commands_in(markdown: &str) -> Vec<(usize, Vec<Word>)> {
             }
             continue;
         }
-        let Some((marker, len)) = fence else {
-            if !text.is_empty() && !(std::mem::take(&mut skip_next) && text.starts_with('#')) {
-                if prose.is_empty() {
-                    prose_line = i;
-                }
-                prose.push_str(text);
-                prose.push('\n');
+        let Some((marker, len, info)) = fence else {
+            if text.is_empty() || (std::mem::take(&mut skip_next) && text.starts_with('#')) {
+                continue;
             }
+            if prose.is_empty() {
+                prose_line = i;
+            }
+            prose.push_str(text);
+            prose.push('\n');
             continue;
         };
-        let checked = is_shell(&text[len..]) && !skip_next;
+        let checked = is_shell(info) && !skip_next;
         skip_next = false;
         let first = i + 1;
         let mut block = vec![];
@@ -232,10 +275,10 @@ pub(super) fn commands_in(markdown: &str) -> Vec<(usize, Vec<Word>)> {
             };
             read(start, typed);
             // the lines of a here-document are what a command reads
-            if let Some(word) = heredoc_end(typed)
-                && let Some(lines) = block[n..].iter().position(|line| line.trim() == word)
-            {
-                n += lines + 1;
+            for word in heredoc_ends(typed) {
+                if let Some(lines) = block[n..].iter().position(|line| line.trim() == word) {
+                    n += lines + 1;
+                }
             }
         }
     }
@@ -258,7 +301,9 @@ fn code_spans(text: &str) -> Vec<(usize, &str)> {
         let ticks = rest.len() - rest.trim_start_matches('`').len();
         let start = at + ticks;
         // an escaped backtick opens nothing, and neither does one that is never closed
-        let close = if text[..at].ends_with('\\') {
+        let before = &text[..at];
+        let backslashes = before.len() - before.trim_end_matches('\\').len();
+        let close = if backslashes % 2 == 1 {
             None
         } else {
             text[start..].find(&rest[..ticks])
@@ -349,13 +394,28 @@ pub(super) fn simple_commands(line: &str) -> Vec<Vec<Word>> {
                 now.cur.extend(next);
                 i += 1;
             }
-            // `<name>` is a placeholder and `<--flag <VALUE>>` usage notation
-            '<' if bare && (next == Some('-') || is_placeholder_start(&chars[i..])) => {
-                now.cur.push(c)
+            // `<name>` and `<date or age>` are placeholders, each a word or a part of one, and
+            // `<--flag <VALUE>>` is usage notation
+            '<' if placeholder_len(&chars[i..]).is_some() => {
+                let end = i + placeholder_len(&chars[i..]).unwrap_or(0);
+                now.cur.push(c);
+                now.cur.extend(&chars[i..end]);
+                i = end;
             }
-            '>' if now.cur.contains('<') => now.cur.push(c),
-            '<' | '>' if !now.quoted && now.cur.chars().all(|d| d.is_ascii_digit()) => {
-                now.cur.clear();
+            '<' if bare && next == Some('-') => {
+                now.angles += 1;
+                now.cur.push(c);
+            }
+            '>' if now.angles > 0 => {
+                now.angles -= 1;
+                now.cur.push(c);
+            }
+            '<' | '>' => {
+                // in `2>file`, the number says what is redirected
+                if !now.quoted && now.cur.chars().all(|d| d.is_ascii_digit()) {
+                    now.cur.clear();
+                }
+                now.end_word();
                 now.redirected = true;
             }
             _ => now.cur.push(c),
@@ -413,6 +473,8 @@ struct Reading {
     quote: Option<char>,
     /// A redirection was read: the next word is its target, not an argument.
     redirected: bool,
+    /// Usage notation opened with `<-` and not closed yet.
+    angles: usize,
     /// Parentheses opened and not closed yet.
     parens: usize,
     /// This is a substitution written in backticks rather than `$(...)`.
@@ -450,6 +512,7 @@ impl Splitter {
     fn end_command(&mut self) {
         self.now.end_word();
         self.now.redirected = false;
+        self.now.angles = 0;
         let mut words = std::mem::take(&mut self.now.words);
         words.drain(..prefix_len(&words));
         if !words.is_empty() {
@@ -458,14 +521,15 @@ impl Splitter {
     }
 }
 
-/// Whether the text after a `<` reads `name>`, so the `<` opens a placeholder
-/// such as `<tool>` and is not a redirection.
-fn is_placeholder_start(rest: &[char]) -> bool {
-    let name: Vec<&char> = rest
-        .iter()
-        .take_while(|c| !c.is_whitespace() && **c != '>')
-        .collect();
-    !name.is_empty() && rest.get(name.len()) == Some(&'>')
+/// How much of the text after a `<` belongs to a placeholder such as `<tool>`, up to and with its
+/// `>`, or nothing when the `<` is a redirection.
+fn placeholder_len(rest: &[char]) -> Option<usize> {
+    let end = rest.iter().position(|c| *c == '>')?;
+    let name = &rest[..end];
+    let named = !name.first()?.is_whitespace() && !name.last()?.is_whitespace();
+    let several = name.iter().any(|c| c.is_whitespace());
+    let shell = name.iter().any(|c| "<|;&$\"'`".contains(*c));
+    (named && !(several && shell)).then_some(end + 1)
 }
 
 /// Whether a word reads `NAME=value`.
@@ -546,6 +610,12 @@ mod tests {
             shown("mycli ls >tools.txt --json 2> /dev/null --current"),
             ["ls --json --current"]
         );
+        assert_eq!(
+            shown(
+                "mycli ls out>log --json <in x\"2\">>log --file=<name> <a b> <c|-> a>b <-- C>… d>e f"
+            ),
+            ["ls out --json x2 --file=<name> <a b> <c|-> a <-- C>… d f"]
+        );
         // a substitution is a command of its own and a value of the one around it
         assert_eq!(
             shown("mycli install $(mycli ls --json | (jq -r keys)) --force"),
@@ -578,14 +648,20 @@ mod tests {
     fn reads_the_lines_a_shell_would_run() {
         // an even number of backslashes is escaped ones, and a here-document is input
         let markdown = "```sh\nmycli set \\\\\nmycli ls\ncat <<'EOF' > x\nmycli bogus\nEOF\n\
-                        mycli prune\necho $((1 << 2))\nmycli doctor\n```\n";
+                        mycli prune\necho $((1 << 2))\nmycli doctor\n\
+                        cat <<A>x; cat\nmycli bogus\nA\ncat <<\"B C\"|cat\nmycli bogus\nB C\n\
+                        mycli root\necho '<<Z' \"<<Z\"\nmycli tasks\nZ\ncat <<A <<B\nA\nmycli bogus\nB\n\
+                        git commit -m \"$(cat <<'M'\nmycli bogus\nM\n)\"\nmycli up\n```\n";
         assert_eq!(
             found(markdown),
             [
                 (2, "set".to_string()),
                 (3, "ls".to_string()),
                 (7, "prune".to_string()),
-                (9, "doctor".to_string())
+                (9, "doctor".to_string()),
+                (16, "root".to_string()),
+                (18, "tasks".to_string()),
+                (28, "up".to_string())
             ]
         );
     }
@@ -596,7 +672,8 @@ mod tests {
                         Run `mycli\nset x`, or \\` and `mycli get`.\n- a ` b\n- `mycli use`\n\n\
                         <!-- `mycli bogus`\n\n```sh\nmycli bogus\n```\n-->\n\
                         Not <!-- `mycli bogus` --> `mycli exec`\n```mycli root```\n\
-                        # `mycli doctor` ` x\n`mycli env`\n";
+                        # `mycli doctor` ` x\n`mycli env`\n\
+                        A \\\\`mycli up` path\n1. ```sh\n   mycli run\n   ```\n- ```toml\n  mycli bogus\n  ```\n";
         assert_eq!(
             found(markdown),
             [
@@ -608,7 +685,9 @@ mod tests {
                 (19, "exec".to_string()),
                 (20, "root".to_string()),
                 (21, "doctor".to_string()),
-                (22, "env".to_string())
+                (22, "env".to_string()),
+                (23, "up".to_string()),
+                (25, "run".to_string())
             ]
         );
     }

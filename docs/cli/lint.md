@@ -27,8 +27,8 @@ Found 1 error(s), 0 warning(s)
 ```
 
 `--docs` takes a file, or a directory to search for `.md`, `.mdx`, and `.markdown` files. The
-search skips `node_modules`, hidden directories, and symlinks. Docs are checked only when you pass
-`--docs`.
+search skips `node_modules`, hidden directories, and symlinks; to check a symlink, name it. Docs are
+checked only when you pass `--docs`.
 
 If your CLI prints its own spec, check the docs against the version you just built:
 

@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use usage::miette::{Result, bail, miette};
 use usage::spec::arg::SpecDoubleDashChoices;
 use usage::spec::unknown_flags::UnknownFlags;
-use usage::{Spec, SpecArg, SpecCommand, SpecFlag};
+use usage::{Spec, SpecArg, SpecCommand, SpecFlag, SpecFlagAction};
 
 use super::{LintIssue, Severity, program_basename};
 use extract::{Word, commands_in};
@@ -38,16 +38,20 @@ pub(super) fn lint_docs(spec: &Spec, paths: &[PathBuf]) -> Result<Vec<LintIssue>
         let markdown = std::fs::read_to_string(&page)
             .map_err(|err| miette!("Failed to read {}: {err}", page.display()))?;
         for (line, words) in commands_in(&markdown) {
-            let Some((program, args)) = invoked(&programs, &words) else {
+            let Some((program, applet, args)) = invoked(&programs, &words) else {
                 continue;
             };
             checked += 1;
-            if let Err(problem) = check(program, args) {
+            if let Err(problem) = check(program, applet, args) {
                 issues.push(LintIssue {
                     severity: Severity::Error,
                     code: problem.code.to_string(),
-                    message: format!("{}, shown as `{}`", problem.message, text(&words)),
-                    location: Some(format!("{}:{line}", page.display())),
+                    message: printable(&format!(
+                        "{}, shown as `{}`",
+                        problem.message,
+                        text(&words)
+                    )),
+                    location: Some(printable(&format!("{}:{line}", page.display()))),
                 });
             }
         }
@@ -69,8 +73,22 @@ pub(super) fn lint_docs(spec: &Spec, paths: &[PathBuf]) -> Result<Vec<LintIssue>
     Ok(issues)
 }
 
+/// Escapes control characters, so that a page cannot change how a terminal shows the report.
+fn printable(text: &str) -> String {
+    let mut out = String::new();
+    for c in text.chars() {
+        if c.is_control() {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// The Markdown pages at `paths`. A file is read whatever it is called; a directory is searched
-/// for Markdown, in name order so that the findings come out the same everywhere.
+/// for Markdown, in name order so that the findings come out the same everywhere. A path given
+/// here is followed when it is a symlink; the ones found by searching are not.
 fn pages(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
     let mut found = vec![];
     for path in paths {
@@ -94,14 +112,13 @@ fn add(found: &mut Vec<PathBuf>, page: PathBuf) {
 
 fn search(dir: &Path, found: &mut Vec<PathBuf>) -> Result<()> {
     let failed = |err| miette!("Failed to read {}: {err}", dir.display());
-    let mut names = vec![];
+    let mut paths = vec![];
     for entry in std::fs::read_dir(dir).map_err(failed)? {
-        let name = entry.map_err(failed)?.file_name();
-        names.push(name.to_string_lossy().into_owned());
+        paths.push(entry.map_err(failed)?.path());
     }
-    names.sort();
-    for name in names {
-        let path = dir.join(&name);
+    paths.sort();
+    for path in paths {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
         // dependencies and site output (`.vitepress`) hold pages about other programs, or copies
         // of these; a symlink could lead back up the tree
         if name.starts_with('.') || name == "node_modules" || path.is_symlink() {
@@ -139,23 +156,33 @@ fn programs(spec: &Spec) -> Vec<Program> {
     for view in spec.views.values() {
         // one that cannot be built has a finding of its own
         if let Ok(spec) = spec.for_view(&view.id) {
-            programs.push(program(&view.bin, &view.name, spec));
+            programs.push(program(&view.bin, &view.id, spec));
         }
     }
     programs
 }
 
-/// The program a command runs and the words after it. A program named on its own is prose, and
-/// so is one followed by what the program prints rather than what someone types.
-fn invoked<'a>(programs: &'a [Program], words: &'a [Word]) -> Option<(&'a Program, &'a [Word])> {
+/// The program a command runs, the command its name selects and the words after it. A program
+/// named on its own is prose, and so is one followed by what the program prints rather than what
+/// someone types.
+fn invoked<'a>(
+    programs: &'a [Program],
+    words: &'a [Word],
+) -> Option<(&'a Program, Option<&'a SpecCommand>, &'a [Word])> {
     let (name, args) = words.split_first()?;
     let base = program_basename(&name.text);
-    let program = programs
-        .iter()
-        .find(|program| program.names.iter().any(|name| name == base))?;
+    let named = |program: &&Program| program.names.iter().any(|name| name == base);
+    let (program, applet) = match programs.iter().find(named) {
+        Some(program) => (program, None),
+        // a multicall program also goes by the names of its commands
+        None => programs
+            .iter()
+            .filter(|program| program.spec.multicall)
+            .find_map(|program| Some((program, Some(program.spec.cmd.find_subcommand(base)?))))?,
+    };
     let first = args.first()?;
     let output = first.text == "=" || LOG_LEVELS.contains(&first.text.as_str());
-    (!output).then_some((program, args))
+    (!output).then_some((program, applet, args))
 }
 
 fn text(words: &[Word]) -> String {
@@ -169,20 +196,35 @@ struct Problem {
     message: String,
 }
 
-/// Walks the words after the program through its spec.
-fn check(program: &Program, words: &[Word]) -> Result<(), Problem> {
+/// Walks the words after the program through its spec, from the command its name selects.
+fn check(program: &Program, applet: Option<&SpecCommand>, words: &[Word]) -> Result<(), Problem> {
     let spec = &program.spec;
     // the commands entered so far; a global flag of any of them is accepted
     let mut path = vec![&spec.cmd];
+    path.extend(applet);
     let mut positionals = 0;
     // after `--`, every word is an argument
     let mut trailing = false;
+    // an argument has started that takes everything after it, dash or not
+    let mut rest = false;
+    // a separator such as `:::` was read, after which the command stays the same
+    let mut again = false;
     let mut i = 0;
     while i < words.len() {
         let word = &words[i];
         let text = word.text.as_str();
         let cmd = *path.last().unwrap();
         i += 1;
+        let clause = cmd.clause.as_ref().and_then(|c| c.separator.as_deref());
+        if cmd.restart_token.as_deref() == Some(text) || (!trailing && clause == Some(text)) {
+            (positionals, trailing, rest, again) = (0, false, false, true);
+            continue;
+        }
+        if rest {
+            // an explicit `--` still protects a separator after it
+            trailing |= text == "--";
+            continue;
+        }
         // `[--json]`, `[FLAGS]`, `<FLAGS>` (a command with required flags) and `<--json>` are
         // usage notation: the line describes the command and is not something to type
         if !word.quoted && (text.starts_with('[') || text.starts_with("<-") || text == "<FLAGS>") {
@@ -200,10 +242,10 @@ fn check(program: &Program, words: &[Word]) -> Result<(), Problem> {
         if !trailing && (is_flag(text) || is_numeric_short(&path, text)) {
             match flag_values(spec, &path, text, &words[i..]) {
                 FlagWord::Known { values } => i += values,
-                FlagWord::Help => return Ok(()),
+                FlagWord::Exits => return Ok(()),
                 // `mycli run <script> --watch`: the script's own flags start here
                 FlagWord::Unknown(_) if starts_trailing_args(spec, &path, positionals) => {
-                    return Ok(());
+                    rest = true;
                 }
                 FlagWord::Unknown(flag) => {
                     if path.len() == 1
@@ -220,19 +262,18 @@ fn check(program: &Program, words: &[Word]) -> Result<(), Problem> {
                             code: "unknown-doc-flag",
                             message: format!("{} has no flag {flag}", name_of(program, &path)),
                         });
-                    } else if positional(program, &path, &mut positionals, trailing, text)? {
-                        return Ok(());
+                    } else {
+                        match positional(program, &path, &mut positionals, trailing, text)? {
+                            Taken::Word => {}
+                            Taken::Rest => rest = true,
+                            Taken::Unknown => return Ok(()),
+                        }
                     }
                 }
             }
             continue;
         }
-        if cmd.restart_token.as_deref() == Some(text) {
-            positionals = 0;
-            trailing = false;
-            continue;
-        }
-        if positionals == 0 && !trailing {
+        if positionals == 0 && !trailing && !again {
             if let Some(sub) = cmd.find_subcommand(text) {
                 path.push(sub);
                 continue;
@@ -252,8 +293,10 @@ fn check(program: &Program, words: &[Word]) -> Result<(), Problem> {
                 continue;
             }
         }
-        if positional(program, &path, &mut positionals, trailing, text)? {
-            return Ok(());
+        match positional(program, &path, &mut positionals, trailing, text)? {
+            Taken::Word => {}
+            Taken::Rest => rest = true,
+            Taken::Unknown => return Ok(()),
         }
     }
     Ok(())
@@ -279,19 +322,27 @@ fn help_target<'a>(
     Ok(())
 }
 
-/// Takes one positional word. `Ok(true)` when everything after it is for something the spec
-/// does not describe, such as the task or program this one runs.
+/// What a positional word turned out to be.
+enum Taken {
+    /// One argument, or a part of one.
+    Word,
+    /// The start of an argument that takes everything after it.
+    Rest,
+    /// The start of something the spec does not describe, such as the task this one runs.
+    Unknown,
+}
+
 fn positional(
     program: &Program,
     path: &[&SpecCommand],
     positionals: &mut usize,
     trailing: bool,
     text: &str,
-) -> Result<bool, Problem> {
+) -> Result<Taken, Problem> {
     let cmd = *path.last().unwrap();
     // the word names a command the mounted program declares, and the rest are its own
     if !cmd.mounts.is_empty() {
-        return Ok(true);
+        return Ok(Taken::Unknown);
     }
     // a word with a sigil goes to its own argument, and the others keep their places
     let sigil = |arg: &SpecArg| {
@@ -299,32 +350,41 @@ fn positional(
         rest.is_some_and(|rest| !rest.is_empty())
     };
     if path.iter().flat_map(|cmd| &cmd.args).any(sigil) {
-        return Ok(false);
+        return Ok(Taken::Word);
     }
     let index = *positionals;
-    *positionals += 1;
-    if cmd.clause.as_ref().is_some_and(|c| !c.args.is_empty()) {
-        return Ok(false);
+    if index == 0 && cmd.external_subcommand {
+        return Ok(Taken::Unknown);
+    }
+    // the word that ends a variadic argument is not one of its values
+    if index > 0 && active_args(cmd).iter().any(|arg| ends_values(arg, text)) {
+        return Ok(Taken::Word);
+    }
+    // `"$@"` may be no words at all, so the ones after it are not counted from it
+    if !text.starts_with('$') {
+        *positionals += 1;
+    }
+    // a clause without a separator starts again with each argument
+    if cmd.clause.as_ref().is_some_and(|c| c.separator.is_none()) {
+        return Ok(Taken::Word);
     }
     if let Some(arg) = arg_at(cmd, index, trailing) {
-        return Ok(arg.double_dash == SpecDoubleDashChoices::Automatic);
+        return Ok(match arg.double_dash {
+            SpecDoubleDashChoices::Automatic => Taken::Rest,
+            _ => Taken::Word,
+        });
     }
-    if index == 0 {
-        if cmd.external_subcommand {
-            return Ok(true);
-        }
-        if !cmd.subcommands.is_empty() {
-            // `mycli db <command> --force`: which subcommand is not known
-            return if is_placeholder(text) {
-                Ok(true)
-            } else {
-                Err(unknown_command(program, path, text))
-            };
-        }
+    if index == 0 && !cmd.subcommands.is_empty() {
+        // `mycli db <command> --force`: which subcommand is not known
+        return if is_placeholder(text) {
+            Ok(Taken::Unknown)
+        } else {
+            Err(unknown_command(program, path, text))
+        };
     }
-    // `"$@"` may be no words at all, and `…` is not one
+    // a placeholder such as `…` is not one word
     if is_placeholder(text) {
-        return Ok(false);
+        return Ok(Taken::Word);
     }
     Err(Problem {
         code: "unexpected-doc-arg",
@@ -332,11 +392,20 @@ fn positional(
     })
 }
 
+/// The arguments a command takes: its own, or those of the clause it repeats.
+fn active_args(cmd: &SpecCommand) -> &[SpecArg] {
+    cmd.clause.as_ref().map_or(&cmd.args, |clause| &clause.args)
+}
+
+fn ends_values(arg: &SpecArg, text: &str) -> bool {
+    arg.var && arg.value_terminator.as_deref() == Some(text)
+}
+
 /// The argument that takes the word at `index`. With a variadic one, the words around it cannot
 /// be told apart without parsing the whole line, so it takes as many as it may.
 fn arg_at(cmd: &SpecCommand, index: usize, trailing: bool) -> Option<&SpecArg> {
     let mut left = index;
-    for arg in &cmd.args {
+    for arg in active_args(cmd) {
         // an argument that has to follow `--` takes nothing before it, and one with a sigil
         // only takes words that start with it
         if arg.sigil.is_some() || (arg.double_dash == SpecDoubleDashChoices::Required && !trailing)
@@ -389,8 +458,8 @@ enum FlagWord {
     Known {
         values: usize,
     },
-    /// A request for help, after which nothing else is read.
-    Help,
+    /// A request for help or the version, after which nothing else is read.
+    Exits,
     Unknown(String),
 }
 
@@ -411,30 +480,27 @@ fn flag_values(spec: &Spec, path: &[&SpecCommand], text: &str, rest: &[Word]) ->
                 || f.negate.as_deref() == Some(&negated)
         });
         return match flag {
-            Some(_) if attached => FlagWord::Known { values: 0 },
+            Some(flag) if flag.action != SpecFlagAction::Set => FlagWord::Exits,
             Some(flag) => FlagWord::Known {
-                values: values_taken(flag, cmd, rest),
+                values: values_taken(flag, cmd, attached, rest),
             },
             // a command that declares no help flag may still answer it itself
-            None if name == "help" => FlagWord::Help,
-            None if version && name == "version" => FlagWord::Known { values: 0 },
+            None if name == "help" || (version && name == "version") => FlagWord::Exits,
             None => FlagWord::Unknown(negated),
         };
     }
     let mut cluster = text[1..].chars().peekable();
     while let Some(c) = cluster.next() {
         match find_short(path, c) {
+            Some(flag) if flag.action != SpecFlagAction::Set => return FlagWord::Exits,
             // the rest of the cluster is the value, or else the words after it
             Some(flag) if flag.arg.is_some() || cluster.peek() == Some(&'=') => {
-                let values = match cluster.peek() {
-                    Some(_) => 0,
-                    None => values_taken(flag, cmd, rest),
-                };
+                let attached = cluster.peek().is_some();
+                let values = values_taken(flag, cmd, attached, rest);
                 return FlagWord::Known { values };
             }
             Some(_) => {}
-            None if c == 'h' || c == '?' => return FlagWord::Help,
-            None if version && c == 'V' => {}
+            None if matches!(c, 'h' | '?') || (version && c == 'V') => return FlagWord::Exits,
             None => return FlagWord::Unknown(format!("-{c}")),
         }
     }
@@ -473,34 +539,42 @@ fn is_numeric_short(path: &[&SpecCommand], text: &str) -> bool {
     matches!(text.as_bytes(), [b'-', c] if c.is_ascii_digit() && find_short(path, *c as char).is_some())
 }
 
-/// How many of the words after a flag are its values.
-fn values_taken(flag: &SpecFlag, cmd: &SpecCommand, rest: &[Word]) -> usize {
+/// How many of the words after a flag are its values, when the word it is in holds the first one
+/// (`--only=a b`) or not.
+fn values_taken(flag: &SpecFlag, cmd: &SpecCommand, attached: bool, rest: &[Word]) -> usize {
     let Some(arg) = &flag.arg else {
         return 0;
     };
-    if flag.require_equals {
-        return 0;
-    }
-    // a value that may be left out is only taken when the next word is not a command, nor a
-    // negative number unless the value says it can be one
-    let optional = !arg.required || flag.value_optional || flag.default_missing.is_some();
-    if optional
-        && rest
-            .first()
-            .is_some_and(|word| !word.quoted && cmd.find_subcommand(&word.text).is_some())
-    {
-        return 0;
-    }
-    let numbers = !optional || arg.allow_negative_numbers;
-    let is_value = |word: &Word| {
-        let text = word.text.as_str();
-        flag.allow_hyphen_values()
-            || text == "-"
-            || !text.starts_with('-')
-            || (numbers && text != "--" && !is_flag(text))
+    let bare = flag.value_optional || flag.default_missing.is_some();
+    // where a value may be left out, the name of a command is not one
+    let command = |word: &Word| {
+        (bare || !arg.required) && !word.quoted && cmd.find_subcommand(&word.text).is_some()
     };
-    let taken = rest.iter().position(|word| !is_value(word));
-    taken.unwrap_or(rest.len()).min(most_values(arg))
+    let held = usize::from(attached);
+    let mut taken = 0;
+    while held + taken < most_values(arg)
+        && let Some(word) = rest.get(taken)
+    {
+        let text = word.text.as_str();
+        let number = text != "--" && !is_flag(text);
+        let first = held + taken == 0;
+        let is_value = if !first && ends_values(arg, text) {
+            return taken + 1;
+        } else if first && (flag.require_equals || command(word)) {
+            false
+        } else if !text.starts_with('-') || text == "-" {
+            true
+        } else {
+            // only the first value may look like a flag
+            (first && flag.allow_hyphen_values())
+                || (number && (arg.allow_negative_numbers || (first && !bare)))
+        };
+        if !is_value {
+            break;
+        }
+        taken += 1;
+    }
+    taken
 }
 
 /// What the command, the nearest one above it that says, or else the spec does with a flag it
@@ -555,7 +629,9 @@ cmd "install" {
     alias "i"
     flag "-j --jobs <n>"
     flag "--old" hide=#true
-    flag "--only <tool>..." var_max=2
+    flag "--only <tool>..." {
+        arg "<tool>..." var_max=2
+    }
     arg "[tool]..."
 }
 cmd "db" subcommand_required=#true {
@@ -585,7 +661,7 @@ cmd "with" {
         extract::simple_commands(line)
             .iter()
             .filter_map(|words| invoked(&programs, words))
-            .filter_map(|(program, args)| check(program, args).err())
+            .filter_map(|(program, applet, args)| check(program, applet, args).err())
             .map(|problem| format!("{}: {}", problem.code, problem.message))
             .collect()
     }
@@ -594,6 +670,11 @@ cmd "with" {
         for line in lines {
             assert_eq!(problems(spec, line), Vec::<String>::new(), "{line}");
         }
+    }
+
+    #[test]
+    fn shows_control_characters_instead_of_writing_them() {
+        assert_eq!(printable("a\u{1b}[2K b\té"), "a\\u{1b}[2K b\\té");
     }
 
     #[test]
@@ -651,6 +732,7 @@ cmd "sh" {
                 "demo ask -1 again",
                 "demo ask --limit -5",
                 "demo copy a b",
+                "demo copy \"$@\" a b",
                 "demo sh box -- ls",
             ],
         );
@@ -658,6 +740,7 @@ cmd "sh" {
             ("demo ask @me a.txt b.txt", "b.txt"),
             ("demo ask --limit -5 a.txt", "a.txt"),
             ("demo copy a b c", "c"),
+            ("demo copy \"$@\" a b c", "c"),
             ("demo copy a -- -b -c", "-c"),
             ("demo sh box -- ls x", "x"),
         ] {
@@ -762,6 +845,126 @@ cmd "run" {
         assert_eq!(
             problems(spec, "demo run --watch test"),
             ["unknown-doc-flag: `demo run` has no flag --watch"]
+        );
+    }
+
+    /// A new instance starts the arguments over, and the command stays the one it was.
+    #[test]
+    fn starts_over_at_a_separator() {
+        let restart = r#"
+name "demo"
+bin "demo"
+cmd "run" restart_token=":::" {
+    flag "--dry-run"
+    arg "<task>"
+    arg "[args]..." double_dash="automatic"
+    cmd "build"
+}
+cmd "add" {
+    clause "tools" separator="," {
+        flag "--dev"
+        arg "<tool>"
+        arg "[version]"
+    }
+}
+cmd "use" {
+    clause "tools" {
+        flag "--dev"
+        arg "<tool>"
+    }
+}
+"#;
+        accepts(
+            restart,
+            &[
+                "demo run lint --any x ::: --dry-run test --any",
+                "demo run -- lint --any ::: test",
+                "demo add node 24 , --dev npm 11",
+                "demo use node --dev npm deno",
+            ],
+        );
+        for (line, expected) in [
+            (
+                "demo run lint --any ::: --any",
+                "unknown-doc-flag: `demo run` has no flag --any",
+            ),
+            (
+                "demo add node 24 x",
+                "unexpected-doc-arg: `demo add` takes no argument `x`",
+            ),
+            // after an explicit `--`, the separator of a clause is a word like others
+            (
+                "demo add node -- 24 , npm",
+                "unexpected-doc-arg: `demo add` takes no argument `,`",
+            ),
+        ] {
+            assert_eq!(problems(restart, line), [expected], "{line}");
+        }
+    }
+
+    /// How many words belong to a flag decides whether the next one is an argument.
+    #[test]
+    fn gives_a_flag_the_values_the_parser_does() {
+        let spec = r#"
+name "demo"
+bin "demo"
+flag "--print-schema" action="help"
+cmd "build" {
+    flag "-o --only <x>..." {
+        arg "<x>..." var_max=2
+    }
+    flag "-u --until <x>..." {
+        arg "<x>..." value_terminator=";"
+    }
+    flag "--level [n]"
+    arg "<file>"
+}
+cmd "move" {
+    arg "<from>..." value_terminator=";"
+    arg "<to>"
+}
+"#;
+        accepts(
+            spec,
+            &[
+                "demo build --only=a b file",
+                "demo build -oa b file",
+                "demo build --until a b ';' file",
+                "demo build --until=a b ';' file",
+                "demo build --level -5 file",
+                "demo move a b ';' c",
+                "demo --print-schema --anything",
+            ],
+        );
+        for line in [
+            "demo build --only=a b c d",
+            "demo build --until a ';' file x",
+            "demo build --level -5 a b",
+        ] {
+            let found = problems(spec, line);
+            assert!(
+                found.len() == 1 && found[0].starts_with("unexpected-doc-arg"),
+                "{line}: {found:?}"
+            );
+        }
+    }
+
+    /// `ls`, installed as a link to a multicall program, runs its `ls` command.
+    #[test]
+    fn checks_the_commands_of_a_multicall_program_by_name() {
+        let spec = r#"
+name "demo"
+bin "demo"
+multicall #true
+cmd "list" {
+    alias "ls"
+    flag "--long"
+}
+"#;
+        accepts(spec, &["list --long", "/bin/ls --long", "demo list --long"]);
+        assert_eq!(
+            problems(spec, "ls --wide"),
+            ["unknown-doc-flag: `demo list` has no flag --wide"]
         );
     }
 
