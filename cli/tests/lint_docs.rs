@@ -101,6 +101,9 @@ fn a_directory_is_searched_without_dependencies_or_site_output() {
     write(dir.path(), "docs/node_modules/x/README.md", "`t other`\n");
     write(dir.path(), "docs/.vitepress/x.md", "`t other`\n");
     write(dir.path(), "docs/notes.txt", "`t other`\n");
+    // not a page, whatever its name
+    #[cfg(unix)]
+    let _socket = std::os::unix::net::UnixListener::bind(dir.path().join("docs/s.md")).unwrap();
     let output = lint(dir.path(), &["--docs", "docs", "--format", "json"]);
     let issues: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     let messages: Vec<&str> = issues

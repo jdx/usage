@@ -36,7 +36,7 @@ pub(super) fn lint_docs(spec: &Spec, paths: &[PathBuf]) -> Result<Vec<LintIssue>
     let mut checked = 0;
     for page in pages(paths)? {
         let markdown = std::fs::read_to_string(&page)
-            .map_err(|err| miette!("Failed to read {}: {err}", page.display()))?;
+            .map_err(|err| miette!("Failed to read {}: {err}", shown(&page)))?;
         for (line, words) in commands_in(&markdown) {
             let Some((program, applet, args)) = invoked(&programs, &words) else {
                 continue;
@@ -51,7 +51,7 @@ pub(super) fn lint_docs(spec: &Spec, paths: &[PathBuf]) -> Result<Vec<LintIssue>
                         problem.message,
                         text(&words)
                     )),
-                    location: Some(printable(&format!("{}:{line}", page.display()))),
+                    location: Some(format!("{}:{line}", shown(&page))),
                 });
             }
         }
@@ -86,6 +86,10 @@ fn printable(text: &str) -> String {
     out
 }
 
+fn shown(path: &Path) -> String {
+    printable(&path.display().to_string())
+}
+
 /// The Markdown pages at `paths`. A file is read whatever it is called; a directory is searched
 /// for Markdown, in name order so that the findings come out the same everywhere. A path given
 /// here is followed when it is a symlink; the ones found by searching are not.
@@ -111,7 +115,7 @@ fn add(found: &mut Vec<PathBuf>, page: PathBuf) {
 }
 
 fn search(dir: &Path, found: &mut Vec<PathBuf>) -> Result<()> {
-    let failed = |err| miette!("Failed to read {}: {err}", dir.display());
+    let failed = |err| miette!("Failed to read {}: {err}", shown(dir));
     let mut paths = vec![];
     for entry in std::fs::read_dir(dir).map_err(failed)? {
         paths.push(entry.map_err(failed)?.path());
@@ -126,9 +130,11 @@ fn search(dir: &Path, found: &mut Vec<PathBuf>) -> Result<()> {
         }
         if path.is_dir() {
             search(&path, found)?;
-        } else if [".md", ".mdx", ".markdown"]
-            .iter()
-            .any(|ext| name.ends_with(ext))
+        } else if path.is_file()
+            // a named pipe would be waited on forever
+            && [".md", ".mdx", ".markdown"]
+                .iter()
+                .any(|ext| name.ends_with(ext))
         {
             add(found, path);
         }
@@ -235,6 +241,12 @@ fn check(program: &Program, applet: Option<&SpecCommand>, words: &[Word]) -> Res
             // `mycli -- x`: what takes `x` depends on the program
             if !place.started && !cmd.subcommands.is_empty() {
                 return Ok(());
+            }
+            // to a variadic argument that keeps it, it is a value
+            let keeps =
+                |arg: &SpecArg| arg.var && arg.double_dash == SpecDoubleDashChoices::Preserve;
+            if active_args(cmd).get(place.arg).is_some_and(keeps) {
+                continue;
             }
             // the parser goes on at the argument that has to follow it
             let after = |arg: &SpecArg| arg.double_dash == SpecDoubleDashChoices::Required;
@@ -399,13 +411,16 @@ fn positional(
             if index != place.arg {
                 (place.arg, place.taken) = (index, 0);
             }
-            place.taken += 1;
+            place.taken += values_in(path, arg, trailing, text);
             if place.taken >= most_values(arg) {
                 place.next_arg();
             }
         }
         // a clause without a separator has one argument, and starts again with each
-        if counted && cmd.clause.as_ref().is_some_and(|c| c.separator.is_none()) {
+        if cmd.clause.as_ref().is_some_and(|c| c.separator.is_none()) {
+            if !counted {
+                return Ok(Taken::Word);
+            }
             (place.arg, place.taken) = (0, 0);
             return Ok(Taken::Clause);
         }
@@ -451,7 +466,17 @@ fn arg_at(cmd: &SpecCommand, place: Place, trailing: bool) -> Option<(usize, &Sp
     })
 }
 
-/// The most words an argument takes.
+/// How many values a word gives an argument, which `a,b` can be two of.
+fn values_in(path: &[&SpecCommand], arg: &SpecArg, trailing: bool, text: &str) -> usize {
+    let whole = (trailing || arg.double_dash == SpecDoubleDashChoices::Automatic)
+        && path.iter().any(|cmd| cmd.dont_delimit_trailing_values);
+    match arg.delimiter {
+        Some(delimiter) if arg.var && !whole => text.split(delimiter).count(),
+        _ => 1,
+    }
+}
+
+/// The most values an argument takes.
 fn most_values(arg: &SpecArg) -> usize {
     if arg.var {
         arg.var_max.unwrap_or(usize::MAX)
@@ -752,20 +777,31 @@ cmd "ask" {
 cmd "copy" {
     arg "<file>..." var_max=2
 }
+cmd "move" {
+    arg "<from>..." var_max=2 delimiter=","
+    arg "<to>"
+}
 cmd "sh" {
     arg "[name]"
+    arg "[-- command]" double_dash="required"
+}
+cmd "keep" {
+    arg "[word]..." double_dash="preserve"
     arg "[-- command]" double_dash="required"
 }
 "#;
         accepts(
             spec,
             &[
+                "demo keep a -- b c",
                 "demo ask @me again",
                 "demo ask @me notes.txt",
                 "demo ask -1 again",
                 "demo ask --limit -5",
                 "demo copy a b",
                 "demo copy \"$@\" a b",
+                "demo move a b c",
+                "demo move a,b c",
                 "demo sh box -- ls",
             ],
         );
@@ -775,6 +811,7 @@ cmd "sh" {
             ("demo copy a b c", "c"),
             ("demo copy \"$@\" a b c", "c"),
             ("demo copy a -- -b -c", "-c"),
+            ("demo move a,b c d", "d"),
             ("demo sh box -- ls x", "x"),
             ("demo sh -- ls x", "x"),
         ] {
@@ -908,6 +945,11 @@ cmd "use" {
         arg "<tool>"
     }
 }
+cmd "put" unknown_flags="error" {
+    clause "tools" {
+        arg "<tool>" double_dash="automatic"
+    }
+}
 "#;
         accepts(
             restart,
@@ -928,6 +970,10 @@ cmd "use" {
             (
                 "demo use -- node --bad",
                 "unknown-doc-flag: `demo use` has no flag --bad",
+            ),
+            (
+                "demo put \"$@\" --bad",
+                "unknown-doc-flag: `demo put` has no flag --bad",
             ),
             (
                 "demo add node 24 x",

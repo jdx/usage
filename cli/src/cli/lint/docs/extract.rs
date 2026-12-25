@@ -276,6 +276,21 @@ pub(super) fn commands_in(markdown: &str) -> Vec<(usize, Vec<Word>)> {
                 command.push_str(&content[..content.len() - 1]);
                 command.push(' ');
             }
+            // so does one that ends inside a quote, up to where that is closed
+            while let Some(quote) = split(&command).1 {
+                let more = block[n..]
+                    .iter()
+                    .take_while(|line| !prompted || after_prompt(line).is_none())
+                    .position(|line| line.contains(quote));
+                let Some(more) = more else {
+                    break;
+                };
+                for line in &block[n..=n + more] {
+                    command.push('\n');
+                    command.push_str(line);
+                }
+                n += more + 1;
+            }
             let typed = if prompted {
                 after_prompt(&command)
             } else {
@@ -333,6 +348,11 @@ fn code_spans(text: &str) -> Vec<(usize, &str)> {
 /// Splits a shell line into its simple commands, each the program and the words after it.
 /// Redirections are left out, and a comment ends the line.
 pub(super) fn simple_commands(line: &str) -> Vec<Vec<Word>> {
+    split(line).0
+}
+
+/// The commands of a line, and the quote it ends inside.
+fn split(line: &str) -> (Vec<Vec<Word>>, Option<char>) {
     let mut split = Splitter::default();
     let chars: Vec<char> = line.chars().collect();
     let mut i = 0;
@@ -374,6 +394,7 @@ pub(super) fn simple_commands(line: &str) -> Vec<Vec<Word>> {
             '\'' | '"' => {
                 now.quote = Some(c);
                 now.quoted |= now.cur.is_empty();
+                now.apostrophe = now.cur.ends_with(char::is_alphanumeric);
             }
             c if c.is_whitespace() => now.end_word(),
             // a shebang line names the command that runs the script
@@ -432,12 +453,14 @@ pub(super) fn simple_commands(line: &str) -> Vec<Vec<Word>> {
             _ => now.cur.push(c),
         }
     }
+    let open = |reading: &Reading| reading.quote.filter(|_| !reading.apostrophe);
+    let quote = open(&split.now).or_else(|| split.outer.iter().rev().find_map(open));
     // a substitution left open ends with the line
     while !split.outer.is_empty() {
         split.leave();
     }
     split.end_command();
-    split.commands
+    (split.commands, quote)
 }
 
 /// How many words come before the program a command runs.
@@ -482,6 +505,8 @@ struct Reading {
     quoted: bool,
     /// The quote being read.
     quote: Option<char>,
+    /// That quote is inside a word, as in `don't`, so it may not be one that gets closed.
+    apostrophe: bool,
     /// A redirection was read: the next word is its target, not an argument.
     redirected: bool,
     /// Usage notation opened with `<-` and not closed yet.
@@ -580,6 +605,23 @@ mod tests {
             .filter(|(_, words)| words[0].text == "mycli")
             .map(|(line, words)| (line, words[1].text.clone()))
             .collect()
+    }
+
+    #[test]
+    fn reads_a_quoted_argument_to_its_end() {
+        let page = "```sh\nmycli dump \"first\nmycli --bogus\nlast\"\nmycli ls\n```";
+        let words = ["dump", "ls"].map(String::from);
+        assert_eq!(found(page), [(2, words[0].clone()), (5, words[1].clone())]);
+        // an apostrophe opens nothing that a later line closes, and neither does a quote that
+        // no line of the command closes
+        for page in [
+            "```\ndon't use\nmycli dump\nit's old\nmycli ls\n```",
+            "```sh\necho \"\nmycli dump\nmycli ls\n```",
+            "```sh\n$ echo \"\n$ mycli dump \"\"\n$ mycli ls\n```",
+        ] {
+            let found = found(page).into_iter().map(|(_, word)| word);
+            assert_eq!(found.collect::<Vec<_>>(), words, "{page}");
+        }
     }
 
     #[test]
