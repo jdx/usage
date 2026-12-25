@@ -148,7 +148,15 @@ fn heredoc_ends(line: &str) -> Vec<&str> {
             '\'' | '"' if quote.is_none() => *quote = Some(c),
             _ if *quote == Some(c) => *quote = None,
             '$' if *quote != Some('\'') && chars.next_if(|(_, c)| *c == '(').is_some() => {
-                quotes.push(None);
+                // `$((1 << 2))` is arithmetic up to its first `)`, which is read like a quote
+                let shift = chars.next_if(|(_, c)| *c == '(').map(|_| ')');
+                quotes.push(shift);
+            }
+            // the rest of the line is a comment
+            '#' if quote.is_none()
+                && !line[..at].ends_with(|c: char| !c.is_whitespace() && !";&|()".contains(c)) =>
+            {
+                break;
             }
             ')' if quote.is_none() && depth > 1 => {
                 quotes.pop();
@@ -522,13 +530,16 @@ impl Splitter {
 }
 
 /// How much of the text after a `<` belongs to a placeholder such as `<tool>`, up to and with its
-/// `>`, or nothing when the `<` is a redirection.
+/// `>`, or nothing when the `<` is a redirection: a name of several words has no flags, and the
+/// `2>` of `<in 2>log` is a redirection of its own.
 fn placeholder_len(rest: &[char]) -> Option<usize> {
     let end = rest.iter().position(|c| *c == '>')?;
     let name = &rest[..end];
     let named = !name.first()?.is_whitespace() && !name.last()?.is_whitespace();
     let several = name.iter().any(|c| c.is_whitespace());
-    let shell = name.iter().any(|c| "<|;&$\"'`".contains(*c));
+    let shell = name.iter().any(|c| "<|;&$\"'`".contains(*c))
+        || name.windows(2).any(|c| c[0].is_whitespace() && c[1] == '-')
+        || name.last()?.is_ascii_digit() && rest.get(end + 1).is_some_and(|c| !c.is_whitespace());
     (named && !(several && shell)).then_some(end + 1)
 }
 
@@ -580,6 +591,9 @@ mod tests {
             shown("mycli ls --json > tools.json # all tools"),
             ["ls --json"]
         );
+        // the text between two redirections is not a placeholder's name
+        assert_eq!(shown("mycli ls <in --json a>out"), ["ls --json a"]);
+        assert_eq!(shown("mycli ls <in 2>log a"), ["ls a"]);
         assert_eq!(
             shown("mycli use <tool>@<version>"),
             ["use <tool>@<version>"]
@@ -650,7 +664,7 @@ mod tests {
         let markdown = "```sh\nmycli set \\\\\nmycli ls\ncat <<'EOF' > x\nmycli bogus\nEOF\n\
                         mycli prune\necho $((1 << 2))\nmycli doctor\n\
                         cat <<A>x; cat\nmycli bogus\nA\ncat <<\"B C\"|cat\nmycli bogus\nB C\n\
-                        mycli root\necho '<<Z' \"<<Z\"\nmycli tasks\nZ\ncat <<A <<B\nA\nmycli bogus\nB\n\
+                        mycli root\necho '<<Z' \"<<Z\"\nmycli tasks\nZ\n: $((1 << 2)); a#b # <<C\nmycli env\n2\nC\ncat <<A <<B\nA\nmycli bogus\nB\n\
                         git commit -m \"$(cat <<'M'\nmycli bogus\nM\n)\"\nmycli up\n```\n";
         assert_eq!(
             found(markdown),
@@ -661,7 +675,8 @@ mod tests {
                 (9, "doctor".to_string()),
                 (16, "root".to_string()),
                 (18, "tasks".to_string()),
-                (28, "up".to_string())
+                (21, "env".to_string()),
+                (32, "up".to_string())
             ]
         );
     }

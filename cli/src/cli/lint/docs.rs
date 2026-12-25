@@ -143,20 +143,20 @@ struct Program {
 }
 
 fn programs(spec: &Spec) -> Vec<Program> {
-    let program = |bin: &str, name: &str, spec: Spec| {
-        let mut names: Vec<String> = [bin, name]
-            .into_iter()
+    let program = |names: &[&str], spec: Spec| {
+        let mut names: Vec<String> = names
+            .iter()
             .filter(|name| !name.is_empty())
             .map(|name| program_basename(name).to_string())
             .collect();
         names.dedup();
         Program { names, spec }
     };
-    let mut programs = vec![program(&spec.bin, &spec.name, spec.clone())];
+    let mut programs = vec![program(&[&spec.bin, &spec.name], spec.clone())];
     for view in spec.views.values() {
         // one that cannot be built has a finding of its own
         if let Ok(spec) = spec.for_view(&view.id) {
-            programs.push(program(&view.bin, &view.id, spec));
+            programs.push(program(&[&view.bin, &view.name, &view.id], spec));
         }
     }
     programs
@@ -202,7 +202,7 @@ fn check(program: &Program, applet: Option<&SpecCommand>, words: &[Word]) -> Res
     // the commands entered so far; a global flag of any of them is accepted
     let mut path = vec![&spec.cmd];
     path.extend(applet);
-    let mut positionals = 0;
+    let mut place = Place::default();
     // after `--`, every word is an argument
     let mut trailing = false;
     // an argument has started that takes everything after it, dash or not
@@ -217,7 +217,7 @@ fn check(program: &Program, applet: Option<&SpecCommand>, words: &[Word]) -> Res
         i += 1;
         let clause = cmd.clause.as_ref().and_then(|c| c.separator.as_deref());
         if cmd.restart_token.as_deref() == Some(text) || (!trailing && clause == Some(text)) {
-            (positionals, trailing, rest, again) = (0, false, false, true);
+            (place, trailing, rest, again) = (Place::default(), false, false, true);
             continue;
         }
         if rest {
@@ -233,7 +233,7 @@ fn check(program: &Program, applet: Option<&SpecCommand>, words: &[Word]) -> Res
         if text == "--" && !trailing {
             trailing = true;
             // `mycli -- x`: what takes `x` depends on the program
-            if positionals == 0 && !cmd.subcommands.is_empty() {
+            if !place.started && !cmd.subcommands.is_empty() {
                 return Ok(());
             }
             continue;
@@ -244,7 +244,7 @@ fn check(program: &Program, applet: Option<&SpecCommand>, words: &[Word]) -> Res
                 FlagWord::Known { values } => i += values,
                 FlagWord::Exits => return Ok(()),
                 // `mycli run <script> --watch`: the script's own flags start here
-                FlagWord::Unknown(_) if starts_trailing_args(spec, &path, positionals) => {
+                FlagWord::Unknown(_) if starts_trailing_args(spec, &path, place) => {
                     rest = true;
                 }
                 FlagWord::Unknown(flag) => {
@@ -256,16 +256,17 @@ fn check(program: &Program, applet: Option<&SpecCommand>, words: &[Word]) -> Res
                         i -= 1;
                     } else if unknown_flags(spec, &path) != Some(UnknownFlags::Value)
                         // a mount names its command before the flags that command takes
-                        || (!cmd.mounts.is_empty() && positionals == 0)
+                        || (!cmd.mounts.is_empty() && !place.started)
                     {
                         return Err(Problem {
                             code: "unknown-doc-flag",
                             message: format!("{} has no flag {flag}", name_of(program, &path)),
                         });
                     } else {
-                        match positional(program, &path, &mut positionals, trailing, text)? {
+                        match positional(program, &path, &mut place, trailing, again, word)? {
                             Taken::Word => {}
                             Taken::Rest => rest = true,
+                            Taken::Clause => trailing = false,
                             Taken::Unknown => return Ok(()),
                         }
                     }
@@ -273,7 +274,7 @@ fn check(program: &Program, applet: Option<&SpecCommand>, words: &[Word]) -> Res
             }
             continue;
         }
-        if positionals == 0 && !trailing && !again {
+        if !place.started && !trailing && !again {
             if let Some(sub) = cmd.find_subcommand(text) {
                 path.push(sub);
                 continue;
@@ -293,9 +294,10 @@ fn check(program: &Program, applet: Option<&SpecCommand>, words: &[Word]) -> Res
                 continue;
             }
         }
-        match positional(program, &path, &mut positionals, trailing, text)? {
+        match positional(program, &path, &mut place, trailing, again, word)? {
             Taken::Word => {}
             Taken::Rest => rest = true,
+            Taken::Clause => trailing = false,
             Taken::Unknown => return Ok(()),
         }
     }
@@ -322,12 +324,30 @@ fn help_target<'a>(
     Ok(())
 }
 
+/// The argument that takes the next word.
+#[derive(Clone, Copy, Default)]
+struct Place {
+    started: bool,
+    arg: usize,
+    /// The words that argument has so far.
+    taken: usize,
+}
+
+impl Place {
+    fn next_arg(&mut self) {
+        self.arg += 1;
+        self.taken = 0;
+    }
+}
+
 /// What a positional word turned out to be.
 enum Taken {
     /// One argument, or a part of one.
     Word,
     /// The start of an argument that takes everything after it.
     Rest,
+    /// The last argument of a clause that has no separator, after which the next one starts.
+    Clause,
     /// The start of something the spec does not describe, such as the task this one runs.
     Unknown,
 }
@@ -335,10 +355,12 @@ enum Taken {
 fn positional(
     program: &Program,
     path: &[&SpecCommand],
-    positionals: &mut usize,
+    place: &mut Place,
     trailing: bool,
-    text: &str,
+    again: bool,
+    word: &Word,
 ) -> Result<Taken, Problem> {
+    let text = word.text.as_str();
     let cmd = *path.last().unwrap();
     // the word names a command the mounted program declares, and the rest are its own
     if !cmd.mounts.is_empty() {
@@ -352,29 +374,40 @@ fn positional(
     if path.iter().flat_map(|cmd| &cmd.args).any(sigil) {
         return Ok(Taken::Word);
     }
-    let index = *positionals;
-    if index == 0 && cmd.external_subcommand {
+    let first = !place.started;
+    if first && !trailing && !again && cmd.external_subcommand {
         return Ok(Taken::Unknown);
     }
     // the word that ends a variadic argument is not one of its values
-    if index > 0 && active_args(cmd).iter().any(|arg| ends_values(arg, text)) {
+    if place.taken > 0 && ends_values(&active_args(cmd)[place.arg], text) {
+        place.next_arg();
         return Ok(Taken::Word);
     }
-    // `"$@"` may be no words at all, so the ones after it are not counted from it
-    if !text.starts_with('$') {
-        *positionals += 1;
-    }
-    // a clause without a separator starts again with each argument
-    if cmd.clause.as_ref().is_some_and(|c| c.separator.is_none()) {
-        return Ok(Taken::Word);
-    }
-    if let Some(arg) = arg_at(cmd, index, trailing) {
+    // `"$@"` or an unquoted `$ARGS` may be no words at all, so the ones after it are not
+    // counted from it
+    let counted = !text.starts_with('$') || (word.quoted && !text.contains('@'));
+    place.started |= counted;
+    if let Some((index, arg)) = arg_at(cmd, *place, trailing) {
+        if counted {
+            if index != place.arg {
+                (place.arg, place.taken) = (index, 0);
+            }
+            place.taken += 1;
+            if place.taken >= most_values(arg) {
+                place.next_arg();
+            }
+        }
+        // a clause without a separator has one argument, and starts again with each
+        if cmd.clause.as_ref().is_some_and(|c| c.separator.is_none()) {
+            (place.arg, place.taken) = (0, 0);
+            return Ok(Taken::Clause);
+        }
         return Ok(match arg.double_dash {
             SpecDoubleDashChoices::Automatic => Taken::Rest,
             _ => Taken::Word,
         });
     }
-    if index == 0 && !cmd.subcommands.is_empty() {
+    if first && !cmd.subcommands.is_empty() {
         // `mycli db <command> --force`: which subcommand is not known
         return if is_placeholder(text) {
             Ok(Taken::Unknown)
@@ -401,24 +434,14 @@ fn ends_values(arg: &SpecArg, text: &str) -> bool {
     arg.var && arg.value_terminator.as_deref() == Some(text)
 }
 
-/// The argument that takes the word at `index`. With a variadic one, the words around it cannot
-/// be told apart without parsing the whole line, so it takes as many as it may.
-fn arg_at(cmd: &SpecCommand, index: usize, trailing: bool) -> Option<&SpecArg> {
-    let mut left = index;
-    for arg in active_args(cmd) {
-        // an argument that has to follow `--` takes nothing before it, and one with a sigil
-        // only takes words that start with it
-        if arg.sigil.is_some() || (arg.double_dash == SpecDoubleDashChoices::Required && !trailing)
-        {
-            continue;
-        }
-        let takes = most_values(arg);
-        if left < takes {
-            return Some(arg);
-        }
-        left -= takes;
-    }
-    None
+/// The argument that takes the word at a place, and its position.
+fn arg_at(cmd: &SpecCommand, place: Place, trailing: bool) -> Option<(usize, &SpecArg)> {
+    let mut args = active_args(cmd).iter().enumerate().skip(place.arg);
+    // an argument that has to follow `--` takes nothing before it, and one with a sigil only
+    // takes words that start with it
+    args.find(|(_, arg)| {
+        arg.sigil.is_none() && (arg.double_dash != SpecDoubleDashChoices::Required || trailing)
+    })
 }
 
 /// The most words an argument takes.
@@ -550,6 +573,7 @@ fn values_taken(flag: &SpecFlag, cmd: &SpecCommand, attached: bool, rest: &[Word
     let command = |word: &Word| {
         (bare || !arg.required) && !word.quoted && cmd.find_subcommand(&word.text).is_some()
     };
+    let separator = cmd.clause.as_ref().and_then(|c| c.separator.as_deref());
     let held = usize::from(attached);
     let mut taken = 0;
     while held + taken < most_values(arg)
@@ -560,7 +584,9 @@ fn values_taken(flag: &SpecFlag, cmd: &SpecCommand, attached: bool, rest: &[Word
         let first = held + taken == 0;
         let is_value = if !first && ends_values(arg, text) {
             return taken + 1;
-        } else if first && (flag.require_equals || command(word)) {
+        } else if separator.is_some_and(|s| s == text)
+            || first && (flag.require_equals || command(word))
+        {
             false
         } else if !text.starts_with('-') || text == "-" {
             true
@@ -588,10 +614,10 @@ fn unknown_flags(spec: &Spec, path: &[&SpecCommand]) -> Option<UnknownFlags> {
 
 /// Whether the next argument takes everything after it, dash or not. A spec that refuses unknown
 /// flags still refuses one that comes before that argument has started.
-fn starts_trailing_args(spec: &Spec, path: &[&SpecCommand], positionals: usize) -> bool {
+fn starts_trailing_args(spec: &Spec, path: &[&SpecCommand], place: Place) -> bool {
     unknown_flags(spec, path) != Some(UnknownFlags::Error)
-        && arg_at(path.last().unwrap(), positionals, false)
-            .is_some_and(|arg| arg.double_dash == SpecDoubleDashChoices::Automatic)
+        && arg_at(path.last().unwrap(), place, false)
+            .is_some_and(|(_, arg)| arg.double_dash == SpecDoubleDashChoices::Automatic)
 }
 
 /// Whether a word is read as a flag; `-` and a negative number are values.
@@ -621,7 +647,7 @@ name "Demo"
 bin "demo"
 version "1.0.0"
 unknown_flags "error"
-view "dx" root="exec"
+view "dx" root="exec" name="dev-exec"
 flag "-v --verbose" global=#true
 flag "-C --cd <dir>" global=#true
 flag "--color" negate="--no-color"
@@ -863,6 +889,7 @@ cmd "run" restart_token=":::" {
 cmd "add" {
     clause "tools" separator="," {
         flag "--dev"
+        flag "--note <text>"
         arg "<tool>"
         arg "[version]"
     }
@@ -880,6 +907,7 @@ cmd "use" {
                 "demo run lint --any x ::: --dry-run test --any",
                 "demo run -- lint --any ::: test",
                 "demo add node 24 , --dev npm 11",
+                "demo add node 24 --note , npm 11",
                 "demo use node --dev npm deno",
             ],
         );
@@ -887,6 +915,10 @@ cmd "use" {
             (
                 "demo run lint --any ::: --any",
                 "unknown-doc-flag: `demo run` has no flag --any",
+            ),
+            (
+                "demo use -- node --bad",
+                "unknown-doc-flag: `demo use` has no flag --bad",
             ),
             (
                 "demo add node 24 x",
@@ -899,6 +931,18 @@ cmd "use" {
             ),
         ] {
             assert_eq!(problems(restart, line), [expected], "{line}");
+        }
+    }
+
+    #[test]
+    fn knows_a_view_by_each_of_its_names() {
+        let spec = "bin \"demo\"\ncmd \"exec\" { arg \"<file>\"; }\n\
+                    view \"x\" root=\"exec\" name=\"dev-x\" bin=\"dx\"\n";
+        for name in ["x", "dev-x", "dx"] {
+            assert_eq!(
+                problems(spec, &format!("{name} a b")),
+                ["unexpected-doc-arg: `dx` takes no argument `b`"]
+            );
         }
     }
 
@@ -940,6 +984,8 @@ cmd "move" {
             "demo build --only=a b c d",
             "demo build --until a ';' file x",
             "demo build --level -5 a b",
+            "demo move a ';' b c",
+            "demo build \"$HOME\" b",
         ] {
             let found = problems(spec, line);
             assert!(
@@ -965,6 +1011,17 @@ cmd "list" {
         assert_eq!(
             problems(spec, "ls --wide"),
             ["unknown-doc-flag: `demo list` has no flag --wide"]
+        );
+    }
+
+    /// A word after `--` is an argument, and not a command that is looked up.
+    #[test]
+    fn looks_up_no_command_after_a_separator() {
+        let spec = "bin \"demo\"\nexternal_subcommand #true\narg \"[file]\"\n";
+        accepts(spec, &["demo build a --watch", "demo -- a", "demo $ARGS a"]);
+        assert_eq!(
+            problems(spec, "demo -- a b"),
+            ["unexpected-doc-arg: `demo` takes no argument `b`"]
         );
     }
 
