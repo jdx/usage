@@ -264,47 +264,53 @@ pub(super) fn commands_in(markdown: &str) -> Vec<(usize, Vec<Word>)> {
         while n < block.len() {
             let start = first + n;
             let mut command = String::new();
-            // a line ending in a backslash continues on the next one; two are an escaped one
+            // the here-documents whose lines were passed
+            let mut inputs = 0;
             while n < block.len() {
-                let content = block[n].trim();
+                let line = block[n].trim();
                 n += 1;
-                let head = content.trim_end_matches('\\');
-                if (content.len() - head.len()) % 2 == 0 {
-                    command.push_str(content);
-                    break;
+                // a line ending in a backslash continues on the next one; two are an escaped one
+                let head = line.trim_end_matches('\\');
+                if (line.len() - head.len()) % 2 == 1 {
+                    command.push_str(&line[..line.len() - 1]);
+                    command.push(' ');
+                    continue;
                 }
-                command.push_str(&content[..content.len() - 1]);
-                command.push(' ');
-            }
-            // so does one that ends inside a quote, up to where that is closed
-            while let Some(quote) = split(&command).1 {
-                let more = block[n..]
-                    .iter()
-                    .take_while(|line| !prompted || after_prompt(line).is_none())
-                    .position(|line| line.contains(quote));
-                let Some(more) = more else {
+                command.push_str(line);
+                let typed = if prompted {
+                    after_prompt(&command)
+                } else {
+                    Some(command.as_str())
+                };
+                let Some(typed) = typed else {
                     break;
                 };
-                for line in &block[n..=n + more] {
-                    command.push('\n');
-                    command.push_str(line);
+                // the lines of a here-document are what a command reads
+                for word in heredoc_ends(typed).into_iter().skip(inputs) {
+                    inputs += 1;
+                    if let Some(lines) = block[n..].iter().position(|line| line.trim() == word) {
+                        n += lines + 1;
+                    }
                 }
-                n += more + 1;
+                // a quote left open goes on up to the line that closes it
+                let closes = split(typed).1.is_some_and(|quote| {
+                    block[n..]
+                        .iter()
+                        .take_while(|line| !prompted || after_prompt(line).is_none())
+                        .any(|line| line.contains(quote))
+                });
+                if !closes {
+                    break;
+                }
+                command.push('\n');
             }
             let typed = if prompted {
                 after_prompt(&command)
             } else {
                 Some(command.as_str())
             };
-            let Some(typed) = typed else {
-                continue;
-            };
-            read(start, typed);
-            // the lines of a here-document are what a command reads
-            for word in heredoc_ends(typed) {
-                if let Some(lines) = block[n..].iter().position(|line| line.trim() == word) {
-                    n += lines + 1;
-                }
+            if let Some(typed) = typed {
+                read(start, typed);
             }
         }
     }
@@ -394,8 +400,10 @@ fn split(line: &str) -> (Vec<Vec<Word>>, Option<char>) {
             '\'' | '"' => {
                 now.quote = Some(c);
                 now.quoted |= now.cur.is_empty();
-                now.apostrophe = now.cur.ends_with(char::is_alphanumeric);
+                now.apostrophe = c == '\'' && now.cur.ends_with(char::is_alphanumeric);
             }
+            // only a command with a quote in it has several lines
+            '\n' => split.end_command(),
             c if c.is_whitespace() => now.end_word(),
             // a shebang line names the command that runs the script
             '#' if bare
@@ -612,6 +620,11 @@ mod tests {
         let page = "```sh\nmycli dump \"first\nmycli --bogus\nlast\"\nmycli ls\n```";
         let words = ["dump", "ls"].map(String::from);
         assert_eq!(found(page), [(2, words[0].clone()), (5, words[1].clone())]);
+        // the line that closes the quote can continue, and a substitution in it has its own lines
+        let page = "```sh\nmycli msg=\"a\nmycli --bogus\" \\\n  end\nmycli ls\n```";
+        assert_eq!(found(page).len(), 2, "{page}");
+        let page = "echo \"$(\nprintf x\nmycli ls -a\n)\"";
+        assert_eq!(found(&format!("```sh\n{page}\n```")).len(), 1, "{page}");
         // an apostrophe opens nothing that a later line closes, and neither does a quote that
         // no line of the command closes
         for page in [

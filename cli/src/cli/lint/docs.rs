@@ -211,6 +211,8 @@ fn check(program: &Program, applet: Option<&SpecCommand>, words: &[Word]) -> Res
     let mut place = Place::default();
     // after `--`, every word is an argument
     let mut trailing = false;
+    // also after one that an argument keeps as a value, which separates nothing
+    let mut flags = true;
     // an argument has started that takes everything after it, dash or not
     let mut rest = false;
     // a separator such as `:::` was read, after which the command stays the same
@@ -223,7 +225,8 @@ fn check(program: &Program, applet: Option<&SpecCommand>, words: &[Word]) -> Res
         i += 1;
         let clause = cmd.clause.as_ref().and_then(|c| c.separator.as_deref());
         if cmd.restart_token.as_deref() == Some(text) || (!trailing && clause == Some(text)) {
-            (place, trailing, rest, again) = (Place::default(), false, false, true);
+            (place, trailing, flags) = (Place::default(), false, true);
+            (rest, again) = (false, true);
             continue;
         }
         if rest {
@@ -237,28 +240,28 @@ fn check(program: &Program, applet: Option<&SpecCommand>, words: &[Word]) -> Res
             return Ok(());
         }
         if text == "--" && !trailing {
-            trailing = true;
             // `mycli -- x`: what takes `x` depends on the program
             if !place.started && !cmd.subcommands.is_empty() {
                 return Ok(());
             }
-            // to a variadic argument that keeps it, it is a value
-            let keeps =
-                |arg: &SpecArg| arg.var && arg.double_dash == SpecDoubleDashChoices::Preserve;
-            if active_args(cmd).get(place.arg).is_some_and(keeps) {
+            flags = false;
+            let keeps = arg_at(cmd, place, true).is_some_and(|(_, arg)| {
+                arg.var && arg.double_dash == SpecDoubleDashChoices::Preserve
+            });
+            if !keeps {
+                trailing = true;
+                // the parser goes on at the argument that has to follow it
+                let after = |arg: &SpecArg| arg.double_dash == SpecDoubleDashChoices::Required;
+                if let Some(target) = active_args(cmd).iter().position(after)
+                    && target > place.arg
+                {
+                    (place.arg, place.taken) = (target, 0);
+                }
                 continue;
             }
-            // the parser goes on at the argument that has to follow it
-            let after = |arg: &SpecArg| arg.double_dash == SpecDoubleDashChoices::Required;
-            if let Some(target) = active_args(cmd).iter().position(after)
-                && target > place.arg
-            {
-                (place.arg, place.taken) = (target, 0);
-            }
-            continue;
         }
         // a flag is checked by its name, also when its value is a placeholder
-        if !trailing && (is_flag(text) || is_numeric_short(&path, text)) {
+        if flags && (is_flag(text) || is_numeric_short(&path, text)) {
             match flag_values(spec, &path, text, &words[i..]) {
                 FlagWord::Known { values } => i += values,
                 FlagWord::Exits => return Ok(()),
@@ -285,7 +288,7 @@ fn check(program: &Program, applet: Option<&SpecCommand>, words: &[Word]) -> Res
                         match positional(program, &path, &mut place, trailing, again, word)? {
                             Taken::Word => {}
                             Taken::Rest => rest = true,
-                            Taken::Clause => trailing = false,
+                            Taken::Clause => (trailing, flags) = (false, true),
                             Taken::Unknown => return Ok(()),
                         }
                     }
@@ -316,7 +319,7 @@ fn check(program: &Program, applet: Option<&SpecCommand>, words: &[Word]) -> Res
         match positional(program, &path, &mut place, trailing, again, word)? {
             Taken::Word => {}
             Taken::Rest => rest = true,
-            Taken::Clause => trailing = false,
+            Taken::Clause => (trailing, flags) = (false, true),
             Taken::Unknown => return Ok(()),
         }
     }
@@ -786,14 +789,16 @@ cmd "sh" {
     arg "[-- command]" double_dash="required"
 }
 cmd "keep" {
-    arg "[word]..." double_dash="preserve"
+    arg "<name>" sigil="@"
+    arg "[word]..." double_dash="preserve" var_max=3
     arg "[-- command]" double_dash="required"
 }
 "#;
         accepts(
             spec,
             &[
-                "demo keep a -- b c",
+                "demo keep a -- -b",
+                "demo keep @me a b -- -- -c",
                 "demo ask @me again",
                 "demo ask @me notes.txt",
                 "demo ask -1 again",
@@ -812,6 +817,7 @@ cmd "keep" {
             ("demo copy \"$@\" a b c", "c"),
             ("demo copy a -- -b -c", "-c"),
             ("demo move a,b c d", "d"),
+            ("demo keep a -- b c", "c"),
             ("demo sh box -- ls x", "x"),
             ("demo sh -- ls x", "x"),
         ] {
