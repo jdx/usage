@@ -4,9 +4,9 @@ version = 4
 
 [[package]]
 name = "proc-macro2"
-version = "1.0.107"
+version = "1.0.111"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
+checksum = "f8a5f5b8d51a9ba96a45701f9e6084467652fa56214ef02bd82f9a029e966de6"
 dependencies = [
  "unicode-ident",
 ]
@@ -39,11 +39,11 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
 name = "usage-argv"
-version = "7.7.0"
+version = "7.8.0"
 
 [[package]]
 name = "usage-derive"
-version = "7.7.0"
+version = "7.8.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -52,7 +52,7 @@ dependencies = [
 
 [[package]]
 name = "usage-rs"
-version = "7.7.0"
+version = "7.8.0"
 dependencies = [
  "usage-argv",
  "usage-derive",
