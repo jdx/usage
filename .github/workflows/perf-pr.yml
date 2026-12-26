@@ -103,8 +103,7 @@ jobs:
           # attribute a number to a commit nobody can check out. It would also
           # make the footer below name a commit the measurement is not of.
           ref: ${{ needs.authorize.outputs.head_sha }}
-          # Needed twice over: to find the merge base, and for the sparkline,
-          # which walks twenty commits of trunk history.
+          # Needed to find the merge base, which is then checked out here too.
           fetch-depth: 0
           persist-credentials: false
 
@@ -159,29 +158,28 @@ jobs:
           echo "sha=$base" >> "$GITHUB_OUTPUT"
           echo "comparing against $base on $BASE_REF"
 
-      # Stack-parent commits are intentionally absent from the persistent tak history. Measure
-      # the exact merge base in a linked worktree so the comparison below has a same-runner
-      # baseline instead of passing with "nothing was compared". Git notes are shared between
-      # linked worktrees, but both measurements remain local to this job workspace.
-      - name: Measure the base commit
-        env:
-          BASE_SHA: ${{ steps.base.outputs.sha }}
-          MISE_TRUSTED_CONFIG_PATHS: /tmp/usage-perf-base
-        run: |
-          base_worktree=/tmp/usage-perf-base
-          git worktree add --detach "$base_worktree" "$BASE_SHA"
-          trap 'git worktree remove --force "$base_worktree"' EXIT
-          (
-            cd "$base_worktree"
-            cargo build --release
-            taskset -c 0-3 tak run --record
-          )
-
+      # Both commits are measured here, in one step, even when `perf` already measured the base
+      # on main. Every environment variable adds about 800 instructions to a run of usage, which
+      # is 0.08% of `startup`, so measuring one side under `mise run` and the other without it
+      # shows a difference that no commit made. One step gives both sides the same environment,
+      # checkout path and build cache. Do not set a variable for only one of them.
+      #
+      # The pull request's mise.toml and mise.lock go back over the base's, so the base is
+      # measured with the tools installed above and with the same task definition.
+      #
       # `--record` writes a git note locally and nothing more. There is no
       # `tak push` in this workflow and there should never be one.
-      - name: Measure this pull request
+      - name: Measure the base and this pull request
+        env:
+          BASE_SHA: ${{ steps.base.outputs.sha }}
+          HEAD_SHA: ${{ needs.authorize.outputs.head_sha }}
         run: |
-          taskset -c 0-3 mise run perf:record
+          for sha in "$BASE_SHA" "$HEAD_SHA"; do
+            echo "measuring $sha"
+            git checkout --quiet --force --detach "$sha"
+            git checkout --quiet "$HEAD_SHA" -- mise.toml mise.lock
+            taskset -c 0-3 mise run perf:record
+          done
 
       # Reported, never gated: the shadow is a fixture that grows as the derive learns to
       # express more, so a gate on it fires for a bigger fixture rather than a slower
@@ -202,9 +200,15 @@ jobs:
       - name: Compare against the base
         env:
           BASE_SHA: ${{ steps.base.outputs.sha }}
+          HEAD_SHA: ${{ needs.authorize.outputs.head_sha }}
         run: |
+          # The measuring step ends on the pull request; a compare run from any
+          # other commit would compare the wrong commit against the base.
+          test "$(git rev-parse HEAD)" = "$HEAD_SHA"
           set +e
-          tak compare "$BASE_SHA" > /tmp/tak-report.md
+          # `--remote .` keeps main's published notes out. tak would merge them
+          # with the counts above and take the lower of the two for the base.
+          tak compare --remote . "$BASE_SHA" > /tmp/tak-report.md
           echo $? > /tmp/tak-gate-status
           set -e
           cat /tmp/tak-report.md
