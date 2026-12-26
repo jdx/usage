@@ -240,9 +240,9 @@ checksum = "37b2a672a2cb129a2e41c10b1224bb368f9f37a2b16b612598138befd7b37eb5"
 
 [[package]]
 name = "cc"
-version = "1.15.0"
+version = "1.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6bcc41d6ea6a5a81790848dd0b869637a838ca83a3947105d9d9e415cb25f915"
+checksum = "7739e4728d64ba8d226aaa7b43327ae0f9c96845bd55e846e2611132900b3be4"
 dependencies = [
  "find-msvc-tools",
  "shlex",
@@ -1351,9 +1351,9 @@ dependencies = [
 
 [[package]]
 name = "proc-macro2"
-version = "1.0.107"
+version = "1.0.111"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
+checksum = "f8a5f5b8d51a9ba96a45701f9e6084467652fa56214ef02bd82f9a029e966de6"
 dependencies = [
  "unicode-ident",
 ]
@@ -2211,11 +2211,11 @@ checksum = "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557"
 
 [[package]]
 name = "usage-argv"
-version = "7.7.0"
+version = "7.8.0"
 
 [[package]]
 name = "usage-cli"
-version = "7.7.0"
+version = "7.8.0"
 dependencies = [
  "assert_cmd",
  "ctor",
@@ -2243,7 +2243,7 @@ dependencies = [
 
 [[package]]
 name = "usage-config"
-version = "7.7.0"
+version = "7.8.0"
 dependencies = [
  "serde_json",
  "toml",
@@ -2271,7 +2271,7 @@ dependencies = [
 
 [[package]]
 name = "usage-derive"
-version = "7.7.0"
+version = "7.8.0"
 dependencies = [
  "heck",
  "proc-macro2",
@@ -2281,7 +2281,7 @@ dependencies = [
 
 [[package]]
 name = "usage-dynamic"
-version = "7.7.0"
+version = "7.8.0"
 dependencies = [
  "futures",
  "usage-argv",
@@ -2291,7 +2291,7 @@ dependencies = [
 
 [[package]]
 name = "usage-lib"
-version = "7.7.0"
+version = "7.8.0"
 dependencies = [
  "clap",
  "criterion",
@@ -2320,7 +2320,7 @@ dependencies = [
 
 [[package]]
 name = "usage-rs"
-version = "7.7.0"
+version = "7.8.0"
 dependencies = [
  "serde",
  "shell-words",
@@ -2344,14 +2344,14 @@ dependencies = [
 
 [[package]]
 name = "usage-test"
-version = "7.7.0"
+version = "7.8.0"
 dependencies = [
  "usage-argv",
 ]
 
 [[package]]
 name = "usage-validation"
-version = "7.7.0"
+version = "7.8.0"
 dependencies = [
  "expr-lang",
 ]
