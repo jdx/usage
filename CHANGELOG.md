@@ -1,5 +1,43 @@
 # Changelog
 
+## [7.8.0](https://github.com/jdx/usage/compare/v7.7.0..v7.8.0) - 2026-12-26
+
+### 🚀 Features
+
+- **(lint)** check the commands docs show with --docs by [@jdx](https://github.com/jdx) in [#1747](https://github.com/jdx/usage/pull/1747)
+
+### 🐛 Bug Fixes
+
+- **(lib)** pass require_equals flag values as --flag=value in generated SDKs by [@jdx](https://github.com/jdx) in [#1731](https://github.com/jdx/usage/pull/1731)
+- **(lib)** send negation-only flags only when false in generated SDKs by [@jdx](https://github.com/jdx) in [#1732](https://github.com/jdx/usage/pull/1732)
+
+### 📚 Documentation
+
+- ask for a 👍 instead of a comment on other people's reports by [@jdx](https://github.com/jdx) in [#1735](https://github.com/jdx/usage/pull/1735)
+- tell agents to end fix replies with a 👍 request by [@jdx](https://github.com/jdx) in [#1742](https://github.com/jdx/usage/pull/1742)
+
+### 🛡️ Security
+
+- **(deps)** update dependency gh to latest by [@renovate[bot]](https://github.com/renovate[bot]) in [#1738](https://github.com/jdx/usage/pull/1738)
+
+### 🔍 Other Changes
+
+- ask for a 👍 instead of a write-up in fix comments by [@jdx](https://github.com/jdx) in [#1734](https://github.com/jdx/usage/pull/1734)
+- find the release PR by branch and keep it labelled by [@jdx](https://github.com/jdx) in [#1743](https://github.com/jdx/usage/pull/1743)
+- cancel a pull request's perf measurement once it is merged or closed by [@jdx](https://github.com/jdx) in [#1748](https://github.com/jdx/usage/pull/1748)
+- compare instruction counts measured in the same environment by [@jdx](https://github.com/jdx) in [#1749](https://github.com/jdx/usage/pull/1749)
+
+### 📦️ Dependency Updates
+
+- update rust crate expr-lang to v2.1.1 by [@renovate[bot]](https://github.com/renovate[bot]) in [#1736](https://github.com/jdx/usage/pull/1736)
+- update github actions by [@renovate[bot]](https://github.com/renovate[bot]) in [#1737](https://github.com/jdx/usage/pull/1737)
+- update module github.com/urfave/cli/v3 to v3.15.2 by [@renovate[bot]](https://github.com/renovate[bot]) in [#1739](https://github.com/jdx/usage/pull/1739)
+- update rust crate itertools to 0.16 by [@renovate[bot]](https://github.com/renovate[bot]) in [#1740](https://github.com/jdx/usage/pull/1740)
+- lock file maintenance by [@renovate[bot]](https://github.com/renovate[bot]) in [#1741](https://github.com/jdx/usage/pull/1741)
+- update dependency typescript to v7.1.2 by [@renovate[bot]](https://github.com/renovate[bot]) in [#1744](https://github.com/jdx/usage/pull/1744)
+- lock file maintenance by [@renovate[bot]](https://github.com/renovate[bot]) in [#1745](https://github.com/jdx/usage/pull/1745)
+- lock file maintenance by [@renovate[bot]](https://github.com/renovate[bot]) in [#1746](https://github.com/jdx/usage/pull/1746)
+
 ## [7.7.0](https://github.com/jdx/usage/compare/v7.6.1..v7.7.0) - 2026-12-20
 
 ### 🚀 Features
