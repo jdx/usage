@@ -408,10 +408,11 @@ mod tests {
         let input = Arc::new("first\nsecond\n".to_string());
         let kdl_err = crate::kdl::KdlError {
             input: input.clone(),
-            source_name: "multi.usage.kdl".to_string(),
+            source_name: String::new(),
             diagnostics: vec![
                 crate::kdl::KdlDiagnostic {
                     input: input.clone(),
+                    source_name: String::new(),
                     span: crate::miette::SourceSpan::from(0..5),
                     message: Some("first error".into()),
                     label: Some("bad first".into()),
@@ -420,14 +421,16 @@ mod tests {
                 },
                 crate::kdl::KdlDiagnostic {
                     input,
+                    source_name: String::new(),
                     span: crate::miette::SourceSpan::from(6..12),
                     message: Some("second error".into()),
-                    label: Some("bad second".into()),
+                    label: None,
                     help: Some("fix second".into()),
                     severity: crate::kdl::Severity::Warning,
                 },
             ],
-        };
+        }
+        .with_source_name("multi.usage.kdl");
         let err = UsageErr::KdlError(kdl_err);
 
         assert_eq!(err.severity(), ::jdx_err::Severity::Error);
@@ -447,7 +450,15 @@ mod tests {
         assert_eq!(related[0].help().as_deref(), Some("fix second"));
         assert_eq!(
             related[0].labels()[0].message.as_deref(),
-            Some("bad second")
+            Some("second error")
+        );
+        assert_eq!(
+            related[0].labels()[0]
+                .source
+                .as_ref()
+                .expect("related source attached")
+                .name(),
+            "multi.usage.kdl"
         );
 
         let report = err.into_report();
