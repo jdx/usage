@@ -71,23 +71,25 @@ impl Completion {
         usage_argv::script::script(bin, self.shell())
     }
 
-    /// Print the script, or with `--install` write it and say where it went.
+    /// Print the script to `out`, or with `--install` write it and report where it went on stderr.
     ///
     /// `bin` is the name of the executable the script should call back, normally the CLI's own
     /// `bin`. Nothing is written to a startup file; when a shell needs a line added once, it is
-    /// printed on `out` after the path.
+    /// printed on stderr after the path.
     ///
-    /// The script and the install report share `out`. A command line tool should prefer
-    /// [`Completion::run_split`], which keeps stdout for the script alone.
+    /// Only the script is written to `out`; `--install` leaves `out` empty so stdout stays safe
+    /// to pipe or redirect. Use [`Completion::run_split`] to direct the install report to a
+    /// custom writer instead of stderr.
     pub fn run(&self, bin: &str, out: &mut impl Write) -> Result<(), Error> {
         self.run_in(bin, &Env::from_process(), out)
     }
 
-    /// Like [`Completion::run`], but the install report goes to `report` instead of `out`.
+    /// Like [`Completion::run`], but the install report goes to `report` instead of stderr.
     ///
-    /// Pass stdout as `out` and stderr as `report`: `ex completion fish` prints the script on
-    /// stdout so it can be piped or redirected, and `ex completion fish --install` leaves stdout
-    /// empty and says what it did on stderr, the same as `usage generate completion --install`.
+    /// Pass stdout as `out` and stderr (or a buffer) as `report`: `ex completion fish` prints the
+    /// script on `out` so it can be piped or redirected, and `ex completion fish --install` leaves
+    /// `out` empty and writes what it did to `report`, the same as
+    /// `usage generate completion --install`.
     pub fn run_split(
         &self,
         bin: &str,
@@ -99,9 +101,11 @@ impl Completion {
 
     /// [`Completion::run`] against a described environment instead of the process's own, which
     /// is what lets a test say where an install lands without touching the real home directory.
+    ///
+    /// The script is written to `out`; with `--install`, the report is written to stderr and
+    /// `out` is left empty. Use [`Completion::run_split_in`] to capture the install report.
     pub fn run_in(&self, bin: &str, env: &Env, out: &mut impl Write) -> Result<(), Error> {
-        let text = self.render(bin, env)?;
-        finish(out.write_all(text.text.as_bytes()))
+        self.run_split_in(bin, env, out, &mut std::io::stderr())
     }
 
     /// [`Completion::run_split`] against a described environment.
@@ -283,18 +287,24 @@ mod tests {
         let env = linux_env(home.path());
         let target = home.path().join("config/fish/completions/ex.fish");
 
-        let mut out = Vec::new();
+        let (mut out, mut report) = (Vec::new(), Vec::new());
         parse(&["fish", "--install"])
-            .run_in("ex", &env, &mut out)
+            .run_split_in("ex", &env, &mut out, &mut report)
             .unwrap();
-        assert!(String::from_utf8(out).unwrap().starts_with("installed "));
+        assert!(out.is_empty());
+        assert!(String::from_utf8(report).unwrap().starts_with("installed "));
         assert_eq!(
             std::fs::read_to_string(&target).unwrap(),
             parse(&["fish"]).script("ex")
         );
 
         std::fs::write(&target, "# written by hand\n").unwrap();
-        let refused = parse(&["fish", "--install"]).run_in("ex", &env, &mut Vec::new());
+        let refused = parse(&["fish", "--install"]).run_split_in(
+            "ex",
+            &env,
+            &mut Vec::new(),
+            &mut Vec::new(),
+        );
         assert!(matches!(
             refused,
             Err(Error::Install(install::Error::Foreign { .. }))
@@ -304,15 +314,28 @@ mod tests {
             "# written by hand\n"
         );
 
-        let mut out = Vec::new();
+        let (mut out, mut report) = (Vec::new(), Vec::new());
         parse(&["fish", "--install", "--force"])
-            .run_in("ex", &env, &mut out)
+            .run_split_in("ex", &env, &mut out, &mut report)
             .unwrap();
-        assert!(String::from_utf8(out).unwrap().starts_with("replaced "));
+        assert!(out.is_empty());
+        assert!(String::from_utf8(report).unwrap().starts_with("replaced "));
         assert_eq!(
             std::fs::read_to_string(&target).unwrap(),
             parse(&["fish"]).script("ex")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_in_leaves_out_empty_on_install() {
+        let home = tempfile::tempdir().unwrap();
+        let env = linux_env(home.path());
+        let mut out = Vec::new();
+        parse(&["fish", "--install"])
+            .run_in("ex", &env, &mut out)
+            .unwrap();
+        assert!(out.is_empty());
     }
 
     #[test]
