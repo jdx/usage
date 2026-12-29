@@ -65,7 +65,7 @@ impl ::jdx_err::Diagnostic for KdlError {
 
     fn labels(&self) -> Vec<::jdx_err::Label> {
         self.diagnostics
-            .iter()
+            .first()
             .map(|diagnostic| {
                 let message = diagnostic
                     .label
@@ -81,6 +81,15 @@ impl ::jdx_err::Diagnostic for KdlError {
                     diagnostic.input.as_str(),
                 ))
             })
+            .into_iter()
+            .collect()
+    }
+
+    fn related(&self) -> Vec<&dyn ::jdx_err::Diagnostic> {
+        self.diagnostics
+            .iter()
+            .skip(1)
+            .map(|diagnostic| diagnostic as &dyn ::jdx_err::Diagnostic)
             .collect()
     }
 }

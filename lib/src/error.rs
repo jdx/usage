@@ -255,6 +255,13 @@ impl ::jdx_err::Diagnostic for UsageErr {
         }
     }
 
+    fn related(&self) -> Vec<&dyn ::jdx_err::Diagnostic> {
+        match self {
+            Self::KdlError(error) => error.related(),
+            _ => Vec::new(),
+        }
+    }
+
     fn diagnostic_source(&self) -> Option<&dyn ::jdx_err::Diagnostic> {
         match self {
             Self::KdlError(error) => Some(error),
@@ -431,6 +438,63 @@ mod tests {
         let report = error.into_report();
         let report_src = report.labels()[0].source.as_ref().expect("source attached");
         assert_eq!(report_src.name(), path.to_string_lossy());
+    }
+
+    #[cfg(feature = "jdx-err")]
+    #[test]
+    fn jdx_err_interop_preserves_multiple_kdl_diagnostics() {
+        use ::jdx_err::{Diagnostic, DiagnosticExt};
+        use std::sync::Arc;
+
+        let input = Arc::new("first\nsecond\n".to_string());
+        let kdl_err = crate::kdl::KdlError {
+            input: input.clone(),
+            source_name: "multi.usage.kdl".to_string(),
+            diagnostics: vec![
+                crate::kdl::KdlDiagnostic {
+                    input: input.clone(),
+                    span: crate::miette::SourceSpan::from(0..5),
+                    message: Some("first error".into()),
+                    label: Some("bad first".into()),
+                    help: Some("fix first".into()),
+                    severity: crate::kdl::Severity::Error,
+                },
+                crate::kdl::KdlDiagnostic {
+                    input,
+                    span: crate::miette::SourceSpan::from(6..12),
+                    message: Some("second error".into()),
+                    label: Some("bad second".into()),
+                    help: Some("fix second".into()),
+                    severity: crate::kdl::Severity::Warning,
+                },
+            ],
+        };
+        let err = UsageErr::KdlError(kdl_err);
+
+        assert_eq!(err.severity(), ::jdx_err::Severity::Error);
+        assert_eq!(err.help().as_deref(), Some("fix first"));
+        let labels = err.labels();
+        assert_eq!(labels.len(), 1);
+        assert_eq!(labels[0].message.as_deref(), Some("bad first"));
+        assert_eq!(
+            labels[0].source.as_ref().expect("source attached").name(),
+            "multi.usage.kdl"
+        );
+
+        let related = err.related();
+        assert_eq!(related.len(), 1);
+        assert_eq!(related[0].to_string(), "second error");
+        assert_eq!(related[0].severity(), ::jdx_err::Severity::Warning);
+        assert_eq!(related[0].help().as_deref(), Some("fix second"));
+        assert_eq!(
+            related[0].labels()[0].message.as_deref(),
+            Some("bad second")
+        );
+
+        let report = err.into_report();
+        assert_eq!(report.labels().len(), 1);
+        assert_eq!(report.related_diagnostics().len(), 1);
+        assert_eq!(report.related_diagnostics()[0].to_string(), "second error");
     }
 
     #[cfg(feature = "miette")]
