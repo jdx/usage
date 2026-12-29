@@ -120,7 +120,7 @@ impl SpecUnknownEnv {
     pub(crate) fn unknown_with<'n>(
         &self,
         spec: &Spec,
-        resolved: &[SpecCommand],
+        resolved: &[std::sync::Arc<SpecCommand>],
         names: impl IntoIterator<Item = &'n OsStr>,
         exact: bool,
     ) -> Vec<String> {
