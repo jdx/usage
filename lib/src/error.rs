@@ -212,6 +212,20 @@ impl ::jdx_err::Diagnostic for UsageErr {
         self.code_name().map(std::borrow::Cow::Borrowed)
     }
 
+    fn severity(&self) -> ::jdx_err::Severity {
+        match self {
+            Self::KdlError(error) => error.severity(),
+            _ => ::jdx_err::Severity::Error,
+        }
+    }
+
+    fn help(&self) -> Option<std::borrow::Cow<'_, str>> {
+        match self {
+            Self::KdlError(error) => error.help(),
+            _ => None,
+        }
+    }
+
     fn labels(&self) -> Vec<::jdx_err::Label> {
         match self {
             Self::InvalidInput(message, span, source) => vec![
@@ -236,18 +250,15 @@ impl ::jdx_err::Diagnostic for UsageErr {
                 )
                 .with_source(::jdx_err::Source::new("", input.as_str())),
             ],
+            Self::KdlError(error) => error.labels(),
             _ => Vec::new(),
         }
     }
 
-    fn related(&self) -> Vec<&dyn ::jdx_err::Diagnostic> {
+    fn diagnostic_source(&self) -> Option<&dyn ::jdx_err::Diagnostic> {
         match self {
-            Self::KdlError(error) => error
-                .diagnostics
-                .iter()
-                .map(|diagnostic| diagnostic as &dyn ::jdx_err::Diagnostic)
-                .collect(),
-            _ => Vec::new(),
+            Self::KdlError(error) => Some(error),
+            _ => None,
         }
     }
 }
@@ -379,17 +390,14 @@ mod tests {
         let source = "name broken\nflag --output {\n  arg \"unterminated\n}\n";
         let error = source.parse::<crate::Spec>().unwrap_err();
 
-        let related = error.related();
-        assert!(!related.is_empty());
-        let first = related[0];
-        assert_eq!(first.severity(), ::jdx_err::Severity::Error);
+        assert_eq!(error.severity(), ::jdx_err::Severity::Error);
         assert!(
-            first
+            error
                 .help()
                 .as_deref()
                 .is_some_and(|h| h.contains("You can make a string multi-line"))
         );
-        let labels = first.labels();
+        let labels = error.labels();
         assert_eq!(labels.len(), 1);
         assert_eq!(labels[0].message.as_deref(), Some("not quoted string"));
         let src = labels[0].source.as_ref().expect("source attached");
@@ -399,28 +407,30 @@ mod tests {
         assert_eq!(loc.column, 7);
 
         let report = error.into_report();
-        assert!(!report.related_diagnostics().is_empty());
+        assert_eq!(report.labels().len(), 1);
     }
 
     #[cfg(feature = "jdx-err")]
     #[test]
     fn jdx_err_interop_preserves_kdl_file_source_name() {
-        use ::jdx_err::Diagnostic;
+        use ::jdx_err::{Diagnostic, DiagnosticExt};
 
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("broken.usage.kdl");
         std::fs::write(&path, "name \"ok\"\narg \"unterminated\n").unwrap();
 
         let error = crate::Spec::parse_file(&path).unwrap_err();
-        let related = error.related();
-        assert!(!related.is_empty());
-        let labels = related[0].labels();
+        let labels = error.labels();
         assert_eq!(labels.len(), 1);
         let src = labels[0].source.as_ref().expect("source attached");
         assert_eq!(src.name(), path.to_string_lossy());
         let loc = src.line_col(labels[0].span.offset);
         assert_eq!(loc.line, 2);
         assert_eq!(loc.column, 5);
+
+        let report = error.into_report();
+        let report_src = report.labels()[0].source.as_ref().expect("source attached");
+        assert_eq!(report_src.name(), path.to_string_lossy());
     }
 
     #[cfg(feature = "miette")]

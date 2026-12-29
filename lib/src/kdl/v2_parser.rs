@@ -51,7 +51,6 @@ pub(crate) fn failure_from_errs(errs: Vec<ErrMode<KdlParseError>>, input: &str) 
             .map(|e| e.into_inner().unwrap())
             .map(|e| KdlDiagnostic {
                 input: src.clone(),
-                source_name: String::new(),
                 span: e.span.unwrap_or_else(|| (0usize..0usize).into()),
                 message: e
                     .message

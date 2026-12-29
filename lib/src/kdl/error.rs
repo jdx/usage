@@ -11,11 +11,7 @@ pub struct KdlError {
 
 impl KdlError {
     pub(crate) fn with_source_name(mut self, source_name: impl Into<String>) -> Self {
-        let source_name = source_name.into();
-        for diagnostic in &mut self.diagnostics {
-            diagnostic.source_name = source_name.clone();
-        }
-        self.source_name = source_name;
+        self.source_name = source_name.into();
         self
     }
 
@@ -55,10 +51,36 @@ impl Error for KdlError {}
 
 #[cfg(feature = "jdx-err")]
 impl ::jdx_err::Diagnostic for KdlError {
-    fn related(&self) -> Vec<&dyn ::jdx_err::Diagnostic> {
+    fn severity(&self) -> ::jdx_err::Severity {
+        self.diagnostics
+            .first()
+            .map_or(::jdx_err::Severity::Error, ::jdx_err::Diagnostic::severity)
+    }
+
+    fn help(&self) -> Option<std::borrow::Cow<'_, str>> {
+        self.diagnostics
+            .first()
+            .and_then(::jdx_err::Diagnostic::help)
+    }
+
+    fn labels(&self) -> Vec<::jdx_err::Label> {
         self.diagnostics
             .iter()
-            .map(|diagnostic| diagnostic as &dyn ::jdx_err::Diagnostic)
+            .map(|diagnostic| {
+                let message = diagnostic
+                    .label
+                    .as_deref()
+                    .or(diagnostic.message.as_deref())
+                    .unwrap_or("here");
+                ::jdx_err::Label::primary(
+                    ::jdx_err::Span::new(diagnostic.span.offset(), diagnostic.span.len()),
+                    message,
+                )
+                .with_source(::jdx_err::Source::new(
+                    self.source_name.as_str(),
+                    diagnostic.input.as_str(),
+                ))
+            })
             .collect()
     }
 }
@@ -87,7 +109,6 @@ pub enum Severity {
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct KdlDiagnostic {
     pub input: Arc<String>,
-    pub(crate) source_name: String,
     pub span: SourceSpan,
     pub message: Option<String>,
     pub label: Option<String>,
@@ -123,10 +144,7 @@ impl ::jdx_err::Diagnostic for KdlDiagnostic {
                 ::jdx_err::Span::new(self.span.offset(), self.span.len()),
                 self.label.as_deref().unwrap_or("here"),
             )
-            .with_source(::jdx_err::Source::new(
-                self.source_name.as_str(),
-                self.input.as_str(),
-            )),
+            .with_source(::jdx_err::Source::new("", self.input.as_str())),
         ]
     }
 }
