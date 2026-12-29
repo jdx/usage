@@ -1017,7 +1017,7 @@ pub fn emit(cli: &Cli) -> TokenStream {
             /// [`Self::embedded_outcome_into`] with a remapped semantic colour map.
             pub fn embedded_outcome_into_paletted(
                 argv: &[::std::ffi::OsString],
-                palette: usage_argv::help::Palette,
+                palette: &'static usage_argv::help::Palette,
             ) -> usage_argv::embedded::Outcome<#target> {
                 let __usage_refs: ::std::vec::Vec<&::std::ffi::OsStr> =
                     usage_argv::__usage_borrow_words(argv);
@@ -1497,7 +1497,7 @@ pub fn emit(cli: &Cli) -> TokenStream {
                 /// [`Self::embedded_outcome`] with a remapped semantic colour map.
                 pub fn embedded_outcome_paletted(
                     argv: &[::std::ffi::OsString],
-                    palette: usage_argv::help::Palette,
+                    palette: &'static usage_argv::help::Palette,
                 ) -> usage_argv::embedded::Outcome<Self> {
                     let __usage_refs: ::std::vec::Vec<&::std::ffi::OsStr> =
                         usage_argv::__usage_borrow_words(argv);

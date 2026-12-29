@@ -76,7 +76,7 @@ impl AnsiStyle {
     /// `specification` laid over this style, `+` joining its parts. A role in it paints as the
     /// `palette` says, and what the palette says is taken as written: its own roles mean their
     /// defaults. `None` when any part is not a style.
-    fn apply(mut self, specification: &str, palette: Palette) -> Option<Self> {
+    fn apply(mut self, specification: &str, palette: &Palette) -> Option<Self> {
         let mut fragments = Some(specification);
         while let Some(remaining) = fragments {
             let (fragment, next) = split_first(remaining, '+');
@@ -140,7 +140,7 @@ fn push_code(out: &mut String, code: u8) {
     out.put_char(char::from(b'0' + code % 10));
 }
 
-fn mapped_fragment(fragment: &str, palette: Palette) -> &str {
+fn mapped_fragment<'a>(fragment: &'a str, palette: &'a Palette) -> &'a str {
     // The roles are the first four styles, in this order.
     let roles = [
         palette.heading,
@@ -194,7 +194,7 @@ pub(super) fn check(template: &str) -> Result<(), &'static str> {
                     return Err("an empty style tag `{$}`");
                 }
                 if AnsiStyle::default()
-                    .apply(specification, Palette::DEFAULT)
+                    .apply(specification, &Palette::DEFAULT)
                     .is_none()
                 {
                     return Err("an unknown help-template style");
@@ -618,7 +618,8 @@ mod tests {
 
     #[test]
     fn a_palette_remaps_role_tags_in_a_template() {
-        let style = Style::COLOURED.palette(Palette::DEFAULT.heading("cyan+bold"));
+        const CYAN_HEADING: Palette = Palette::DEFAULT.heading("cyan+bold");
+        let style = Style::COLOURED.palette(&CYAN_HEADING);
         assert_eq!(
             substitute("{$heading}Title{/$}", style, |_| None),
             "\u{1b}[1;36mTitle\u{1b}[0m"

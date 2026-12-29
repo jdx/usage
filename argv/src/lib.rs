@@ -747,7 +747,7 @@ pub enum Event<'t, 'a, 'v> {
         delimit: bool,
     },
     /// Ended one clause instance and began the next.
-    ClauseSeparator { clause: Clause<'t> },
+    ClauseSeparator { clause: &'t Clause<'t> },
     /// An unmatched word was forwarded as an external command: the name, then
     /// every remaining token, including flags.
     External { values: &'a [&'v OsStr] },
@@ -2391,7 +2391,7 @@ impl<'t: 'v, 'a, 'v> Parser<'t, 'a, 'v> {
             self.arg_filled = false;
             self.collecting = None;
             self.flags_stopped = false;
-            return Some(Ok(Event::ClauseSeparator { clause: *clause }));
+            return Some(Ok(Event::ClauseSeparator { clause }));
         }
         // A partly-read short bundle takes priority: its remaining bytes are
         // still part of the token being processed.
@@ -2477,7 +2477,7 @@ impl<'t: 'v, 'a, 'v> Parser<'t, 'a, 'v> {
             if self.depth == 0 {
                 self.clause_separator_seen = true;
             }
-            return Some(Ok(Event::ClauseSeparator { clause: *clause }));
+            return Some(Ok(Event::ClauseSeparator { clause }));
         }
 
         // An automatic trailing argument stops flag interpretation without consuming an
@@ -4355,7 +4355,7 @@ mod tests {
         assert_eq!(
             parse(&ROOT, &a).unwrap(),
             vec![Event::ClauseSeparator {
-                clause: *ROOT.clause.unwrap(),
+                clause: ROOT.clause.unwrap(),
             }]
         );
     }

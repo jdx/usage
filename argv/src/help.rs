@@ -530,7 +530,7 @@ fn strip_ansi_sequences(text: String) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Style {
     coloured: bool,
-    palette: Palette,
+    palette: &'static Palette,
 }
 
 impl Style {
@@ -539,12 +539,12 @@ impl Style {
     /// ANSI CSI escapes already present in authored help are removed as well.
     pub const PLAIN: Style = Style {
         coloured: false,
-        palette: Palette::DEFAULT,
+        palette: &Palette::DEFAULT,
     };
     /// ANSI-coloured text, regardless of the output destination.
     pub const COLOURED: Style = Style {
         coloured: true,
-        palette: Palette::DEFAULT,
+        palette: &Palette::DEFAULT,
     };
 
     /// [`Style::COLOURED`] or [`Style::PLAIN`], decided at run time without a branch that
@@ -552,12 +552,12 @@ impl Style {
     pub(crate) const fn coloured_if(coloured: bool) -> Style {
         Style {
             coloured,
-            palette: Palette::DEFAULT,
+            palette: &Palette::DEFAULT,
         }
     }
 
     /// Remap the four semantic roles. Plain rendering ignores the palette.
-    pub const fn palette(self, palette: Palette) -> Self {
+    pub const fn palette(self, palette: &'static Palette) -> Self {
         Style { palette, ..self }
     }
 
@@ -5234,22 +5234,21 @@ mod style_tests {
 
     #[test]
     fn a_palette_remaps_metavar_colour_without_changing_plain_text() {
-        let cyan = Style::COLOURED.palette(Palette::DEFAULT.metavar("cyan+bold"));
+        const CYAN_METAVAR: Palette = Palette::DEFAULT.metavar("cyan+bold");
+        let cyan = Style::COLOURED.palette(&CYAN_METAVAR);
         assert_eq!(
             styled_flag_usage("--output=<FILE>", cyan),
             "\u{1b}[1;32m--output\u{1b}[0m=\u{1b}[1;36m<FILE>\u{1b}[0m"
         );
         assert_eq!(
-            styled_flag_usage(
-                "--output=<FILE>",
-                Style::PLAIN.palette(Palette::DEFAULT.metavar("cyan+bold"))
-            ),
+            styled_flag_usage("--output=<FILE>", Style::PLAIN.palette(&CYAN_METAVAR)),
             "--output=<FILE>"
         );
     }
 
     #[test]
     fn a_palette_remaps_template_role_tags() {
+        const CYAN_HEADING: Palette = Palette::DEFAULT.heading("cyan+bold");
         let command = Command {
             name: "ex",
             ..Command::EMPTY
@@ -5264,7 +5263,7 @@ mod style_tests {
             root: &root,
             ..Spec::EMPTY
         };
-        let cyan = Style::COLOURED.palette(Palette::DEFAULT.heading("cyan+bold"));
+        let cyan = Style::COLOURED.palette(&CYAN_HEADING);
         let coloured = render_styled(&spec, &command, false, cyan).expect("root page");
         assert!(
             coloured.starts_with("\u{1b}[1;36mCUSTOM HELP\u{1b}[0m"),
@@ -5274,9 +5273,9 @@ mod style_tests {
 
     #[test]
     fn a_palette_expands_role_names_once() {
-        let palette = Palette::DEFAULT.heading("cyan+bold").metavar("heading");
+        const PALETTE: Palette = Palette::DEFAULT.heading("cyan+bold").metavar("heading");
         assert_eq!(
-            styled_flag_usage("<FILE>", Style::COLOURED.palette(palette)),
+            styled_flag_usage("<FILE>", Style::COLOURED.palette(&PALETTE)),
             "\u{1b}[1;33m<FILE>\u{1b}[0m"
         );
     }
