@@ -1597,7 +1597,7 @@ impl From<&clap::Command> for SpecCommand {
             spec.aliases.push(alias.to_string());
         }
         for alias in cmd.get_all_aliases() {
-            if spec.aliases.contains(&alias.to_string()) {
+            if spec.aliases.iter().any(|i| i == alias) {
                 continue;
             }
             spec.hidden_aliases.push(alias.to_string());

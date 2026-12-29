@@ -359,7 +359,6 @@ fn build_flag(f: &SpecFlag) -> &'static Flag<'static> {
         // Dynamic portable specs have no Rust field type to identify. They never participate
         // in derive's typed ancestor mirroring, so zero deliberately declares no contract.
         binding_key: 0,
-        binding_type: None,
         name: leak(&f.name),
         longs: Box::leak(longs.into_boxed_slice()),
         shorts: Box::leak(shorts.into_boxed_slice()),
