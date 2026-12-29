@@ -115,7 +115,7 @@ mod tests {
         let spec: Spec = "name \"ex\"\nflag \"--timeout <value>\"\nflag \"-v\" count=#true\nflag \"--force\"\narg \"[file]\"".parse().unwrap();
         let opts = GoOptions::default();
         assert_eq!(
-            generate(&spec, &opts),
+            generate(&spec, &opts).unwrap(),
             generate_with_types(&spec, &opts, &BTreeMap::new()).unwrap()
         );
         for key in ["FlagMissing", "FlagV", "FlagForce", "CmdRoot"] {

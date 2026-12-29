@@ -60,12 +60,11 @@ pub struct GoOptions {
 
 /// Turn a spec into a Go source file declaring its parse tables.
 ///
-/// This does not check the spec: it cannot fail, so a spec with both `unknown_env` and a
-/// `mount` is emitted with a parser that refuses the mounted commands' variables.
-/// [`generate_with_types`] refuses that combination and is what `usage generate go` calls.
-/// Returning a `Result` here waits for v8; see `V8.md`.
-pub fn generate(spec: &Spec, opts: &GoOptions) -> String {
-    Emitter::new(spec, opts).run()
+/// Refuses specs the Go generator cannot represent faithfully — for example, a spec with both
+/// `unknown_env` and a `mount`, because mounted commands' variables are not known at generation
+/// time.
+pub fn generate(spec: &Spec, opts: &GoOptions) -> Result<String, String> {
+    generate_with_types(spec, opts, &BTreeMap::new())
 }
 
 fn has_mount(cmd: &SpecCommand) -> bool {
@@ -74,7 +73,7 @@ fn has_mount(cmd: &SpecCommand) -> bool {
 
 /// Generate explicitly typed fields, keyed by the generated flag/argument constants.
 ///
-/// Unlike [`generate`], this rejects unknown keys and entries without text values.
+/// Unlike [`generate`], this also rejects unknown keys and entries without text values.
 /// Types are Go-specific configuration, not inferred from usage placeholder names.
 pub fn generate_with_types(
     spec: &Spec,
@@ -92,7 +91,7 @@ pub fn generate_with_types(
         );
     }
     if field_types.is_empty() {
-        return Ok(generate(spec, opts));
+        return Ok(Emitter::new(spec, opts).run());
     }
     let mut probe = Emitter::new(spec, opts);
     let mut commands = Vec::new();
@@ -1887,7 +1886,7 @@ mod tests {
 
     fn go(kdl: &str) -> String {
         let spec: Spec = kdl.parse().expect("the fixture spec should parse");
-        generate(&spec, &GoOptions::default())
+        generate(&spec, &GoOptions::default()).expect("the fixture spec should generate")
     }
 
     #[test]
@@ -2027,6 +2026,8 @@ config {
         let spec: Spec = "name \"ex\"\nbin \"ex\"\nunknown_env prefix=\"EX_\"\ncmd \"plugin\" {\n    mount run=\"ex-plugin --usage\"\n}\n"
             .parse()
             .unwrap();
+        let err = generate(&spec, &GoOptions::default()).unwrap_err();
+        assert!(err.contains("mount"), "{err}");
         let err = generate_with_types(&spec, &GoOptions::default(), &BTreeMap::new()).unwrap_err();
         assert!(err.contains("mount"), "{err}");
 
@@ -2034,6 +2035,7 @@ config {
             "name \"ex\"\nbin \"ex\"\ncmd \"plugin\" {\n    mount run=\"ex-plugin --usage\"\n}\n"
                 .parse()
                 .unwrap();
+        assert!(generate(&spec, &GoOptions::default()).is_ok());
         assert!(generate_with_types(&spec, &GoOptions::default(), &BTreeMap::new()).is_ok());
     }
 
@@ -2163,7 +2165,8 @@ cmd "macos-defaults2" {}
             &GoOptions {
                 package: Some("my-pkg".into()),
             },
-        );
+        )
+        .unwrap();
         assert!(out.contains("package mypkg"), "{out}");
     }
 
