@@ -31,7 +31,6 @@ indexmap = { version = "2", features = ["serde"] }
 itertools = "0.16"
 jdx-err = { version = "0.1", optional = true }
 log = "0.4"
-miette = { version = "7", default-features = false, optional = true }
 num-traits = "0.2"
 regex = "1"
 pulldown-cmark = { version = "0.13", default-features = false, optional = true }
@@ -60,9 +59,6 @@ docs = ["markdown", "manpage", "roff"]
 roff = ["manpage"]
 # Let applications that use jdx-err pass usage errors directly to their reporter.
 jdx-err = ["dep:jdx-err"]
-# Let applications that already use miette pass usage errors directly to their reporter.
-# Deprecated: kept for 7.x compatibility and scheduled for removal in v8.
-miette = ["dep:miette"]
 validation = ["dep:usage-validation"]
 unstable_choices_env = []
 
