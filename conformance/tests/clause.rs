@@ -766,3 +766,113 @@ fn implicit_clause_rejects_duplicate_or_unterminated_scoped_flags() {
         "{unterminated:?}"
     );
 }
+
+#[derive(Debug, usage_rs::Args)]
+struct MirroredClauseItem {
+    #[usage(long)]
+    output: Option<String>,
+    #[usage(arg)]
+    tool: String,
+}
+
+#[derive(Debug, usage_rs::Args)]
+struct IncompatibleClauseItem {
+    #[usage(long)]
+    output: Option<u16>,
+    #[usage(arg)]
+    tool: String,
+}
+
+#[derive(Debug, usage_rs::Args)]
+struct MirroredClauseRun {
+    #[usage(clause)]
+    items: Vec<MirroredClauseItem>,
+}
+
+#[derive(Debug, usage_rs::Args)]
+struct IncompatibleClauseRun {
+    #[usage(clause)]
+    items: Vec<IncompatibleClauseItem>,
+}
+
+#[derive(Debug, usage_rs::Subcommands)]
+enum MirroredClauseCommands {
+    Run(MirroredClauseRun),
+    Port(IncompatibleClauseRun),
+}
+
+#[derive(Debug, usage_rs::Cli)]
+#[usage(name = "mirrored-clause")]
+struct MirroredClauseCli {
+    #[usage(long, global)]
+    output: Option<String>,
+    #[usage(subcommand)]
+    command: MirroredClauseCommands,
+}
+
+#[test]
+fn clause_flag_mirrors_compatible_ancestor_global_and_skips_incompatible_type() {
+    let matched = MirroredClauseCli::parse_from(&[
+        std::ffi::OsStr::new("run"),
+        std::ffi::OsStr::new("--output"),
+        std::ffi::OsStr::new("artifact"),
+        std::ffi::OsStr::new("tool"),
+    ])
+    .expect("compatible clause flag parses");
+    assert_eq!(matched.output.as_deref(), Some("artifact"));
+    let MirroredClauseCommands::Run(run) = matched.command else {
+        panic!("expected run");
+    };
+    assert_eq!(run.items[0].output.as_deref(), Some("artifact"));
+    assert_eq!(run.items[0].tool, "tool");
+
+    let mismatched = MirroredClauseCli::parse_from(&[
+        std::ffi::OsStr::new("port"),
+        std::ffi::OsStr::new("--output"),
+        std::ffi::OsStr::new("8080"),
+        std::ffi::OsStr::new("tool"),
+    ])
+    .expect("incompatible clause flag parses");
+    assert_eq!(mismatched.output, None);
+    let MirroredClauseCommands::Port(port) = mismatched.command else {
+        panic!("expected port");
+    };
+    assert_eq!(port.items[0].output, Some(8080));
+    assert_eq!(port.items[0].tool, "tool");
+}
+
+#[derive(Debug, usage_rs::Args)]
+struct SameNameMirrorChild {
+    #[usage(long = "output")]
+    output: Option<String>,
+}
+
+#[derive(Debug, usage_rs::Subcommands)]
+enum SameNameMirrorCommands {
+    Run(SameNameMirrorChild),
+}
+
+#[derive(Debug, usage_rs::Cli)]
+#[usage(name = "same-name-mirror")]
+struct SameNameMirrorCli {
+    #[usage(name = "output", long = "port-output", global)]
+    port_output: Option<u16>,
+    #[usage(name = "output", long = "output", global)]
+    output: Option<String>,
+    #[usage(subcommand)]
+    command: SameNameMirrorCommands,
+}
+
+#[test]
+fn global_mirror_skips_incompatible_same_name_candidate_to_match_later_compatible_global() {
+    let parsed = SameNameMirrorCli::parse_from(&[
+        std::ffi::OsStr::new("run"),
+        std::ffi::OsStr::new("--output"),
+        std::ffi::OsStr::new("artifact"),
+    ])
+    .expect("mirror skips incompatible candidate");
+    assert_eq!(parsed.port_output, None);
+    assert_eq!(parsed.output.as_deref(), Some("artifact"));
+    let SameNameMirrorCommands::Run(run) = parsed.command;
+    assert_eq!(run.output.as_deref(), Some("artifact"));
+}

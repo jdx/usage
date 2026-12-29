@@ -2225,21 +2225,9 @@ fn completion_fns(cli: &Cli) -> (TokenStream, TokenStream) {
 
 fn flag_table(i: usize, field: &Field) -> TokenStream {
     let name = format_ident!("FLAG_{i}");
-    let binding_type_name = format_ident!("FLAG_{i}_BINDING_TYPE");
     let key = key_ident("FLAG", Some(i));
     let field_name = &field.name;
     let binding_key = binding_hash(field);
-    let (binding_type_fn, binding_type) = match field.value_ty.as_ref() {
-        Some(ty) => (
-            quote! {
-                fn #binding_type_name() -> &'static str {
-                    ::core::any::type_name::<#ty>()
-                }
-            },
-            quote!(::core::option::Option::Some(usage_argv::BindingType(#binding_type_name))),
-        ),
-        None => (quote!(), quote!(::core::option::Option::None)),
-    };
     let Kind::Flag {
         longs,
         hidden_longs: _,
@@ -2298,11 +2286,9 @@ fn flag_table(i: usize, field: &Field) -> TokenStream {
         crate::model::ArgAction::Version => quote!(usage_argv::ArgAction::Version),
     };
     quote! {
-        #binding_type_fn
         pub static #name: usage_argv::Flag = usage_argv::Flag {
             key: #key,
             binding_key: #binding_key,
-            binding_type: #binding_type,
             name: #field_name,
             longs: &[#(#longs),*],
             shorts: &[#(#shorts),*],
@@ -2390,7 +2376,7 @@ fn binding_hash(field: &Field) -> u64 {
         b"delimiter",
         delimiter.as_deref().map(str::as_bytes),
     );
-    hash
+    if hash == 0 { 1 } else { hash }
 }
 
 fn hash_binding_usize(hash: &mut u64, label: &[u8], value: Option<usize>) {
@@ -6426,6 +6412,57 @@ fn apply_fn(cli: &Cli) -> TokenStream {
             }
         })
     });
+    let type_id_flattened = cli.fields.iter().filter_map(|f| {
+        let Kind::Flatten { ty, .. } = &f.kind else {
+            return None;
+        };
+        let ident = &f.ident;
+        Some(quote! {
+            if let ::core::option::Option::Some(id) =
+                <#ty as usage_argv::spec::CommandArgs>::flag_type_id(&partial.#ident, flag)
+            {
+                return ::core::option::Option::Some(id);
+            }
+        })
+    });
+    let type_id_clauses = cli.fields.iter().filter_map(|f| {
+        let Kind::Clause { ty, .. } = &f.kind else {
+            return None;
+        };
+        let current = format_ident!("__usage_current_{}", f.ident);
+        Some(quote! {
+            if let ::core::option::Option::Some(id) =
+                <#ty as usage_argv::spec::CommandArgs>::flag_type_id(&partial.#current, flag)
+            {
+                return ::core::option::Option::Some(id);
+            }
+        })
+    });
+    let type_id_subcommand = cli.fields.iter().find_map(|f| {
+        let Kind::Subcommand { ty, .. } = &f.kind else {
+            return None;
+        };
+        Some(quote! {
+            if let ::core::option::Option::Some(id) =
+                <#ty as usage_argv::spec::Subcommands>::flag_type_id(
+                    &partial.__usage_sub,
+                    partial.__usage_selected,
+                    flag,
+                )
+            {
+                return ::core::option::Option::Some(id);
+            }
+        })
+    });
+    let type_id_arms = flags.iter().enumerate().filter_map(|(i, field)| {
+        let ty = field.value_ty.as_ref()?;
+        let table = format_ident!("FLAG_{i}");
+        Some(quote! {
+            if ::core::ptr::eq(flag, &#table) {
+                return ::core::option::Option::Some(::core::any::TypeId::of::<#ty>());
+            }
+        })
+    });
     let flag_dispatch = identity_dispatch(quote!(#(#flag_arms)*));
     let arg_arms = args.iter().enumerate().map(|(i, f)| arg_arm(i, f));
     let arg_dispatch = identity_dispatch(quote!(#(#arg_arms)*));
@@ -6491,6 +6528,19 @@ fn apply_fn(cli: &Cli) -> TokenStream {
                 }
                 _ => false,
             }
+        }
+
+        #[allow(dead_code)]
+        pub fn __usage_flag_type_id(
+            partial: &Partial,
+            flag: &usage_argv::Flag<'_>,
+        ) -> ::core::option::Option<::core::any::TypeId> {
+            let _ = (partial, flag);
+            #(#type_id_arms)*
+            #(#type_id_flattened)*
+            #(#type_id_clauses)*
+            #type_id_subcommand
+            ::core::option::Option::None
         }
     }
 }
@@ -6662,6 +6712,7 @@ fn subcommand_parts(cli: &Cli) -> Option<SubcommandParts> {
                 // correctly chooses the nearer flag; mirror that event onto the
                 // ancestor's global table so both typed fields observe it.
                 if let usage_argv::Event::Flag { flag, value, negated } = event {
+                    let mut __usage_child_type = ::std::option::Option::None;
                     if let ::std::option::Option::Some(__usage_global) = #command_table
                         .flags
                         .iter()
@@ -6671,12 +6722,19 @@ fn subcommand_parts(cli: &Cli) -> Option<SubcommandParts> {
                                 && candidate.key != flag.key
                                 && candidate.binding_key != 0
                                 && candidate.binding_key == flag.binding_key
-                                && candidate.binding_type == flag.binding_type
                                 // A shared alias is not a redeclaration. clap mirrors a
                                 // global when the child declares the same argument identity;
                                 // `name` is the portable canonical identity while the table
                                 // key identifies the two Rust fields separately.
                                 && candidate.name == flag.name
+                                && __usage_flag_type_id(partial, candidate)
+                                    == *__usage_child_type.get_or_insert_with(|| {
+                                        <#ty as usage_argv::spec::Subcommands>::flag_type_id(
+                                            &partial.__usage_sub,
+                                            partial.__usage_selected,
+                                            flag,
+                                        )
+                                    })
                         })
                     {
                         let __usage_global_event = usage_argv::Event::Flag {
@@ -7335,6 +7393,13 @@ pub fn emit_args(cli: &Cli) -> TokenStream {
                     event: &usage_argv::Event<'_, '_, '_>,
                 ) -> bool {
                     apply_mirrored_global(partial, event)
+                }
+
+                fn flag_type_id(
+                    partial: &Self::Partial,
+                    flag: &usage_argv::Flag<'_>,
+                ) -> ::core::option::Option<::core::any::TypeId> {
+                    __usage_flag_type_id(partial, flag)
                 }
 
                 fn deprecations(
@@ -8519,6 +8584,25 @@ pub fn emit_subcommands(subs: &Subcommands) -> TokenStream {
     });
     // The partial holds only the selected subcommand's own, so every one of these asks the
     // variant rather than a field: an unselected arm has nothing to have been given.
+    let flag_type_ids = subs.variants.iter().enumerate().map(|(i, v)| {
+        let variant = format_ident!("V{i}");
+        if v.external {
+            quote! {
+                ::std::option::Option::Some(#i) => ::core::option::Option::None,
+            }
+        } else {
+            let ty = &v.ty;
+            quote! {
+                ::std::option::Option::Some(#i) => {
+                    if let Partial::#variant(__usage_p) = partial {
+                        <#ty as usage_argv::spec::CommandArgs>::flag_type_id(__usage_p, flag)
+                    } else {
+                        ::core::option::Option::None
+                    }
+                }
+            }
+        }
+    });
     let any_givens = subs.variants.iter().enumerate().map(|(i, v)| {
         let variant = format_ident!("V{i}");
         if v.external {
@@ -8932,6 +9016,17 @@ pub fn emit_subcommands(subs: &Subcommands) -> TokenStream {
                         // Nothing selected yet, or a position that cannot be produced: the event
                         // is not one of these commands'.
                         _ => false,
+                    }
+                }
+
+                fn flag_type_id(
+                    partial: &Self::Partial,
+                    selected: ::std::option::Option<usize>,
+                    flag: &usage_argv::Flag<'_>,
+                ) -> ::core::option::Option<::core::any::TypeId> {
+                    match selected {
+                        #(#flag_type_ids)*
+                        _ => ::core::option::Option::None,
                     }
                 }
 

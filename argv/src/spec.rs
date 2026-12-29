@@ -5159,6 +5159,23 @@ pub trait CommandArgs: Sized {
         false
     }
 
+    /// Resolved Rust value type of `flag`, used only when checking whether a child
+    /// subcommand's redeclaration of a global flag can be mirrored into an ancestor.
+    ///
+    /// Kept as a trait method rather than a static table field so CLIs that never mirror
+    /// redeclared globals pay no code, data, or relocations for it.
+    ///
+    /// Manual `CommandArgs` adapters wrapping derived argument groups must forward this
+    /// method so ancestor-global mirroring preserves value-type compatibility checks.
+    #[doc(hidden)]
+    fn flag_type_id(
+        partial: &Self::Partial,
+        flag: &crate::Flag<'_>,
+    ) -> Option<::core::any::TypeId> {
+        let _ = (partial, flag);
+        None
+    }
+
     /// Every flag this command reads into a setting, and the setting it sets.
     ///
     /// Empty by default, so a command that binds nothing implements nothing and a parent can ask
@@ -5591,6 +5608,21 @@ pub trait Subcommands: Sized {
         selected: Option<usize>,
         event: &crate::Event<'_, '_, '_>,
     ) -> bool;
+
+    /// Resolved Rust value type of `flag` within the selected subcommand, if any.
+    ///
+    /// Manual `Subcommands` adapters wrapping derived command enums or commands must
+    /// forward this method so ancestor-global mirroring preserves value-type compatibility
+    /// checks.
+    #[doc(hidden)]
+    fn flag_type_id(
+        partial: &Self::Partial,
+        selected: Option<usize>,
+        flag: &crate::Flag<'_>,
+    ) -> Option<::core::any::TypeId> {
+        let _ = (partial, selected, flag);
+        None
+    }
 
     /// Make room for the variant at `selected`, if it is not already the one being filled.
     ///
