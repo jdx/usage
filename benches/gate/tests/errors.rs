@@ -179,9 +179,8 @@ fn mise_accepts_an_unknown_flag_where_clap_refuses_one() {
         .iter()
         .find(|s| s.cmd.name == "use")
         .expect("mise use")
-        .flags
-        .iter()
-        .any(|f| f.flag.longs.contains(&"global"));
+        .flags()
+        .any(|f| f.flag().longs().contains("global"));
     assert!(has_global, "mise use declares --global");
 }
 

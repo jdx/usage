@@ -228,19 +228,19 @@ fn outcome_with_styles_and_features<'v, const FEATURES: u32, T>(
 mod tests {
     use super::*;
     use crate::spec::{CommandMeta, Spec};
-    use crate::{Arg, Command, Flag};
+    use crate::{ArgDef, ArgTable, Command, FlagDef, FlagTable};
 
-    static FILE: Arg<'static> = Arg::REQUIRED;
-    static FORCE: Flag<'static> = Flag {
+    static ROOT_ARGS: ArgTable<'static> = crate::arg_table![ArgDef::REQUIRED];
+    static ROOT_FLAGS: FlagTable<'static> = crate::flag_table![FlagDef {
         key: 1,
         name: "force",
         longs: &["force"],
-        ..Flag::BOOL
-    };
+        ..FlagDef::BOOL
+    }];
     static ROOT: Command<'static> = Command {
         name: "ex",
-        flags: &[&FORCE],
-        args: &[&FILE],
+        flag_tables: &[&ROOT_FLAGS],
+        arg_tables: &[&ROOT_ARGS],
         ..Command::EMPTY
     };
     static ROOT_META: CommandMeta<'static> = CommandMeta {

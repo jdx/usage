@@ -24,17 +24,19 @@
 use core::fmt::Write as _;
 use std::ffi::OsStr;
 
-use crate::UnknownFlags;
-use crate::{Arg, Command, DoubleDash, Flag};
+use crate::strtab::{StrList, StrSpan};
+use crate::{ArgRef, ArgTable, Command, DoubleDash, FlagRef, FlagTable, UnknownFlags};
 
 /// Whether two declarations answer to at least one of the same flag spellings.
-pub(crate) fn flag_forms_overlap(a: &Flag<'_>, b: &Flag<'_>) -> bool {
-    a.longs.iter().any(|name| b.longs.contains(name))
-        || a.shorts.iter().any(|name| b.shorts.contains(name))
-        || a.negate.is_some_and(|name| {
-            b.longs.contains(&name) || b.negate.is_some_and(|other| other == name)
+pub(crate) fn flag_forms_overlap(a: FlagRef<'_>, b: FlagRef<'_>) -> bool {
+    a.longs().any(|name| b.longs().contains(name))
+        || a.shorts()
+            .iter()
+            .any(|byte| crate::has_byte(b.shorts(), *byte))
+        || a.negate().is_some_and(|name| {
+            b.longs().contains(name) || b.negate().is_some_and(|other| other == name)
         })
-        || b.negate.is_some_and(|name| a.longs.contains(&name))
+        || b.negate().is_some_and(|name| a.longs().contains(name))
 }
 
 /// The first key that appears twice anywhere in a command tree, if any.
@@ -51,10 +53,9 @@ pub(crate) fn flag_forms_overlap(a: &Flag<'_>, b: &Flag<'_>) -> bool {
 /// version of this check looked at the whole tree and called that an error.
 fn duplicate_key(cmd: &Command<'_>) -> Option<u64> {
     let mut keys: std::vec::Vec<u64> = cmd
-        .flags
-        .iter()
-        .map(|f| f.key)
-        .chain(cmd.args.iter().map(|a| a.key))
+        .flags()
+        .map(|f| f.key())
+        .chain(cmd.args().map(|a| a.key()))
         .collect();
     keys.sort_unstable();
     if let Some(pair) = keys.windows(2).find(|pair| pair[0] == pair[1]) {
@@ -72,11 +73,11 @@ fn duplicate_key(cmd: &Command<'_>) -> Option<u64> {
 /// something every adopter does in a test.
 fn duplicate_flag_form(cmd: &Command<'_>) -> Option<std::string::String> {
     let mut forms: std::vec::Vec<std::string::String> = std::vec::Vec::new();
-    for flag in cmd.flags {
-        for long in flag.longs.iter().chain(flag.negate.iter()) {
+    for flag in cmd.flags() {
+        for long in flag.longs().chain(flag.negate()) {
             forms.push(std::format!("--{long}"));
         }
-        for short in flag.shorts {
+        for short in flag.shorts() {
             forms.push(std::format!("-{}", *short as char));
         }
     }
@@ -127,28 +128,28 @@ fn duplicate_group_name(meta: &CommandMeta<'_>) -> Option<std::string::String> {
 /// the same reason the duplicate checks are — this is where the joined table is visible.
 ///
 /// Returns the name of the unreachable argument.
-fn unfillable_arg<'a>(cmd: &Command<'a>) -> Option<&'a str> {
-    let mut variadic: Option<&Arg<'_>> = None;
-    for arg in cmd.args {
-        if arg.sigil.is_some() {
+fn unfillable_arg<'a>(cmd: &'a Command<'a>) -> Option<&'a str> {
+    let mut variadic: Option<ArgRef<'a>> = None;
+    for arg in cmd.args() {
+        if arg.sigil().is_some() {
             continue;
         }
         // A `--` stops the collecting, so an argument behind one is still reachable — but only
         // one separator exists, so nothing can follow *that*.
-        let stopped_by_separator = arg.double_dash == DoubleDash::Required;
+        let stopped_by_separator = arg.double_dash() == DoubleDash::Required;
         if let Some(before) = variadic {
             let separator_is_gone = matches!(
-                before.double_dash,
+                before.double_dash(),
                 // Spent on the variadic itself.
                 DoubleDash::Required
                 // Or never a separator at all, because the variadic keeps it as a value.
                     | DoubleDash::Preserve
             );
             if !stopped_by_separator || separator_is_gone {
-                return Some(arg.name);
+                return Some(arg.name());
             }
         }
-        if arg.var && arg.var_max.is_none() {
+        if arg.var() && arg.var_max().is_none() {
             variadic = Some(arg);
         }
     }
@@ -208,15 +209,15 @@ impl<'a> CompleteCtx<'a> {
             .iter()
             .find(|(cmd, _)| cmd.key == declaration.key)
             .or_else(|| {
-                let has_fields = !declaration.flags.is_empty() || !declaration.args.is_empty();
+                let has_fields = declaration.flag_count() > 0 || declaration.arg_count() > 0;
                 self.command_path.iter().find(|(cmd, _)| {
                     has_fields
-                        && declaration.flags.iter().all(|field| {
-                            cmd.flags.iter().any(|candidate| candidate.key == field.key)
+                        && declaration.flags().all(|field| {
+                            cmd.flags().any(|candidate| candidate.key() == field.key())
                         })
-                        && declaration.args.iter().all(|field| {
-                            cmd.args.iter().any(|candidate| candidate.key == field.key)
-                        })
+                        && declaration
+                            .args()
+                            .all(|field| cmd.args().any(|candidate| candidate.key() == field.key()))
                 })
             })
             .map(|(cmd, words)| (*cmd, *words))
@@ -411,20 +412,20 @@ pub struct ViewMeta<'a> {
 
 impl ViewMeta<'_> {
     /// Whether this view carries a root-global flag into its executable surface.
-    pub fn carries(self, flag: &crate::Flag<'_>) -> bool {
-        flag.global && (self.all_globals || self.globals.iter().any(|s| names_flag(s, flag)))
+    pub fn carries(self, flag: FlagRef<'_>) -> bool {
+        flag.global() && (self.all_globals || self.globals.iter().any(|s| names_flag(s, flag)))
     }
 }
 
 /// Whether a view's global selector — `--long` or `-s` — names this flag.
-fn names_flag(selector: &str, flag: &crate::Flag<'_>) -> bool {
+fn names_flag(selector: &str, flag: FlagRef<'_>) -> bool {
     let selector = selector.as_bytes();
     if let Some(long) = selector.strip_prefix(b"--")
-        && flag.longs.iter().any(|l| l.as_bytes() == long)
+        && flag.longs().contains_bytes(long)
     {
         return true;
     }
-    matches!(selector, [b'-', short] if crate::has_byte(flag.shorts, *short))
+    matches!(selector, [b'-', short] if crate::has_byte(flag.shorts(), *short))
 }
 
 /// The declared executable view selected by argv0, if any.
@@ -690,20 +691,17 @@ impl Spec<'_> {
     }
 }
 
-/// Join groups of flag metadata into one, at compile time.
+/// Join groups of flag metadata tables into one, at compile time.
 ///
-/// The metadata counterpart of [`concat_flags`](crate::concat_flags), for the same reason:
-/// a flattened struct's flags belong in the parent's emitted spec, and the parent's macro
-/// expansion has only a type to reach them through.
-///
-/// Metadata is held by value rather than by reference, so this copies — which is free at
-/// compile time and produces a `static` the writer walks like any other.
+/// The metadata counterpart of [`concat_flag_tables`](crate::concat_flag_tables), for the same
+/// reason: a flattened struct's flags belong in the parent's emitted spec, and the parent's
+/// macro expansion has only a type to reach them through.
 ///
 /// `N` must be [`table_len`](crate::table_len) of the same groups.
-pub const fn concat_flag_metas<const N: usize>(
-    groups: &[&[FlagMeta<'static>]],
-) -> [FlagMeta<'static>; N] {
-    let mut out = [FlagMeta::EMPTY; N];
+pub const fn concat_flag_meta_tables<const N: usize>(
+    groups: &[&[&'static FlagMetaTable<'static>]],
+) -> [&'static FlagMetaTable<'static>; N] {
+    let mut out = [&FlagMetaTable::EMPTY; N];
     let mut at = 0;
     let mut g = 0;
     while g < groups.len() {
@@ -724,14 +722,14 @@ pub const fn concat_flag_metas<const N: usize>(
     out
 }
 
-/// Join groups of argument metadata into one, at compile time.
+/// Join groups of argument metadata tables into one, at compile time.
 ///
-/// See [`concat_flag_metas`]. Order is the same as the parse tables', because the two are
+/// See [`concat_flag_meta_tables`]. Order is the same as the parse tables', because the two are
 /// read together: a spec lists arguments in the order they are filled.
-pub const fn concat_arg_metas<const N: usize>(
-    groups: &[&[ArgMeta<'static>]],
-) -> [ArgMeta<'static>; N] {
-    let mut out = [ArgMeta::EMPTY; N];
+pub const fn concat_arg_meta_tables<const N: usize>(
+    groups: &[&[&'static ArgMetaTable<'static>]],
+) -> [&'static ArgMetaTable<'static>; N] {
+    let mut out = [&ArgMetaTable::EMPTY; N];
     let mut at = 0;
     let mut g = 0;
     while g < groups.len() {
@@ -851,6 +849,10 @@ pub const fn concat_group_metas<const N: usize>(
     out
 }
 
+/// Bit flags for [`CommandMeta::bits`].
+pub const CM_HIDE: u8 = 1 << 0;
+pub const CM_ARGS_OVERRIDE_SELF: u8 = 1 << 1;
+
 /// What a command knows about itself beyond how it parses.
 ///
 /// Read it through the accessor methods. The fields are `pub` only because derived code builds
@@ -866,18 +868,15 @@ pub struct CommandMeta<'a> {
     pub about: Option<&'a str>,
     #[doc(hidden)]
     pub long_about: Option<&'a str>,
-    /// Whether the command is hidden from help and completions.
+    /// Packed boolean properties (`CM_*`).
     #[doc(hidden)]
-    pub hide: bool,
-    /// Whether later single-valued occurrences replace earlier ones.
+    pub bits: u8,
+    /// Metadata tables for `cmd.flag_tables`, in the same order.
     #[doc(hidden)]
-    pub args_override_self: bool,
-    /// Metadata for `cmd.flags`, in the same order.
+    pub flag_meta_tables: &'a [&'a FlagMetaTable<'a>],
+    /// Metadata tables for `cmd.arg_tables`, in the same order.
     #[doc(hidden)]
-    pub flags: &'a [FlagMeta<'a>],
-    /// Metadata for `cmd.args`, in the same order.
-    #[doc(hidden)]
-    pub args: &'a [ArgMeta<'a>],
+    pub arg_meta_tables: &'a [&'a ArgMetaTable<'a>],
     /// Metadata for `cmd.subcommands`, in the same order.
     #[doc(hidden)]
     pub subcommands: &'a [&'a CommandMeta<'a>],
@@ -896,11 +895,10 @@ pub struct CommandMeta<'a> {
     #[doc(hidden)]
     pub flatten_groups: &'a [FlattenGroup<'a>],
     /// Everything a command rarely declares: deprecation, hidden aliases, spec-only
-    /// metadata, help-page prose and layout settings. Shared through [`NO_COMMAND_EXTRA`] by
-    /// every command that declares none of it, which includes nearly every flattened `Args`
-    /// type, so a table pays for these fields once rather than per command.
+    /// metadata, help-page prose and layout settings. `None` for every command that declares
+    /// none of it, avoiding a pointer relocation per command.
     #[doc(hidden)]
-    pub extra: &'a CommandExtra<'a>,
+    pub extra: Option<&'a CommandExtra<'a>>,
 }
 
 /// The rarely declared part of a [`CommandMeta`], behind one pointer.
@@ -1020,12 +1018,14 @@ impl CommandExtra<'_> {
         exit_codes: &[],
     };
 
-    /// `extra` itself, or the shared [`NO_COMMAND_EXTRA`] when it declares nothing.
+    /// `Some(extra)`, or `None` when it declares nothing.
     ///
     /// What derived tables call on each command's extras, so that only a command which
-    /// actually declares something carries its own copy.
+    /// actually declares something carries a pointer and relocation.
     #[doc(hidden)]
-    pub const fn shared(extra: &'static CommandExtra<'static>) -> &'static CommandExtra<'static> {
+    pub const fn shared(
+        extra: &'static CommandExtra<'static>,
+    ) -> Option<&'static CommandExtra<'static>> {
         // Destructured without `..`: a field added to the struct and not to this check would
         // otherwise be dropped from every command that declares only that field.
         let CommandExtra {
@@ -1086,14 +1086,9 @@ impl CommandExtra<'_> {
             && outputs.is_empty()
             && select.is_none()
             && exit_codes.is_empty();
-        if empty { &NO_COMMAND_EXTRA } else { extra }
+        if empty { None } else { Some(extra) }
     }
 }
-
-/// The one [`CommandExtra`] every command without extras points at. A `static` rather than a
-/// promoted constant, so they all share one address instead of each table carrying its own
-/// copy.
-pub static NO_COMMAND_EXTRA: CommandExtra<'static> = CommandExtra::EMPTY;
 
 impl CommandMeta<'_> {
     /// Metadata for a command with nothing declared, for struct update syntax.
@@ -1101,14 +1096,13 @@ impl CommandMeta<'_> {
         cmd: &Command::EMPTY,
         about: None,
         long_about: None,
-        hide: false,
-        args_override_self: true,
-        flags: &[],
-        args: &[],
+        bits: CM_ARGS_OVERRIDE_SELF,
+        flag_meta_tables: &[],
+        arg_meta_tables: &[],
         subcommands: &[],
         groups: &[],
         flatten_groups: &[],
-        extra: &NO_COMMAND_EXTRA,
+        extra: None,
     };
 }
 
@@ -1134,22 +1128,66 @@ impl<'a> CommandMeta<'a> {
 
     /// Whether the command is hidden from help and completions.
     pub const fn hide(&self) -> bool {
-        self.hide
+        (self.bits & CM_HIDE) != 0
     }
 
     /// Whether later single-valued occurrences replace earlier ones.
     pub const fn args_override_self(&self) -> bool {
-        self.args_override_self
+        (self.bits & CM_ARGS_OVERRIDE_SELF) != 0
     }
 
-    /// Metadata for `cmd.flags`, in the same order.
-    pub const fn flags(&self) -> &'a [FlagMeta<'a>] {
-        self.flags
+    /// Iterator over metadata for `cmd.flags()`, in the same order.
+    pub fn flags(&self) -> FlagMetaIter<'a> {
+        FlagMetaIter::new(self.flag_meta_tables)
     }
 
-    /// Metadata for `cmd.args`, in the same order.
-    pub const fn args(&self) -> &'a [ArgMeta<'a>] {
-        self.args
+    /// Total number of flag metadata entries across [`Self::flag_meta_tables`].
+    pub const fn flag_count(&self) -> usize {
+        let mut total = 0;
+        let mut i = 0;
+        while i < self.flag_meta_tables.len() {
+            total += self.flag_meta_tables[i].metas.len();
+            i += 1;
+        }
+        total
+    }
+
+    /// Retrieve the flag metadata entry at flat `index`.
+    pub fn flag_at(&self, mut index: usize) -> Option<FlagMetaRef<'a>> {
+        for table in self.flag_meta_tables {
+            if index < table.metas.len() {
+                return Some(FlagMetaRef::new(table, index));
+            }
+            index -= table.metas.len();
+        }
+        None
+    }
+
+    /// Iterator over metadata for `cmd.args()`, in the same order.
+    pub fn args(&self) -> ArgMetaIter<'a> {
+        ArgMetaIter::new(self.arg_meta_tables)
+    }
+
+    /// Total number of argument metadata entries across [`Self::arg_meta_tables`].
+    pub const fn arg_count(&self) -> usize {
+        let mut total = 0;
+        let mut i = 0;
+        while i < self.arg_meta_tables.len() {
+            total += self.arg_meta_tables[i].metas.len();
+            i += 1;
+        }
+        total
+    }
+
+    /// Retrieve the argument metadata entry at flat `index`.
+    pub fn arg_at(&self, mut index: usize) -> Option<ArgMetaRef<'a>> {
+        for table in self.arg_meta_tables {
+            if index < table.metas.len() {
+                return Some(ArgMetaRef::new(table, index));
+            }
+            index -= table.metas.len();
+        }
+        None
     }
 
     /// Metadata for `cmd.subcommands`, in the same order.
@@ -1175,38 +1213,67 @@ impl<'a> CommandMeta<'a> {
         self.flatten_groups
     }
 
+    /// Extra metadata, falling back to [`CommandExtra::EMPTY`] when none was stored.
+    pub const fn extra_or_empty(&self) -> &'a CommandExtra<'a> {
+        match self.extra {
+            Some(extra) => extra,
+            None => &CommandExtra::EMPTY,
+        }
+    }
+
     /// Why this command is deprecated, plus optional release milestones.
     pub const fn deprecated(&self) -> Option<&'a str> {
-        self.extra.deprecated
+        match self.extra {
+            Some(extra) => extra.deprecated,
+            None => None,
+        }
     }
 
     pub const fn deprecated_warn_at(&self) -> Option<&'a str> {
-        self.extra.deprecated_warn_at
+        match self.extra {
+            Some(extra) => extra.deprecated_warn_at,
+            None => None,
+        }
     }
 
     pub const fn deprecated_remove_at(&self) -> Option<&'a str> {
-        self.extra.deprecated_remove_at
+        match self.extra {
+            Some(extra) => extra.deprecated_remove_at,
+            None => None,
+        }
     }
 
     /// Aliases that work but are not shown in help or completions. Everything in
     /// `cmd.aliases` and not here is visible.
     pub const fn hidden_aliases(&self) -> &'a [&'a str] {
-        self.extra.hidden_aliases
+        match self.extra {
+            Some(extra) => extra.hidden_aliases,
+            None => &[],
+        }
     }
 
     /// Help section this command appears under in its parent's command list.
     pub const fn help_heading(&self) -> Option<&'a str> {
-        self.extra.help_heading
+        match self.extra {
+            Some(extra) => extra.help_heading,
+            None => None,
+        }
     }
 
     /// Named audience or compatibility surface this command belongs to.
     pub const fn surface(&self) -> Option<&'a str> {
-        self.extra.surface
+        match self.extra {
+            Some(extra) => extra.surface,
+            None => None,
+        }
     }
 
     /// Descriptive availability conditions; they do not affect parsing.
     pub const fn available_if(&self) -> &'a [&'a str] {
-        self.extra.available_if
+        match self.extra {
+            Some(extra) => extra.available_if,
+            None => &[],
+        }
     }
 
     /// Explicit placement within the parent's command section.
@@ -1215,14 +1282,20 @@ impl<'a> CommandMeta<'a> {
     /// which halves them in a table emitted for every command, flag and argument. A derive
     /// saturates a larger declared value rather than wrapping it.
     pub const fn display_order(&self) -> Option<u32> {
-        self.extra.display_order
+        match self.extra {
+            Some(extra) => extra.display_order,
+            None => None,
+        }
     }
 
     /// What running this does to the world, for a caller deciding whether to
     /// confirm first. clap cannot express this, which is why mise keeps a
     /// 330-entry table to bolt it on afterwards.
     pub const fn effect(&self) -> Option<Effect> {
-        self.extra.effect
+        match self.extra {
+            Some(extra) => extra.effect,
+            None => None,
+        }
     }
 
     /// A command to run at parse time to discover further subcommands.
@@ -1231,20 +1304,29 @@ impl<'a> CommandMeta<'a> {
     /// block and nowhere else, so setting this on the root is a mistake that
     /// [`Spec::to_kdl`] catches in debug builds.
     pub const fn mount(&self) -> Option<&'a str> {
-        self.extra.mount
+        match self.extra {
+            Some(extra) => extra.mount,
+            None => None,
+        }
     }
 
     /// A token that starts a fresh invocation of this command, such as mise's
     /// `:::`.
     pub const fn restart_token(&self) -> Option<&'a str> {
-        self.extra.restart_token
+        match self.extra {
+            Some(extra) => extra.restart_token,
+            None => None,
+        }
     }
 
     /// Metadata for a repeatable positional clause.
     ///
     /// Behind a reference for the reason [`Command::clause`] is.
     pub const fn clause(&self) -> Option<&'a ClauseMeta<'a>> {
-        self.extra.clause
+        match self.extra {
+            Some(extra) => extra.clause,
+            None => None,
+        }
     }
 
     /// Whether this command cannot be run on its own: naming it and stopping is an
@@ -1256,37 +1338,58 @@ impl<'a> CommandMeta<'a> {
     /// everything reading that spec — help, docs, completions — otherwise describes a
     /// command as runnable when it is not.
     pub const fn subcommand_required(&self) -> bool {
-        self.extra.subcommand_required
+        match self.extra {
+            Some(extra) => extra.subcommand_required,
+            None => false,
+        }
     }
 
     /// Heading for the list of this command's subcommands.
     pub const fn subcommand_help_heading(&self) -> Option<&'a str> {
-        self.extra.subcommand_help_heading
+        match self.extra {
+            Some(extra) => extra.subcommand_help_heading,
+            None => None,
+        }
     }
 
     /// Placeholder used for a subcommand in the usage synopsis.
     pub const fn subcommand_value_name(&self) -> Option<&'a str> {
-        self.extra.subcommand_value_name
+        match self.extra {
+            Some(extra) => extra.subcommand_value_name,
+            None => None,
+        }
     }
 
     /// Put each argument, flag, and subcommand description on the following line.
     pub const fn next_line_help(&self) -> bool {
-        self.extra.next_line_help
+        match self.extra {
+            Some(extra) => extra.next_line_help,
+            None => false,
+        }
     }
 
     /// Expand each visible subcommand's summary and arguments into this command's help page.
     pub const fn flatten_help(&self) -> bool {
-        self.extra.flatten_help
+        match self.extra {
+            Some(extra) => extra.flatten_help,
+            None => false,
+        }
     }
 
     /// Fixed help width. Zero disables wrapping.
     pub const fn term_width(&self) -> Option<u16> {
-        self.extra.term_width
+        match self.extra {
+            Some(extra) => extra.term_width,
+            None => None,
+        }
     }
 
     /// Maximum detected terminal width when `term_width` is unset. Zero disables the cap.
     pub const fn max_term_width(&self) -> Option<u16> {
-        self.extra.max_term_width
+        match self.extra {
+            Some(extra) => extra.max_term_width,
+            None => None,
+        }
     }
 
     /// Text printed above the usage line, and below everything else.
@@ -1295,43 +1398,70 @@ impl<'a> CommandMeta<'a> {
     /// section in `after_long_help` on 115 commands, which is where the reference renders it
     /// from — so a help page without these is missing the part a reader came for.
     pub const fn before_help(&self) -> Option<&'a str> {
-        self.extra.before_help
+        match self.extra {
+            Some(extra) => extra.before_help,
+            None => None,
+        }
     }
 
     pub const fn before_long_help(&self) -> Option<&'a str> {
-        self.extra.before_long_help
+        match self.extra {
+            Some(extra) => extra.before_long_help,
+            None => None,
+        }
     }
 
     pub const fn after_help(&self) -> Option<&'a str> {
-        self.extra.after_help
+        match self.extra {
+            Some(extra) => extra.after_help,
+            None => None,
+        }
     }
 
     pub const fn after_long_help(&self) -> Option<&'a str> {
-        self.extra.after_long_help
+        match self.extra {
+            Some(extra) => extra.after_long_help,
+            None => None,
+        }
     }
 
     pub const fn examples(&self) -> &'a [Example<'a>] {
-        self.extra.examples
+        match self.extra {
+            Some(extra) => extra.examples,
+            None => &[],
+        }
     }
 
     /// Prose for this command's help sections, by heading title.
     pub const fn headings(&self) -> &'a [HeadingMeta<'a>] {
-        self.extra.headings
+        match self.extra {
+            Some(extra) => extra.headings,
+            None => &[],
+        }
     }
 
     /// What this command writes, and how a consumer should read it.
     pub const fn outputs(&self) -> &'a [OutputMeta<'a>] {
-        self.extra.outputs
+        match self.extra {
+            Some(extra) => extra.outputs,
+            None => &[],
+        }
     }
 
     /// The flag whose value picks among [`Self::outputs`], e.g. `--format`.
     pub const fn select(&self) -> Option<&'a str> {
-        self.extra.select
+        match self.extra {
+            Some(extra) => extra.select,
+            None => None,
+        }
     }
 
     /// What this command's exit statuses mean.
     pub const fn exit_codes(&self) -> &'a [ExitCodeMeta<'a>] {
-        self.extra.exit_codes
+        match self.extra {
+            Some(extra) => extra.exit_codes,
+            None => &[],
+        }
     }
 }
 
@@ -1342,10 +1472,40 @@ pub struct ClauseMeta<'a> {
     pub separator: Option<&'a str>,
     pub help: Option<&'a str>,
     pub long_help: Option<&'a str>,
-    pub flags: &'a [FlagMeta<'a>],
-    pub args: &'a [ArgMeta<'a>],
+    pub flag_meta_tables: &'a [&'a FlagMetaTable<'a>],
+    pub arg_meta_tables: &'a [&'a ArgMetaTable<'a>],
     /// Translate a typed field selector into the spelling written to a portable spec.
     pub canonical_selector: fn(&str) -> Option<&'static str>,
+}
+
+impl<'a> ClauseMeta<'a> {
+    pub fn flags(&self) -> FlagMetaIter<'a> {
+        FlagMetaIter::new(self.flag_meta_tables)
+    }
+
+    pub const fn flag_count(&self) -> usize {
+        let mut total = 0;
+        let mut i = 0;
+        while i < self.flag_meta_tables.len() {
+            total += self.flag_meta_tables[i].metas.len();
+            i += 1;
+        }
+        total
+    }
+
+    pub fn args(&self) -> ArgMetaIter<'a> {
+        ArgMetaIter::new(self.arg_meta_tables)
+    }
+
+    pub const fn arg_count(&self) -> usize {
+        let mut total = 0;
+        let mut i = 0;
+        while i < self.arg_meta_tables.len() {
+            total += self.arg_meta_tables[i].metas.len();
+            i += 1;
+        }
+        total
+    }
 }
 
 /// A run of one command's flags that arrived from a flattened `Args` type.
@@ -1387,95 +1547,56 @@ pub struct AdmonitionMeta<'a> {
     pub text: &'a str,
 }
 
+/// Bit flags for [`FlagMeta::bits`].
+pub const FM_BUILTIN: u16 = 1 << 0;
+pub const FM_IGNORE_CASE: u16 = 1 << 1;
+pub const FM_ALLOW_UNKNOWN_CHOICES: u16 = 1 << 2;
+pub const FM_REQUIRED: u16 = 1 << 3;
+pub const FM_VALUE_OPTIONAL: u16 = 1 << 4;
+pub const FM_HIDE: u16 = 1 << 5;
+pub const FM_HIDE_DEFAULT_VALUE: u16 = 1 << 6;
+pub const FM_HIDE_ENV: u16 = 1 << 7;
+pub const FM_HIDE_POSSIBLE_VALUES: u16 = 1 << 8;
+pub const FM_HIDE_SHORT_HELP: u16 = 1 << 9;
+pub const FM_HIDE_LONG_HELP: u16 = 1 << 10;
+pub const FM_COUNT: u16 = 1 << 11;
+pub const FM_REPEATABLE: u16 = 1 << 12;
+
 /// What a flag knows about itself beyond how it parses.
 ///
-/// Read it through the accessor methods. The fields are `pub` only because derived code builds
-/// this struct with a literal in the adopter's crate; they are hidden from the docs because how
-/// they are laid out is not part of the API.
+/// String fields are stored as 6-byte [`StrSpan`] offsets into the enclosing
+/// [`FlagMetaTable::strings`] blob, and booleans are packed into [`FlagMeta::bits`].
+/// Read entries through [`FlagMetaRef`].
 #[derive(Debug, Clone, Copy)]
 pub struct FlagMeta<'a> {
-    #[doc(hidden)]
-    pub flag: &'a Flag<'a>,
-    /// A parser-supplied public entry point materialized in an exported spec.
-    ///
-    /// It belongs in flag listings and completions, but not in the command synopsis where the
-    /// runtime's implicit help and version flags have never appeared.
-    #[doc(hidden)]
-    pub builtin: bool,
     /// Short help, shown by `-h`.
     #[doc(hidden)]
-    pub help: Option<&'a str>,
+    pub help: StrSpan,
     /// Long help, shown by `--help`.
     #[doc(hidden)]
-    pub long_help: Option<&'a str>,
+    pub long_help: StrSpan,
     /// The placeholder for the flag's value, such as `n` in `--jobs <n>`.
     #[doc(hidden)]
-    pub value_name: Option<&'a str>,
+    pub value_name: StrSpan,
     #[doc(hidden)]
-    pub env: Option<&'a str>,
+    pub env: StrSpan,
+    /// `\0`-delimited default values.
     #[doc(hidden)]
-    pub default: &'a [&'a str],
-    /// Canonical choices plus aliases accepted by the value type.
+    pub default: StrSpan,
+    /// Heading to list this flag under in help output.
     #[doc(hidden)]
-    pub accepted_choices: &'a [&'a str],
+    pub help_heading: StrSpan,
+    /// Packed boolean properties (`FM_*`).
     #[doc(hidden)]
-    pub choices: &'a [&'a str],
+    pub bits: u16,
+    /// Everything a flag rarely declares: relations to other flags, choices, completers,
+    /// deprecation, validation, bounds, and spec-only metadata. `None` for flags that
+    /// declare none of it, avoiding a pointer relocation per flag.
     #[doc(hidden)]
-    pub ignore_case: bool,
-    /// Accept values outside `choices` while retaining the list for help and completion.
-    #[doc(hidden)]
-    pub allow_unknown_choices: bool,
-    #[doc(hidden)]
-    pub required: bool,
-    /// Whether the flag's value may be left off, as in `--bump` or `--bump 5`.
-    ///
-    /// Help only, and deliberately: usage-lib's parser refuses a bare `--bump` exactly as it
-    /// refuses a bare `--port`, so this changes no binding — it changes the brackets, `[BUMP]`
-    /// rather than `<BUMP>`, which is what a spec's `arg "[BUMP]" required=#false` says. In
-    /// [`FlagMeta`] and not in [`Flag`] for that reason: a parse never reads it.
-    #[doc(hidden)]
-    pub value_optional: bool,
-    #[doc(hidden)]
-    pub hide: bool,
-    #[doc(hidden)]
-    pub hide_default_value: bool,
-    #[doc(hidden)]
-    pub hide_env: bool,
-    #[doc(hidden)]
-    pub hide_possible_values: bool,
-    #[doc(hidden)]
-    pub hide_short_help: bool,
-    #[doc(hidden)]
-    pub hide_long_help: bool,
-    /// Whether repetition is counted rather than collected, as in `-vvv`.
-    #[doc(hidden)]
-    pub count: bool,
-    /// What answers for this flag's value when a shell asks.
-    ///
-    /// The Rust counterpart of a spec's `run=`: it is written into the emitted KDL as a command
-    /// that asks *this binary*, so a spec stays complete for every other consumer while the
-    /// binary answers itself.
-    #[doc(hidden)]
-    pub complete: Option<Completer>,
-    /// Whether the flag may be given more than once. Distinct from
-    /// [`Flag::variadic`], which is one occurrence taking several values.
-    #[doc(hidden)]
-    pub repeatable: bool,
-    /// Heading to list this flag under in help output. Presentational: it groups
-    /// a long flag list into sections and changes nothing about parsing.
-    #[doc(hidden)]
-    pub help_heading: Option<&'a str>,
-    /// Everything a flag rarely declares: relations to other flags, deprecation, validation,
-    /// bounds, and spec-only metadata. Shared through [`NO_FLAG_EXTRA`] by every flag that
-    /// declares none of it, so a table pays for these fields once rather than per flag.
-    #[doc(hidden)]
-    pub extra: &'a FlagExtra<'a>,
+    pub extra: Option<&'a FlagExtra<'a>>,
 }
 
-/// The rarely declared part of a [`FlagMeta`], behind one pointer.
-///
-/// Most flags have help, maybe a default and a heading, and nothing here. Holding these inline
-/// made every flag's metadata several hundred bytes of mostly empty fields in the binary.
+/// The rarely declared part of a [`FlagMeta`], behind an optional pointer.
 #[derive(Debug, Clone, Copy)]
 pub struct FlagExtra<'a> {
     /// Explicit placement within its help section.
@@ -1494,6 +1615,11 @@ pub struct FlagExtra<'a> {
     pub value_names: &'a [&'a str],
     pub env_fallback: &'a [&'a str],
     pub deprecated_env: &'a [&'a str],
+    pub choices: &'a [&'a str],
+    /// Canonical choices plus aliases accepted by the value type.
+    ///
+    /// When empty, [`FlagMetaRef::accepted_choices`] falls back to [`Self::choices`].
+    pub accepted_choices: &'a [&'a str],
     /// Canonical-to-alias pairs used when emitting a lossless spec.
     pub choice_aliases: &'a [(&'a str, &'a str)],
     /// Per-canonical presentation metadata used when emitting a lossless spec.
@@ -1503,6 +1629,8 @@ pub struct FlagExtra<'a> {
     /// Message reported when validation returns false.
     pub validate_error: Option<&'a str>,
     pub hide_env_values: bool,
+    /// What answers for this flag's value when a shell asks.
+    pub complete: Option<Completer>,
     /// A built-in completion class such as `path` or `dir`.
     pub complete_type: Option<&'a str>,
     pub var_min: Option<u32>,
@@ -1514,24 +1642,13 @@ pub struct FlagExtra<'a> {
     /// Flags this one displaces when both are given.
     pub overrides: &'a [&'a str],
     /// Flags that cannot be given alongside this one.
-    ///
-    /// Where [`overrides`](Self::overrides) resolves a collision by letting the last
-    /// flag win, this reports it: the combination has no meaning, so honouring one
-    /// side silently would hide a mistake.
     pub conflicts: &'a [&'a str],
     /// The character one word is split on to make several values, as clap's
     /// `value_delimiter` does. Only ever set where several values can land.
     pub delimiter: Option<char>,
     /// Whether this flag must be given on its own.
-    ///
-    /// The whole-command form of [`conflicts`](Self::conflicts): everything the command
-    /// declares counts, positionals included.
     pub exclusive: bool,
     /// Flags that must also be given when this one is.
-    ///
-    /// The positive form of [`conflicts`](Self::conflicts), and the mirror image of
-    /// [`required_if`](Self::required_if): the same rule written on the flag that
-    /// imposes it rather than on the flag it lands on.
     pub requires: &'a [&'a str],
     /// Value-triggered requirements declared by this flag.
     pub requires_if: &'a [RequiresIf<'a>],
@@ -1557,6 +1674,7 @@ pub struct FlagExtra<'a> {
 impl FlagExtra<'_> {
     /// Nothing declared, for struct update syntax.
     pub const EMPTY: FlagExtra<'static> = FlagExtra {
+        complete: None,
         complete_type: None,
         display_order: None,
         hidden_shorts: &[],
@@ -1568,6 +1686,8 @@ impl FlagExtra<'_> {
         value_names: &[],
         env_fallback: &[],
         deprecated_env: &[],
+        choices: &[],
+        accepted_choices: &[],
         choice_aliases: &[],
         choice_details: &[],
         validate: None,
@@ -1594,15 +1714,16 @@ impl FlagExtra<'_> {
         effect: None,
     };
 
-    /// `extra` itself, or the shared [`NO_FLAG_EXTRA`] when it declares nothing.
+    /// `Some(extra)`, or `None` when it declares nothing.
     ///
     /// What derived tables call on each flag's extras, so that only a flag which actually
-    /// declares something carries its own copy.
+    /// declares something carries a pointer and relocation.
     #[doc(hidden)]
-    pub const fn shared(extra: &'static FlagExtra<'static>) -> &'static FlagExtra<'static> {
+    pub const fn shared(extra: &'static FlagExtra<'static>) -> Option<&'static FlagExtra<'static>> {
         // Destructured without `..`: a field added to the struct and not to this check would
         // otherwise be dropped from every flag that declares only that field.
         let FlagExtra {
+            complete,
             complete_type,
             display_order,
             hidden_shorts,
@@ -1614,6 +1735,8 @@ impl FlagExtra<'_> {
             value_names,
             env_fallback,
             deprecated_env,
+            choices,
+            accepted_choices,
             choice_aliases,
             choice_details,
             validate,
@@ -1639,7 +1762,8 @@ impl FlagExtra<'_> {
             available_if,
             effect,
         } = *extra;
-        let empty = complete_type.is_none()
+        let empty = complete.is_none()
+            && complete_type.is_none()
             && display_order.is_none()
             && hidden_shorts.is_empty()
             && hidden_longs.is_empty()
@@ -1650,6 +1774,8 @@ impl FlagExtra<'_> {
             && value_names.is_empty()
             && env_fallback.is_empty()
             && deprecated_env.is_empty()
+            && choices.is_empty()
+            && accepted_choices.is_empty()
             && choice_aliases.is_empty()
             && choice_details.is_empty()
             && validate.is_none()
@@ -1674,27 +1800,576 @@ impl FlagExtra<'_> {
             && surface.is_none()
             && available_if.is_empty()
             && effect.is_none();
-        if empty { &NO_FLAG_EXTRA } else { extra }
+        if empty { None } else { Some(extra) }
     }
 }
-
-/// The one [`FlagExtra`] every flag without extras points at. A `static` rather than a promoted
-/// constant, so they all share one address instead of each table carrying its own copy.
-pub static NO_FLAG_EXTRA: FlagExtra<'static> = FlagExtra::EMPTY;
 
 impl FlagMeta<'_> {
     /// Metadata for a flag with nothing declared, for struct update syntax.
     pub const EMPTY: FlagMeta<'static> = FlagMeta {
-        complete: None,
-        flag: &Flag::BOOL,
+        help: StrSpan::NONE,
+        long_help: StrSpan::NONE,
+        value_name: StrSpan::NONE,
+        env: StrSpan::NONE,
+        default: StrSpan::NONE,
+        help_heading: StrSpan::NONE,
+        bits: 0,
+        extra: None,
+    };
+}
+
+/// A packed slice of [`FlagMeta`] entries paired with its [`FlagTable`] and string blob.
+#[derive(Debug, Clone, Copy)]
+pub struct FlagMetaTable<'a> {
+    /// Matching parse table, in the exact same entry order.
+    pub flags: &'a FlagTable<'a>,
+    /// `"\0"`-prefixed UTF-8 blob referenced by every [`StrSpan`] in [`Self::metas`].
+    pub strings: &'a str,
+    pub metas: &'a [FlagMeta<'a>],
+}
+
+impl FlagMetaTable<'_> {
+    pub const EMPTY: FlagMetaTable<'static> = FlagMetaTable {
+        flags: &FlagTable::EMPTY,
+        strings: "\0",
+        metas: &[],
+    };
+}
+
+/// Table-aware identity key for a metadata handle (`FlagMetaRef` or `ArgMetaRef`).
+pub(crate) type MetaIdentity = (usize, usize, crate::EntryIdentity);
+
+/// A borrowed handle to one [`FlagMeta`] entry inside a [`FlagMetaTable`].
+#[derive(Clone, Copy)]
+pub struct FlagMetaRef<'a> {
+    pub(crate) table: &'a FlagMetaTable<'a>,
+    pub(crate) index: usize,
+}
+
+impl<'a> FlagMetaRef<'a> {
+    #[inline]
+    pub const fn new(table: &'a FlagMetaTable<'a>, index: usize) -> Self {
+        Self { table, index }
+    }
+
+    #[inline]
+    pub const fn raw(self) -> &'a FlagMeta<'a> {
+        &self.table.metas[self.index]
+    }
+
+    #[inline]
+    pub const fn as_ptr(self) -> *const FlagMeta<'a> {
+        self.raw() as *const FlagMeta<'a>
+    }
+
+    #[inline]
+    pub(crate) fn identity_key(self) -> MetaIdentity {
+        (
+            self.as_ptr() as usize,
+            self.table.strings.as_ptr() as usize,
+            self.flag().identity_key(),
+        )
+    }
+
+    #[inline]
+    pub fn ptr_eq(self, other: Self) -> bool {
+        core::ptr::eq(self.as_ptr(), other.as_ptr())
+            && core::ptr::eq(self.table.strings.as_ptr(), other.table.strings.as_ptr())
+            && self.flag().ptr_eq(other.flag())
+    }
+
+    #[inline]
+    pub const fn flag(self) -> FlagRef<'a> {
+        FlagRef::new(self.table.flags, self.index)
+    }
+
+    #[inline]
+    pub const fn builtin(self) -> bool {
+        (self.raw().bits & FM_BUILTIN) != 0
+    }
+
+    #[inline]
+    pub fn help(self) -> Option<&'a str> {
+        self.raw().help.get(self.table.strings)
+    }
+
+    #[inline]
+    pub fn long_help(self) -> Option<&'a str> {
+        self.raw().long_help.get(self.table.strings)
+    }
+
+    #[inline]
+    pub fn value_name(self) -> Option<&'a str> {
+        self.raw().value_name.get(self.table.strings)
+    }
+
+    #[inline]
+    pub fn env(self) -> Option<&'a str> {
+        self.raw().env.get(self.table.strings)
+    }
+
+    #[inline]
+    pub fn default(self) -> StrList<'a> {
+        self.raw().default.list(self.table.strings)
+    }
+
+    #[inline]
+    pub const fn choices(self) -> &'a [&'a str] {
+        match self.raw().extra {
+            Some(extra) => extra.choices,
+            None => &[],
+        }
+    }
+
+    /// Canonical choices plus aliases accepted by the value type.
+    #[inline]
+    pub const fn accepted_choices(self) -> &'a [&'a str] {
+        match self.raw().extra {
+            Some(extra) => {
+                if extra.accepted_choices.is_empty() {
+                    extra.choices
+                } else {
+                    extra.accepted_choices
+                }
+            }
+            None => &[],
+        }
+    }
+
+    #[inline]
+    pub const fn ignore_case(self) -> bool {
+        (self.raw().bits & FM_IGNORE_CASE) != 0
+    }
+
+    #[inline]
+    pub const fn allow_unknown_choices(self) -> bool {
+        (self.raw().bits & FM_ALLOW_UNKNOWN_CHOICES) != 0
+    }
+
+    #[inline]
+    pub const fn required(self) -> bool {
+        (self.raw().bits & FM_REQUIRED) != 0
+    }
+
+    #[inline]
+    pub const fn value_optional(self) -> bool {
+        (self.raw().bits & FM_VALUE_OPTIONAL) != 0
+    }
+
+    #[inline]
+    pub const fn hide(self) -> bool {
+        (self.raw().bits & FM_HIDE) != 0
+    }
+
+    #[inline]
+    pub const fn hide_default_value(self) -> bool {
+        (self.raw().bits & FM_HIDE_DEFAULT_VALUE) != 0
+    }
+
+    #[inline]
+    pub const fn hide_env(self) -> bool {
+        (self.raw().bits & FM_HIDE_ENV) != 0
+    }
+
+    #[inline]
+    pub const fn hide_possible_values(self) -> bool {
+        (self.raw().bits & FM_HIDE_POSSIBLE_VALUES) != 0
+    }
+
+    #[inline]
+    pub const fn hide_short_help(self) -> bool {
+        (self.raw().bits & FM_HIDE_SHORT_HELP) != 0
+    }
+
+    #[inline]
+    pub const fn hide_long_help(self) -> bool {
+        (self.raw().bits & FM_HIDE_LONG_HELP) != 0
+    }
+
+    #[inline]
+    pub const fn count(self) -> bool {
+        (self.raw().bits & FM_COUNT) != 0
+    }
+
+    #[inline]
+    pub const fn complete(self) -> Option<Completer> {
+        match self.raw().extra {
+            Some(extra) => extra.complete,
+            None => None,
+        }
+    }
+
+    #[inline]
+    pub const fn repeatable(self) -> bool {
+        (self.raw().bits & FM_REPEATABLE) != 0
+    }
+
+    #[inline]
+    pub fn help_heading(self) -> Option<&'a str> {
+        self.raw().help_heading.get(self.table.strings)
+    }
+
+    #[inline]
+    pub const fn display_order(self) -> Option<u32> {
+        match self.raw().extra {
+            Some(extra) => extra.display_order,
+            None => None,
+        }
+    }
+
+    #[inline]
+    pub const fn hidden_shorts(self) -> &'a [u8] {
+        match self.raw().extra {
+            Some(extra) => extra.hidden_shorts,
+            None => &[],
+        }
+    }
+
+    #[inline]
+    pub const fn hidden_longs(self) -> &'a [&'a str] {
+        match self.raw().extra {
+            Some(extra) => extra.hidden_longs,
+            None => &[],
+        }
+    }
+
+    #[inline]
+    pub const fn admonitions(self) -> &'a [AdmonitionMeta<'a>] {
+        match self.raw().extra {
+            Some(extra) => extra.admonitions,
+            None => &[],
+        }
+    }
+
+    #[inline]
+    pub const fn deprecated(self) -> Option<&'a str> {
+        match self.raw().extra {
+            Some(extra) => extra.deprecated,
+            None => None,
+        }
+    }
+
+    #[inline]
+    pub const fn deprecated_warn_at(self) -> Option<&'a str> {
+        match self.raw().extra {
+            Some(extra) => extra.deprecated_warn_at,
+            None => None,
+        }
+    }
+
+    #[inline]
+    pub const fn deprecated_remove_at(self) -> Option<&'a str> {
+        match self.raw().extra {
+            Some(extra) => extra.deprecated_remove_at,
+            None => None,
+        }
+    }
+
+    #[inline]
+    pub const fn value_names(self) -> &'a [&'a str] {
+        match self.raw().extra {
+            Some(extra) => extra.value_names,
+            None => &[],
+        }
+    }
+
+    #[inline]
+    pub const fn env_fallback(self) -> &'a [&'a str] {
+        match self.raw().extra {
+            Some(extra) => extra.env_fallback,
+            None => &[],
+        }
+    }
+
+    #[inline]
+    pub const fn deprecated_env(self) -> &'a [&'a str] {
+        match self.raw().extra {
+            Some(extra) => extra.deprecated_env,
+            None => &[],
+        }
+    }
+
+    #[inline]
+    pub const fn choice_aliases(self) -> &'a [(&'a str, &'a str)] {
+        match self.raw().extra {
+            Some(extra) => extra.choice_aliases,
+            None => &[],
+        }
+    }
+
+    #[inline]
+    pub const fn choice_details(self) -> &'a [ChoiceMeta<'a>] {
+        match self.raw().extra {
+            Some(extra) => extra.choice_details,
+            None => &[],
+        }
+    }
+
+    #[inline]
+    pub const fn validate(self) -> Option<&'a str> {
+        match self.raw().extra {
+            Some(extra) => extra.validate,
+            None => None,
+        }
+    }
+
+    #[inline]
+    pub const fn validate_error(self) -> Option<&'a str> {
+        match self.raw().extra {
+            Some(extra) => extra.validate_error,
+            None => None,
+        }
+    }
+
+    #[inline]
+    pub const fn hide_env_values(self) -> bool {
+        match self.raw().extra {
+            Some(extra) => extra.hide_env_values,
+            None => false,
+        }
+    }
+
+    #[inline]
+    pub const fn complete_type(self) -> Option<&'a str> {
+        match self.raw().extra {
+            Some(extra) => extra.complete_type,
+            None => None,
+        }
+    }
+
+    #[inline]
+    pub const fn var_min(self) -> Option<u32> {
+        match self.raw().extra {
+            Some(extra) => extra.var_min,
+            None => None,
+        }
+    }
+
+    #[inline]
+    pub const fn var_max(self) -> Option<u32> {
+        match self.raw().extra {
+            Some(extra) => extra.var_max,
+            None => None,
+        }
+    }
+
+    #[inline]
+    pub const fn value_var_min(self) -> Option<u32> {
+        match self.raw().extra {
+            Some(extra) => extra.value_var_min,
+            None => None,
+        }
+    }
+
+    #[inline]
+    pub const fn value_var_max(self) -> Option<u32> {
+        match self.raw().extra {
+            Some(extra) => extra.value_var_max,
+            None => None,
+        }
+    }
+
+    #[inline]
+    pub const fn overrides(self) -> &'a [&'a str] {
+        match self.raw().extra {
+            Some(extra) => extra.overrides,
+            None => &[],
+        }
+    }
+
+    #[inline]
+    pub const fn conflicts(self) -> &'a [&'a str] {
+        match self.raw().extra {
+            Some(extra) => extra.conflicts,
+            None => &[],
+        }
+    }
+
+    #[inline]
+    pub const fn delimiter(self) -> Option<char> {
+        match self.raw().extra {
+            Some(extra) => extra.delimiter,
+            None => None,
+        }
+    }
+
+    #[inline]
+    pub const fn exclusive(self) -> bool {
+        match self.raw().extra {
+            Some(extra) => extra.exclusive,
+            None => false,
+        }
+    }
+
+    #[inline]
+    pub const fn requires(self) -> &'a [&'a str] {
+        match self.raw().extra {
+            Some(extra) => extra.requires,
+            None => &[],
+        }
+    }
+
+    #[inline]
+    pub const fn requires_if(self) -> &'a [RequiresIf<'a>] {
+        match self.raw().extra {
+            Some(extra) => extra.requires_if,
+            None => &[],
+        }
+    }
+
+    #[inline]
+    pub const fn default_if(self) -> &'a [DefaultIf<'a>] {
+        match self.raw().extra {
+            Some(extra) => extra.default_if,
+            None => &[],
+        }
+    }
+
+    #[inline]
+    pub const fn required_if(self) -> &'a [&'a str] {
+        match self.raw().extra {
+            Some(extra) => extra.required_if,
+            None => &[],
+        }
+    }
+
+    #[inline]
+    pub const fn required_if_eq(self) -> &'a [RequiredIfEq<'a>] {
+        match self.raw().extra {
+            Some(extra) => extra.required_if_eq,
+            None => &[],
+        }
+    }
+
+    #[inline]
+    pub const fn required_if_eq_all(self) -> &'a [RequiredIfEq<'a>] {
+        match self.raw().extra {
+            Some(extra) => extra.required_if_eq_all,
+            None => &[],
+        }
+    }
+
+    #[inline]
+    pub const fn required_unless(self) -> &'a [&'a str] {
+        match self.raw().extra {
+            Some(extra) => extra.required_unless,
+            None => &[],
+        }
+    }
+
+    #[inline]
+    pub const fn required_unless_all(self) -> &'a [&'a str] {
+        match self.raw().extra {
+            Some(extra) => extra.required_unless_all,
+            None => &[],
+        }
+    }
+
+    #[inline]
+    pub const fn surface(self) -> Option<&'a str> {
+        match self.raw().extra {
+            Some(extra) => extra.surface,
+            None => None,
+        }
+    }
+
+    #[inline]
+    pub const fn available_if(self) -> &'a [&'a str] {
+        match self.raw().extra {
+            Some(extra) => extra.available_if,
+            None => &[],
+        }
+    }
+
+    #[inline]
+    pub const fn effect(self) -> Option<Effect> {
+        match self.raw().extra {
+            Some(extra) => extra.effect,
+            None => None,
+        }
+    }
+}
+
+impl ::core::fmt::Debug for FlagMetaRef<'_> {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("FlagMetaRef")
+            .field("flag", &self.flag())
+            .field("help", &self.help())
+            .finish()
+    }
+}
+
+/// Iterator over [`FlagMetaRef`] entries across chunked [`FlagMetaTable`] slices.
+#[derive(Clone, Copy, Debug)]
+pub struct FlagMetaIter<'a> {
+    tables: &'a [&'a FlagMetaTable<'a>],
+    table_idx: usize,
+    meta_idx: usize,
+}
+
+impl<'a> FlagMetaIter<'a> {
+    #[inline]
+    pub(crate) fn new(tables: &'a [&'a FlagMetaTable<'a>]) -> Self {
+        Self {
+            tables,
+            table_idx: 0,
+            meta_idx: 0,
+        }
+    }
+}
+
+impl<'a> Iterator for FlagMetaIter<'a> {
+    type Item = FlagMetaRef<'a>;
+
+    #[inline]
+    fn next(&mut self) -> Option<FlagMetaRef<'a>> {
+        while self.table_idx < self.tables.len() {
+            let table = self.tables[self.table_idx];
+            if self.meta_idx < table.metas.len() {
+                let idx = self.meta_idx;
+                self.meta_idx += 1;
+                return Some(FlagMetaRef::new(table, idx));
+            }
+            self.table_idx += 1;
+            self.meta_idx = 0;
+        }
+        None
+    }
+}
+
+/// Hand-authored flag metadata packed into a [`FlagMetaTable`] at compile time by [`flag_meta_table!`].
+#[derive(Debug, Clone, Copy)]
+pub struct FlagMetaDef {
+    pub builtin: bool,
+    pub help: Option<&'static str>,
+    pub long_help: Option<&'static str>,
+    pub value_name: Option<&'static str>,
+    pub env: Option<&'static str>,
+    pub default: &'static [&'static str],
+    pub ignore_case: bool,
+    pub allow_unknown_choices: bool,
+    pub required: bool,
+    pub value_optional: bool,
+    pub hide: bool,
+    pub hide_default_value: bool,
+    pub hide_env: bool,
+    pub hide_possible_values: bool,
+    pub hide_short_help: bool,
+    pub hide_long_help: bool,
+    pub count: bool,
+    pub repeatable: bool,
+    pub help_heading: Option<&'static str>,
+    pub extra: Option<&'static FlagExtra<'static>>,
+}
+
+impl FlagMetaDef {
+    pub const EMPTY: Self = Self {
         builtin: false,
         help: None,
         long_help: None,
         value_name: None,
         env: None,
         default: &[],
-        accepted_choices: &[],
-        choices: &[],
         ignore_case: false,
         allow_unknown_choices: false,
         required: false,
@@ -1708,311 +2383,170 @@ impl FlagMeta<'_> {
         count: false,
         repeatable: false,
         help_heading: None,
-        extra: &NO_FLAG_EXTRA,
+        extra: None,
     };
 }
 
-/// Read access to every field, wherever it is stored.
-///
-/// Prefer these to the fields: a field can move between this struct and its cold `extra`
-/// half as tables are tuned for size, as 6.11.1 moved thirty-odd of them, and a getter keeps
-/// its name and type when that happens.
-impl<'a> FlagMeta<'a> {
-    pub const fn flag(&self) -> &'a Flag<'a> {
-        self.flag
+#[doc(hidden)]
+pub const fn __flag_meta_strings_len(defs: &[FlagMetaDef]) -> usize {
+    let mut len = 1; // leading "\0" sentinel
+    let mut i = 0;
+    while i < defs.len() {
+        let d = &defs[i];
+        if let Some(s) = d.help {
+            len += s.len();
+        }
+        if let Some(s) = d.long_help {
+            len += s.len();
+        }
+        if let Some(s) = d.value_name {
+            len += s.len();
+        }
+        if let Some(s) = d.env {
+            len += s.len();
+        }
+        len += crate::strtab::__const_list_len(d.default);
+        if let Some(s) = d.help_heading {
+            len += s.len();
+        }
+        i += 1;
     }
+    len
+}
 
-    /// A parser-supplied public entry point materialized in an exported spec.
-    ///
-    /// It belongs in flag listings and completions, but not in the command synopsis where the
-    /// runtime's implicit help and version flags have never appeared.
-    pub const fn builtin(&self) -> bool {
-        self.builtin
+#[doc(hidden)]
+pub const fn __pack_flag_metas<const N: usize, const S: usize>(
+    defs: &[FlagMetaDef; N],
+) -> ([u8; S], [FlagMeta<'static>; N]) {
+    let mut buf = [0u8; S];
+    let mut pos = 1usize; // byte 0 is '\0' sentinel
+    let mut metas = [FlagMeta::EMPTY; N];
+    let mut i = 0;
+    while i < N {
+        let d = &defs[i];
+        let help = match d.help {
+            Some(s) => {
+                let start = pos;
+                pos = crate::strtab::__const_copy_bytes(&mut buf, pos, s.as_bytes());
+                StrSpan::from_usize(start, s.len())
+            }
+            None => StrSpan::NONE,
+        };
+        let long_help = match d.long_help {
+            Some(s) => {
+                let start = pos;
+                pos = crate::strtab::__const_copy_bytes(&mut buf, pos, s.as_bytes());
+                StrSpan::from_usize(start, s.len())
+            }
+            None => StrSpan::NONE,
+        };
+        let value_name = match d.value_name {
+            Some(s) => {
+                let start = pos;
+                pos = crate::strtab::__const_copy_bytes(&mut buf, pos, s.as_bytes());
+                StrSpan::from_usize(start, s.len())
+            }
+            None => StrSpan::NONE,
+        };
+        let env = match d.env {
+            Some(s) => {
+                let start = pos;
+                pos = crate::strtab::__const_copy_bytes(&mut buf, pos, s.as_bytes());
+                StrSpan::from_usize(start, s.len())
+            }
+            None => StrSpan::NONE,
+        };
+        let default = if d.default.is_empty() {
+            StrSpan::NONE
+        } else {
+            let (span, next_pos) = crate::strtab::__const_copy_list(&mut buf, pos, d.default);
+            pos = next_pos;
+            span
+        };
+        let help_heading = match d.help_heading {
+            Some(s) => {
+                let start = pos;
+                pos = crate::strtab::__const_copy_bytes(&mut buf, pos, s.as_bytes());
+                StrSpan::from_usize(start, s.len())
+            }
+            None => StrSpan::NONE,
+        };
+        let mut bits = 0u16;
+        if d.builtin {
+            bits |= FM_BUILTIN;
+        }
+        if d.ignore_case {
+            bits |= FM_IGNORE_CASE;
+        }
+        if d.allow_unknown_choices {
+            bits |= FM_ALLOW_UNKNOWN_CHOICES;
+        }
+        if d.required {
+            bits |= FM_REQUIRED;
+        }
+        if d.value_optional {
+            bits |= FM_VALUE_OPTIONAL;
+        }
+        if d.hide {
+            bits |= FM_HIDE;
+        }
+        if d.hide_default_value {
+            bits |= FM_HIDE_DEFAULT_VALUE;
+        }
+        if d.hide_env {
+            bits |= FM_HIDE_ENV;
+        }
+        if d.hide_possible_values {
+            bits |= FM_HIDE_POSSIBLE_VALUES;
+        }
+        if d.hide_short_help {
+            bits |= FM_HIDE_SHORT_HELP;
+        }
+        if d.hide_long_help {
+            bits |= FM_HIDE_LONG_HELP;
+        }
+        if d.count {
+            bits |= FM_COUNT;
+        }
+        if d.repeatable {
+            bits |= FM_REPEATABLE;
+        }
+        metas[i] = FlagMeta {
+            help,
+            long_help,
+            value_name,
+            env,
+            default,
+            help_heading,
+            bits,
+            extra: d.extra,
+        };
+        i += 1;
     }
+    (buf, metas)
+}
 
-    /// Short help, shown by `-h`.
-    pub const fn help(&self) -> Option<&'a str> {
-        self.help
-    }
-
-    /// Long help, shown by `--help`.
-    pub const fn long_help(&self) -> Option<&'a str> {
-        self.long_help
-    }
-
-    /// The placeholder for the flag's value, such as `n` in `--jobs <n>`.
-    pub const fn value_name(&self) -> Option<&'a str> {
-        self.value_name
-    }
-
-    pub const fn env(&self) -> Option<&'a str> {
-        self.env
-    }
-
-    pub const fn default(&self) -> &'a [&'a str] {
-        self.default
-    }
-
-    /// Canonical choices plus aliases accepted by the value type.
-    pub const fn accepted_choices(&self) -> &'a [&'a str] {
-        self.accepted_choices
-    }
-
-    pub const fn choices(&self) -> &'a [&'a str] {
-        self.choices
-    }
-
-    pub const fn ignore_case(&self) -> bool {
-        self.ignore_case
-    }
-
-    /// Accept values outside `choices` while retaining the list for help and completion.
-    pub const fn allow_unknown_choices(&self) -> bool {
-        self.allow_unknown_choices
-    }
-
-    pub const fn required(&self) -> bool {
-        self.required
-    }
-
-    /// Whether the flag's value may be left off, as in `--bump` or `--bump 5`.
-    ///
-    /// Help only, and deliberately: usage-lib's parser refuses a bare `--bump` exactly as it
-    /// refuses a bare `--port`, so this changes no binding — it changes the brackets, `[BUMP]`
-    /// rather than `<BUMP>`, which is what a spec's `arg "[BUMP]" required=#false` says. In
-    /// [`FlagMeta`] and not in [`Flag`] for that reason: a parse never reads it.
-    pub const fn value_optional(&self) -> bool {
-        self.value_optional
-    }
-
-    pub const fn hide(&self) -> bool {
-        self.hide
-    }
-
-    pub const fn hide_default_value(&self) -> bool {
-        self.hide_default_value
-    }
-
-    pub const fn hide_env(&self) -> bool {
-        self.hide_env
-    }
-
-    pub const fn hide_possible_values(&self) -> bool {
-        self.hide_possible_values
-    }
-
-    pub const fn hide_short_help(&self) -> bool {
-        self.hide_short_help
-    }
-
-    pub const fn hide_long_help(&self) -> bool {
-        self.hide_long_help
-    }
-
-    /// Whether repetition is counted rather than collected, as in `-vvv`.
-    pub const fn count(&self) -> bool {
-        self.count
-    }
-
-    /// What answers for this flag's value when a shell asks.
-    ///
-    /// The Rust counterpart of a spec's `run=`: it is written into the emitted KDL as a command
-    /// that asks *this binary*, so a spec stays complete for every other consumer while the
-    /// binary answers itself.
-    pub const fn complete(&self) -> Option<Completer> {
-        self.complete
-    }
-
-    /// Whether the flag may be given more than once. Distinct from
-    /// [`Flag::variadic`], which is one occurrence taking several values.
-    pub const fn repeatable(&self) -> bool {
-        self.repeatable
-    }
-
-    /// Heading to list this flag under in help output. Presentational: it groups
-    /// a long flag list into sections and changes nothing about parsing.
-    pub const fn help_heading(&self) -> Option<&'a str> {
-        self.help_heading
-    }
-
-    /// Explicit placement within its help section.
-    pub const fn display_order(&self) -> Option<u32> {
-        self.extra.display_order
-    }
-
-    /// Short forms accepted by the parser but omitted from help and completion.
-    pub const fn hidden_shorts(&self) -> &'a [u8] {
-        self.extra.hidden_shorts
-    }
-
-    /// Long forms accepted by the parser but omitted from help and completion.
-    pub const fn hidden_longs(&self) -> &'a [&'a str] {
-        self.extra.hidden_longs
-    }
-
-    /// Notes and warnings shown after the extended help text.
-    pub const fn admonitions(&self) -> &'a [AdmonitionMeta<'a>] {
-        self.extra.admonitions
-    }
-
-    /// Why this flag is deprecated, plus optional release milestones.
-    pub const fn deprecated(&self) -> Option<&'a str> {
-        self.extra.deprecated
-    }
-
-    pub const fn deprecated_warn_at(&self) -> Option<&'a str> {
-        self.extra.deprecated_warn_at
-    }
-
-    pub const fn deprecated_remove_at(&self) -> Option<&'a str> {
-        self.extra.deprecated_remove_at
-    }
-
-    /// Ordered placeholders for one fixed-arity occurrence.
-    pub const fn value_names(&self) -> &'a [&'a str] {
-        self.extra.value_names
-    }
-
-    pub const fn env_fallback(&self) -> &'a [&'a str] {
-        self.extra.env_fallback
-    }
-
-    pub const fn deprecated_env(&self) -> &'a [&'a str] {
-        self.extra.deprecated_env
-    }
-
-    /// Canonical-to-alias pairs used when emitting a lossless spec.
-    pub const fn choice_aliases(&self) -> &'a [(&'a str, &'a str)] {
-        self.extra.choice_aliases
-    }
-
-    /// Per-canonical presentation metadata used when emitting a lossless spec.
-    pub const fn choice_details(&self) -> &'a [ChoiceMeta<'a>] {
-        self.extra.choice_details
-    }
-
-    /// Portable expr expression evaluated for each raw value.
-    pub const fn validate(&self) -> Option<&'a str> {
-        self.extra.validate
-    }
-
-    /// Message reported when validation returns false.
-    pub const fn validate_error(&self) -> Option<&'a str> {
-        self.extra.validate_error
-    }
-
-    pub const fn hide_env_values(&self) -> bool {
-        self.extra.hide_env_values
-    }
-
-    /// A built-in completion class such as `path` or `dir`.
-    pub const fn complete_type(&self) -> Option<&'a str> {
-        self.extra.complete_type
-    }
-
-    pub const fn var_min(&self) -> Option<u32> {
-        self.extra.var_min
-    }
-
-    pub const fn var_max(&self) -> Option<u32> {
-        self.extra.var_max
-    }
-
-    /// Bounds on values consumed by one occurrence, distinct from the
-    /// flag-level occurrence bounds above.
-    pub const fn value_var_min(&self) -> Option<u32> {
-        self.extra.value_var_min
-    }
-
-    pub const fn value_var_max(&self) -> Option<u32> {
-        self.extra.value_var_max
-    }
-
-    /// Flags this one displaces when both are given.
-    pub const fn overrides(&self) -> &'a [&'a str] {
-        self.extra.overrides
-    }
-
-    /// Flags that cannot be given alongside this one.
-    ///
-    /// Where [`overrides`](Self::overrides) resolves a collision by letting the last
-    /// flag win, this reports it: the combination has no meaning, so honouring one
-    /// side silently would hide a mistake.
-    pub const fn conflicts(&self) -> &'a [&'a str] {
-        self.extra.conflicts
-    }
-
-    /// The character one word is split on to make several values, as clap's
-    /// `value_delimiter` does. Only ever set where several values can land.
-    pub const fn delimiter(&self) -> Option<char> {
-        self.extra.delimiter
-    }
-
-    /// Whether this flag must be given on its own.
-    ///
-    /// The whole-command form of [`conflicts`](Self::conflicts): everything the command
-    /// declares counts, positionals included.
-    pub const fn exclusive(&self) -> bool {
-        self.extra.exclusive
-    }
-
-    /// Flags that must also be given when this one is.
-    ///
-    /// The positive form of [`conflicts`](Self::conflicts), and the mirror image of
-    /// [`required_if`](Self::required_if): the same rule written on the flag that
-    /// imposes it rather than on the flag it lands on.
-    pub const fn requires(&self) -> &'a [&'a str] {
-        self.extra.requires
-    }
-
-    /// Value-triggered requirements declared by this flag.
-    pub const fn requires_if(&self) -> &'a [RequiresIf<'a>] {
-        self.extra.requires_if
-    }
-
-    /// Defaults that apply when another flag is given.
-    pub const fn default_if(&self) -> &'a [DefaultIf<'a>] {
-        self.extra.default_if
-    }
-
-    /// Flags that make this one necessary.
-    pub const fn required_if(&self) -> &'a [&'a str] {
-        self.extra.required_if
-    }
-
-    /// Selector/value conditions, any one of which makes this required.
-    pub const fn required_if_eq(&self) -> &'a [RequiredIfEq<'a>] {
-        self.extra.required_if_eq
-    }
-
-    /// Selector/value conditions which must all match to make this required.
-    pub const fn required_if_eq_all(&self) -> &'a [RequiredIfEq<'a>] {
-        self.extra.required_if_eq_all
-    }
-
-    /// Flags that make this one unnecessary.
-    pub const fn required_unless(&self) -> &'a [&'a str] {
-        self.extra.required_unless
-    }
-
-    /// All selectors must be present to make this unnecessary.
-    pub const fn required_unless_all(&self) -> &'a [&'a str] {
-        self.extra.required_unless_all
-    }
-
-    /// Named audience or compatibility surface this flag belongs to.
-    pub const fn surface(&self) -> Option<&'a str> {
-        self.extra.surface
-    }
-
-    /// Descriptive availability conditions; they do not affect parsing.
-    pub const fn available_if(&self) -> &'a [&'a str] {
-        self.extra.available_if
-    }
-
-    pub const fn effect(&self) -> Option<Effect> {
-        self.extra.effect
-    }
+/// Pack hand-authored [`FlagMetaDef`] entries into a static [`FlagMetaTable`] at compile time.
+#[macro_export]
+macro_rules! flag_meta_table {
+    ($flag_table:expr, [ $($def:expr),* $(,)? ]) => {{
+        const __DEFS: &[$crate::spec::FlagMetaDef] = &[ $($def),* ];
+        const __COUNT: usize = __DEFS.len();
+        const __STR_LEN: usize = $crate::spec::__flag_meta_strings_len(__DEFS);
+        const __DEFS_ARR: [$crate::spec::FlagMetaDef; __COUNT] = [ $($def),* ];
+        const __PACKED: ([u8; __STR_LEN], [$crate::spec::FlagMeta<'static>; __COUNT]) =
+            $crate::spec::__pack_flag_metas::<__COUNT, __STR_LEN>(&__DEFS_ARR);
+        static __STR_BYTES: [u8; __STR_LEN] = __PACKED.0;
+        static __METAS: [$crate::spec::FlagMeta<'static>; __COUNT] = __PACKED.1;
+        $crate::spec::FlagMetaTable {
+            flags: $flag_table,
+            strings: match ::core::str::from_utf8(&__STR_BYTES) {
+                Ok(s) => s,
+                Err(_) => panic!("flag_meta_table! string table must be valid UTF-8"),
+            },
+            metas: &__METAS,
+        }
+    }};
 }
 
 /// A flag required when the declaring flag is explicitly given `value`.
@@ -2040,147 +2574,107 @@ pub struct DefaultIf<'a> {
     pub value: &'a str,
 }
 
+/// Bit flags for [`ArgMeta::bits`].
+pub const AM_REQUIRED: u16 = 1 << 0;
+pub const AM_HIDE: u16 = 1 << 1;
+pub const AM_HIDE_DEFAULT_VALUE: u16 = 1 << 2;
+pub const AM_HIDE_ENV: u16 = 1 << 3;
+pub const AM_HIDE_POSSIBLE_VALUES: u16 = 1 << 4;
+pub const AM_HIDE_SHORT_HELP: u16 = 1 << 5;
+pub const AM_HIDE_LONG_HELP: u16 = 1 << 6;
+pub const AM_IGNORE_CASE: u16 = 1 << 7;
+pub const AM_ALLOW_UNKNOWN_CHOICES: u16 = 1 << 8;
+
 /// What a positional argument knows about itself beyond how it parses.
 ///
-/// Read it through the accessor methods. The fields are `pub` only because derived code builds
-/// this struct with a literal in the adopter's crate; they are hidden from the docs because how
-/// they are laid out is not part of the API.
+/// String fields are stored as 6-byte [`StrSpan`] offsets into the enclosing
+/// [`ArgMetaTable::strings`] blob, and booleans are packed into [`ArgMeta::bits`].
+/// Read entries through [`ArgMetaRef`].
 #[derive(Debug, Clone, Copy)]
 pub struct ArgMeta<'a> {
     #[doc(hidden)]
-    pub arg: &'a Arg<'a>,
-    /// Explicit placement within its help section.
+    pub help: StrSpan,
     #[doc(hidden)]
-    pub display_order: Option<u32>,
-    /// Ordered placeholders for a fixed-arity positional.
+    pub long_help: StrSpan,
     #[doc(hidden)]
-    pub value_names: &'a [&'a str],
+    pub env: StrSpan,
+    /// `\0`-delimited default values.
     #[doc(hidden)]
-    pub help: Option<&'a str>,
-    #[doc(hidden)]
-    pub long_help: Option<&'a str>,
-    /// Notes and warnings shown after the extended help text.
-    #[doc(hidden)]
-    pub admonitions: &'a [AdmonitionMeta<'a>],
-    #[doc(hidden)]
-    pub env: Option<&'a str>,
-    #[doc(hidden)]
-    pub env_fallback: &'a [&'a str],
-    #[doc(hidden)]
-    pub deprecated_env: &'a [&'a str],
-    #[doc(hidden)]
-    pub default: &'a [&'a str],
-    /// Canonical choices plus aliases accepted by the value type.
-    #[doc(hidden)]
-    pub accepted_choices: &'a [&'a str],
-    #[doc(hidden)]
-    pub choices: &'a [&'a str],
-    /// Canonical-to-alias pairs used when emitting a lossless spec.
-    #[doc(hidden)]
-    pub choice_aliases: &'a [(&'a str, &'a str)],
-    /// Per-canonical presentation metadata used when emitting a lossless spec.
-    #[doc(hidden)]
-    pub choice_details: &'a [ChoiceMeta<'a>],
-    #[doc(hidden)]
-    pub ignore_case: bool,
-    /// Accept values outside `choices` while retaining the list for help and completion.
-    #[doc(hidden)]
-    pub allow_unknown_choices: bool,
-    /// Portable expr expression evaluated for each raw value.
-    #[doc(hidden)]
-    pub validate: Option<&'a str>,
-    /// Message reported when validation returns false.
-    #[doc(hidden)]
-    pub validate_error: Option<&'a str>,
-    /// Whether the argument must be filled. The parser does not enforce this —
-    /// it is checked once the last token has been read — but the spec has to say
-    /// it, and help output has to show it.
-    #[doc(hidden)]
-    pub required: bool,
-    #[doc(hidden)]
-    pub hide: bool,
-    #[doc(hidden)]
-    pub hide_default_value: bool,
-    #[doc(hidden)]
-    pub hide_env: bool,
-    #[doc(hidden)]
-    pub hide_env_values: bool,
-    #[doc(hidden)]
-    pub hide_possible_values: bool,
-    #[doc(hidden)]
-    pub hide_short_help: bool,
-    #[doc(hidden)]
-    pub hide_long_help: bool,
-    /// Entries that cannot be given alongside this positional.
-    #[doc(hidden)]
-    pub conflicts: &'a [&'a str],
-    #[doc(hidden)]
-    pub requires: &'a [&'a str],
-    #[doc(hidden)]
-    pub required_if: &'a [&'a str],
-    #[doc(hidden)]
-    pub required_if_eq: &'a [RequiredIfEq<'a>],
-    #[doc(hidden)]
-    pub required_if_eq_all: &'a [RequiredIfEq<'a>],
-    #[doc(hidden)]
-    pub required_unless: &'a [&'a str],
-    #[doc(hidden)]
-    pub required_unless_all: &'a [&'a str],
-    #[doc(hidden)]
-    pub var_min: Option<u32>,
-    #[doc(hidden)]
-    pub var_max: Option<u32>,
-    /// The character one word is split on to make several positional values.
-    #[doc(hidden)]
-    pub delimiter: Option<char>,
+    pub default: StrSpan,
     /// Heading to list this argument under in help output.
     #[doc(hidden)]
-    pub help_heading: Option<&'a str>,
-    /// Named audience or compatibility surface this argument belongs to.
+    pub help_heading: StrSpan,
+    /// Packed boolean properties (`AM_*`).
     #[doc(hidden)]
+    pub bits: u16,
+    /// Rarely declared metadata behind an optional pointer. `None` for arguments that declare
+    /// none of it, avoiding a pointer relocation per argument.
+    #[doc(hidden)]
+    pub extra: Option<&'a ArgExtra<'a>>,
+}
+
+/// The rarely declared part of an [`ArgMeta`], behind an optional pointer.
+#[derive(Debug, Clone, Copy)]
+pub struct ArgExtra<'a> {
+    /// Explicit placement within its help section.
+    pub display_order: Option<u32>,
+    /// Ordered placeholders for a fixed-arity positional.
+    pub value_names: &'a [&'a str],
+    /// Notes and warnings shown after the extended help text.
+    pub admonitions: &'a [AdmonitionMeta<'a>],
+    pub env_fallback: &'a [&'a str],
+    pub deprecated_env: &'a [&'a str],
+    pub choices: &'a [&'a str],
+    /// Canonical choices plus aliases accepted by the value type.
+    ///
+    /// When empty, [`ArgMetaRef::accepted_choices`] falls back to [`Self::choices`].
+    pub accepted_choices: &'a [&'a str],
+    /// Canonical-to-alias pairs used when emitting a lossless spec.
+    pub choice_aliases: &'a [(&'a str, &'a str)],
+    /// Per-canonical presentation metadata used when emitting a lossless spec.
+    pub choice_details: &'a [ChoiceMeta<'a>],
+    /// Portable expr expression evaluated for each raw value.
+    pub validate: Option<&'a str>,
+    /// Message reported when validation returns false.
+    pub validate_error: Option<&'a str>,
+    pub hide_env_values: bool,
+    /// Entries that cannot be given alongside this positional.
+    pub conflicts: &'a [&'a str],
+    pub requires: &'a [&'a str],
+    pub required_if: &'a [&'a str],
+    pub required_if_eq: &'a [RequiredIfEq<'a>],
+    pub required_if_eq_all: &'a [RequiredIfEq<'a>],
+    pub required_unless: &'a [&'a str],
+    pub required_unless_all: &'a [&'a str],
+    pub var_min: Option<u32>,
+    pub var_max: Option<u32>,
+    /// The character one word is split on to make several positional values.
+    pub delimiter: Option<char>,
+    /// Named audience or compatibility surface this argument belongs to.
     pub surface: Option<&'a str>,
     /// Descriptive availability conditions; they do not affect parsing.
-    #[doc(hidden)]
     pub available_if: &'a [&'a str],
-    /// What answers for this argument when a shell asks. See [`FlagMeta::complete`].
-    #[doc(hidden)]
+    /// What answers for this argument when a shell asks.
     pub complete: Option<Completer>,
     /// A built-in completion class such as `path` or `dir`.
-    #[doc(hidden)]
     pub complete_type: Option<&'a str>,
 }
 
-impl ArgMeta<'_> {
-    /// Metadata for an argument with nothing declared, for struct update syntax.
-    pub const EMPTY: ArgMeta<'static> = ArgMeta {
-        complete: None,
-        complete_type: None,
-        arg: &Arg::REQUIRED,
+impl ArgExtra<'_> {
+    /// Nothing declared, for struct update syntax.
+    pub const EMPTY: ArgExtra<'static> = ArgExtra {
         display_order: None,
         value_names: &[],
-        help: None,
-        long_help: None,
         admonitions: &[],
-        env: None,
         env_fallback: &[],
         deprecated_env: &[],
-        default: &[],
-        accepted_choices: &[],
         choices: &[],
+        accepted_choices: &[],
         choice_aliases: &[],
         choice_details: &[],
-        ignore_case: false,
-        allow_unknown_choices: false,
         validate: None,
         validate_error: None,
-        required: true,
-        hide: false,
-        hide_default_value: false,
-        hide_env: false,
         hide_env_values: false,
-        hide_possible_values: false,
-        hide_short_help: false,
-        hide_long_help: false,
         conflicts: &[],
         requires: &[],
         required_if: &[],
@@ -2191,200 +2685,657 @@ impl ArgMeta<'_> {
         var_min: None,
         var_max: None,
         delimiter: None,
-        help_heading: None,
         surface: None,
         available_if: &[],
+        complete: None,
+        complete_type: None,
+    };
+
+    /// `Some(extra)`, or `None` when it declares nothing.
+    #[doc(hidden)]
+    pub const fn shared(extra: &'static ArgExtra<'static>) -> Option<&'static ArgExtra<'static>> {
+        let ArgExtra {
+            display_order,
+            value_names,
+            admonitions,
+            env_fallback,
+            deprecated_env,
+            choices,
+            accepted_choices,
+            choice_aliases,
+            choice_details,
+            validate,
+            validate_error,
+            hide_env_values,
+            conflicts,
+            requires,
+            required_if,
+            required_if_eq,
+            required_if_eq_all,
+            required_unless,
+            required_unless_all,
+            var_min,
+            var_max,
+            delimiter,
+            surface,
+            available_if,
+            complete,
+            complete_type,
+        } = *extra;
+        let empty = display_order.is_none()
+            && value_names.is_empty()
+            && admonitions.is_empty()
+            && env_fallback.is_empty()
+            && deprecated_env.is_empty()
+            && choices.is_empty()
+            && accepted_choices.is_empty()
+            && choice_aliases.is_empty()
+            && choice_details.is_empty()
+            && validate.is_none()
+            && validate_error.is_none()
+            && !hide_env_values
+            && conflicts.is_empty()
+            && requires.is_empty()
+            && required_if.is_empty()
+            && required_if_eq.is_empty()
+            && required_if_eq_all.is_empty()
+            && required_unless.is_empty()
+            && required_unless_all.is_empty()
+            && var_min.is_none()
+            && var_max.is_none()
+            && delimiter.is_none()
+            && surface.is_none()
+            && available_if.is_empty()
+            && complete.is_none()
+            && complete_type.is_none();
+        if empty { None } else { Some(extra) }
+    }
+}
+
+impl ArgMeta<'_> {
+    /// Metadata for an argument with nothing declared, for struct update syntax.
+    pub const EMPTY: ArgMeta<'static> = ArgMeta {
+        help: StrSpan::NONE,
+        long_help: StrSpan::NONE,
+        env: StrSpan::NONE,
+        default: StrSpan::NONE,
+        help_heading: StrSpan::NONE,
+        bits: AM_REQUIRED,
+        extra: None,
     };
 }
 
-/// Read access to every field, wherever it is stored.
-///
-/// Prefer these to the fields: the fields are laid out for table size and may move behind
-/// a cold `extra` half the way [`FlagMeta`]'s did in 6.11.1, and a getter keeps its name and
-/// type when that happens.
-impl<'a> ArgMeta<'a> {
-    pub const fn arg(&self) -> &'a Arg<'a> {
-        self.arg
+/// A packed slice of [`ArgMeta`] entries paired with its [`ArgTable`] and string blob.
+#[derive(Debug, Clone, Copy)]
+pub struct ArgMetaTable<'a> {
+    /// Matching parse table, in the exact same entry order.
+    pub args: &'a ArgTable<'a>,
+    /// `"\0"`-prefixed UTF-8 blob referenced by every [`StrSpan`] in [`Self::metas`].
+    pub strings: &'a str,
+    pub metas: &'a [ArgMeta<'a>],
+}
+
+impl ArgMetaTable<'_> {
+    pub const EMPTY: ArgMetaTable<'static> = ArgMetaTable {
+        args: &ArgTable::EMPTY,
+        strings: "\0",
+        metas: &[],
+    };
+}
+
+/// A borrowed handle to one [`ArgMeta`] entry inside an [`ArgMetaTable`].
+#[derive(Clone, Copy)]
+pub struct ArgMetaRef<'a> {
+    pub(crate) table: &'a ArgMetaTable<'a>,
+    pub(crate) index: usize,
+}
+
+impl<'a> ArgMetaRef<'a> {
+    #[inline]
+    pub const fn new(table: &'a ArgMetaTable<'a>, index: usize) -> Self {
+        Self { table, index }
     }
 
-    /// Explicit placement within its help section.
-    pub const fn display_order(&self) -> Option<u32> {
-        self.display_order
+    #[inline]
+    pub const fn raw(self) -> &'a ArgMeta<'a> {
+        &self.table.metas[self.index]
     }
 
-    /// Ordered placeholders for a fixed-arity positional.
-    pub const fn value_names(&self) -> &'a [&'a str] {
-        self.value_names
+    #[inline]
+    pub const fn as_ptr(self) -> *const ArgMeta<'a> {
+        self.raw() as *const ArgMeta<'a>
     }
 
-    pub const fn help(&self) -> Option<&'a str> {
-        self.help
+    #[inline]
+    pub(crate) fn identity_key(self) -> MetaIdentity {
+        (
+            self.as_ptr() as usize,
+            self.table.strings.as_ptr() as usize,
+            self.arg().identity_key(),
+        )
     }
 
-    pub const fn long_help(&self) -> Option<&'a str> {
-        self.long_help
+    #[inline]
+    pub fn ptr_eq(self, other: Self) -> bool {
+        core::ptr::eq(self.as_ptr(), other.as_ptr())
+            && core::ptr::eq(self.table.strings.as_ptr(), other.table.strings.as_ptr())
+            && self.arg().ptr_eq(other.arg())
     }
 
-    /// Notes and warnings shown after the extended help text.
-    pub const fn admonitions(&self) -> &'a [AdmonitionMeta<'a>] {
-        self.admonitions
+    #[inline]
+    pub const fn arg(self) -> ArgRef<'a> {
+        ArgRef::new(self.table.args, self.index)
     }
 
-    pub const fn env(&self) -> Option<&'a str> {
-        self.env
+    #[inline]
+    pub const fn display_order(self) -> Option<u32> {
+        match self.raw().extra {
+            Some(extra) => extra.display_order,
+            None => None,
+        }
     }
 
-    pub const fn env_fallback(&self) -> &'a [&'a str] {
-        self.env_fallback
+    #[inline]
+    pub const fn value_names(self) -> &'a [&'a str] {
+        match self.raw().extra {
+            Some(extra) => extra.value_names,
+            None => &[],
+        }
     }
 
-    pub const fn deprecated_env(&self) -> &'a [&'a str] {
-        self.deprecated_env
+    #[inline]
+    pub fn help(self) -> Option<&'a str> {
+        self.raw().help.get(self.table.strings)
     }
 
-    pub const fn default(&self) -> &'a [&'a str] {
-        self.default
+    #[inline]
+    pub fn long_help(self) -> Option<&'a str> {
+        self.raw().long_help.get(self.table.strings)
+    }
+
+    #[inline]
+    pub const fn admonitions(self) -> &'a [AdmonitionMeta<'a>] {
+        match self.raw().extra {
+            Some(extra) => extra.admonitions,
+            None => &[],
+        }
+    }
+
+    #[inline]
+    pub fn env(self) -> Option<&'a str> {
+        self.raw().env.get(self.table.strings)
+    }
+
+    #[inline]
+    pub const fn env_fallback(self) -> &'a [&'a str] {
+        match self.raw().extra {
+            Some(extra) => extra.env_fallback,
+            None => &[],
+        }
+    }
+
+    #[inline]
+    pub const fn deprecated_env(self) -> &'a [&'a str] {
+        match self.raw().extra {
+            Some(extra) => extra.deprecated_env,
+            None => &[],
+        }
+    }
+
+    #[inline]
+    pub fn default(self) -> StrList<'a> {
+        self.raw().default.list(self.table.strings)
+    }
+
+    #[inline]
+    pub const fn choices(self) -> &'a [&'a str] {
+        match self.raw().extra {
+            Some(extra) => extra.choices,
+            None => &[],
+        }
     }
 
     /// Canonical choices plus aliases accepted by the value type.
-    pub const fn accepted_choices(&self) -> &'a [&'a str] {
-        self.accepted_choices
+    #[inline]
+    pub const fn accepted_choices(self) -> &'a [&'a str] {
+        match self.raw().extra {
+            Some(extra) => {
+                if extra.accepted_choices.is_empty() {
+                    extra.choices
+                } else {
+                    extra.accepted_choices
+                }
+            }
+            None => &[],
+        }
     }
 
-    pub const fn choices(&self) -> &'a [&'a str] {
-        self.choices
+    #[inline]
+    pub const fn choice_aliases(self) -> &'a [(&'a str, &'a str)] {
+        match self.raw().extra {
+            Some(extra) => extra.choice_aliases,
+            None => &[],
+        }
     }
 
-    /// Canonical-to-alias pairs used when emitting a lossless spec.
-    pub const fn choice_aliases(&self) -> &'a [(&'a str, &'a str)] {
-        self.choice_aliases
+    #[inline]
+    pub const fn choice_details(self) -> &'a [ChoiceMeta<'a>] {
+        match self.raw().extra {
+            Some(extra) => extra.choice_details,
+            None => &[],
+        }
     }
 
-    /// Per-canonical presentation metadata used when emitting a lossless spec.
-    pub const fn choice_details(&self) -> &'a [ChoiceMeta<'a>] {
-        self.choice_details
+    #[inline]
+    pub const fn ignore_case(self) -> bool {
+        (self.raw().bits & AM_IGNORE_CASE) != 0
     }
 
-    pub const fn ignore_case(&self) -> bool {
-        self.ignore_case
+    #[inline]
+    pub const fn allow_unknown_choices(self) -> bool {
+        (self.raw().bits & AM_ALLOW_UNKNOWN_CHOICES) != 0
     }
 
-    /// Accept values outside `choices` while retaining the list for help and completion.
-    pub const fn allow_unknown_choices(&self) -> bool {
-        self.allow_unknown_choices
+    #[inline]
+    pub const fn validate(self) -> Option<&'a str> {
+        match self.raw().extra {
+            Some(extra) => extra.validate,
+            None => None,
+        }
     }
 
-    /// Portable expr expression evaluated for each raw value.
-    pub const fn validate(&self) -> Option<&'a str> {
-        self.validate
+    #[inline]
+    pub const fn validate_error(self) -> Option<&'a str> {
+        match self.raw().extra {
+            Some(extra) => extra.validate_error,
+            None => None,
+        }
     }
 
-    /// Message reported when validation returns false.
-    pub const fn validate_error(&self) -> Option<&'a str> {
-        self.validate_error
+    #[inline]
+    pub const fn required(self) -> bool {
+        (self.raw().bits & AM_REQUIRED) != 0
     }
 
-    /// Whether the argument must be filled. The parser does not enforce this —
-    /// it is checked once the last token has been read — but the spec has to say
-    /// it, and help output has to show it.
-    pub const fn required(&self) -> bool {
-        self.required
+    #[inline]
+    pub const fn hide(self) -> bool {
+        (self.raw().bits & AM_HIDE) != 0
     }
 
-    pub const fn hide(&self) -> bool {
-        self.hide
+    #[inline]
+    pub const fn hide_default_value(self) -> bool {
+        (self.raw().bits & AM_HIDE_DEFAULT_VALUE) != 0
     }
 
-    pub const fn hide_default_value(&self) -> bool {
-        self.hide_default_value
+    #[inline]
+    pub const fn hide_env(self) -> bool {
+        (self.raw().bits & AM_HIDE_ENV) != 0
     }
 
-    pub const fn hide_env(&self) -> bool {
-        self.hide_env
+    #[inline]
+    pub const fn hide_env_values(self) -> bool {
+        match self.raw().extra {
+            Some(extra) => extra.hide_env_values,
+            None => false,
+        }
     }
 
-    pub const fn hide_env_values(&self) -> bool {
-        self.hide_env_values
+    #[inline]
+    pub const fn hide_possible_values(self) -> bool {
+        (self.raw().bits & AM_HIDE_POSSIBLE_VALUES) != 0
     }
 
-    pub const fn hide_possible_values(&self) -> bool {
-        self.hide_possible_values
+    #[inline]
+    pub const fn hide_short_help(self) -> bool {
+        (self.raw().bits & AM_HIDE_SHORT_HELP) != 0
     }
 
-    pub const fn hide_short_help(&self) -> bool {
-        self.hide_short_help
+    #[inline]
+    pub const fn hide_long_help(self) -> bool {
+        (self.raw().bits & AM_HIDE_LONG_HELP) != 0
     }
 
-    pub const fn hide_long_help(&self) -> bool {
-        self.hide_long_help
+    #[inline]
+    pub const fn conflicts(self) -> &'a [&'a str] {
+        match self.raw().extra {
+            Some(extra) => extra.conflicts,
+            None => &[],
+        }
     }
 
-    /// Entries that cannot be given alongside this positional.
-    pub const fn conflicts(&self) -> &'a [&'a str] {
-        self.conflicts
+    #[inline]
+    pub const fn requires(self) -> &'a [&'a str] {
+        match self.raw().extra {
+            Some(extra) => extra.requires,
+            None => &[],
+        }
     }
 
-    pub const fn requires(&self) -> &'a [&'a str] {
-        self.requires
+    #[inline]
+    pub const fn required_if(self) -> &'a [&'a str] {
+        match self.raw().extra {
+            Some(extra) => extra.required_if,
+            None => &[],
+        }
     }
 
-    pub const fn required_if(&self) -> &'a [&'a str] {
-        self.required_if
+    #[inline]
+    pub const fn required_if_eq(self) -> &'a [RequiredIfEq<'a>] {
+        match self.raw().extra {
+            Some(extra) => extra.required_if_eq,
+            None => &[],
+        }
     }
 
-    pub const fn required_if_eq(&self) -> &'a [RequiredIfEq<'a>] {
-        self.required_if_eq
+    #[inline]
+    pub const fn required_if_eq_all(self) -> &'a [RequiredIfEq<'a>] {
+        match self.raw().extra {
+            Some(extra) => extra.required_if_eq_all,
+            None => &[],
+        }
     }
 
-    pub const fn required_if_eq_all(&self) -> &'a [RequiredIfEq<'a>] {
-        self.required_if_eq_all
+    #[inline]
+    pub const fn required_unless(self) -> &'a [&'a str] {
+        match self.raw().extra {
+            Some(extra) => extra.required_unless,
+            None => &[],
+        }
     }
 
-    pub const fn required_unless(&self) -> &'a [&'a str] {
-        self.required_unless
+    #[inline]
+    pub const fn required_unless_all(self) -> &'a [&'a str] {
+        match self.raw().extra {
+            Some(extra) => extra.required_unless_all,
+            None => &[],
+        }
     }
 
-    pub const fn required_unless_all(&self) -> &'a [&'a str] {
-        self.required_unless_all
+    #[inline]
+    pub const fn var_min(self) -> Option<u32> {
+        match self.raw().extra {
+            Some(extra) => extra.var_min,
+            None => None,
+        }
     }
 
-    pub const fn var_min(&self) -> Option<u32> {
-        self.var_min
+    #[inline]
+    pub const fn var_max(self) -> Option<u32> {
+        match self.raw().extra {
+            Some(extra) => extra.var_max,
+            None => None,
+        }
     }
 
-    pub const fn var_max(&self) -> Option<u32> {
-        self.var_max
+    #[inline]
+    pub const fn delimiter(self) -> Option<char> {
+        match self.raw().extra {
+            Some(extra) => extra.delimiter,
+            None => None,
+        }
     }
 
-    /// The character one word is split on to make several positional values.
-    pub const fn delimiter(&self) -> Option<char> {
-        self.delimiter
+    #[inline]
+    pub fn help_heading(self) -> Option<&'a str> {
+        self.raw().help_heading.get(self.table.strings)
     }
 
-    /// Heading to list this argument under in help output.
-    pub const fn help_heading(&self) -> Option<&'a str> {
-        self.help_heading
+    #[inline]
+    pub const fn surface(self) -> Option<&'a str> {
+        match self.raw().extra {
+            Some(extra) => extra.surface,
+            None => None,
+        }
     }
 
-    /// Named audience or compatibility surface this argument belongs to.
-    pub const fn surface(&self) -> Option<&'a str> {
-        self.surface
+    #[inline]
+    pub const fn available_if(self) -> &'a [&'a str] {
+        match self.raw().extra {
+            Some(extra) => extra.available_if,
+            None => &[],
+        }
     }
 
-    /// Descriptive availability conditions; they do not affect parsing.
-    pub const fn available_if(&self) -> &'a [&'a str] {
-        self.available_if
+    #[inline]
+    pub const fn complete(self) -> Option<Completer> {
+        match self.raw().extra {
+            Some(extra) => extra.complete,
+            None => None,
+        }
     }
 
-    /// What answers for this argument when a shell asks. See [`FlagMeta::complete`].
-    pub const fn complete(&self) -> Option<Completer> {
-        self.complete
+    #[inline]
+    pub const fn complete_type(self) -> Option<&'a str> {
+        match self.raw().extra {
+            Some(extra) => extra.complete_type,
+            None => None,
+        }
     }
+}
 
-    /// A built-in completion class such as `path` or `dir`.
-    pub const fn complete_type(&self) -> Option<&'a str> {
-        self.complete_type
+impl ::core::fmt::Debug for ArgMetaRef<'_> {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("ArgMetaRef")
+            .field("arg", &self.arg())
+            .field("help", &self.help())
+            .finish()
     }
+}
+
+/// Iterator over [`ArgMetaRef`] entries across chunked [`ArgMetaTable`] slices.
+#[derive(Clone, Copy, Debug)]
+pub struct ArgMetaIter<'a> {
+    tables: &'a [&'a ArgMetaTable<'a>],
+    table_idx: usize,
+    meta_idx: usize,
+}
+
+impl<'a> ArgMetaIter<'a> {
+    #[inline]
+    pub(crate) fn new(tables: &'a [&'a ArgMetaTable<'a>]) -> Self {
+        Self {
+            tables,
+            table_idx: 0,
+            meta_idx: 0,
+        }
+    }
+}
+
+impl<'a> Iterator for ArgMetaIter<'a> {
+    type Item = ArgMetaRef<'a>;
+
+    #[inline]
+    fn next(&mut self) -> Option<ArgMetaRef<'a>> {
+        while self.table_idx < self.tables.len() {
+            let table = self.tables[self.table_idx];
+            if self.meta_idx < table.metas.len() {
+                let idx = self.meta_idx;
+                self.meta_idx += 1;
+                return Some(ArgMetaRef::new(table, idx));
+            }
+            self.table_idx += 1;
+            self.meta_idx = 0;
+        }
+        None
+    }
+}
+
+/// Hand-authored argument metadata packed into an [`ArgMetaTable`] at compile time by [`arg_meta_table!`].
+#[derive(Debug, Clone, Copy)]
+pub struct ArgMetaDef {
+    pub help: Option<&'static str>,
+    pub long_help: Option<&'static str>,
+    pub env: Option<&'static str>,
+    pub default: &'static [&'static str],
+    pub help_heading: Option<&'static str>,
+    pub required: bool,
+    pub hide: bool,
+    pub hide_default_value: bool,
+    pub hide_env: bool,
+    pub hide_possible_values: bool,
+    pub hide_short_help: bool,
+    pub hide_long_help: bool,
+    pub ignore_case: bool,
+    pub allow_unknown_choices: bool,
+    pub extra: Option<&'static ArgExtra<'static>>,
+}
+
+impl ArgMetaDef {
+    pub const EMPTY: Self = Self {
+        help: None,
+        long_help: None,
+        env: None,
+        default: &[],
+        help_heading: None,
+        required: true,
+        hide: false,
+        hide_default_value: false,
+        hide_env: false,
+        hide_possible_values: false,
+        hide_short_help: false,
+        hide_long_help: false,
+        ignore_case: false,
+        allow_unknown_choices: false,
+        extra: None,
+    };
+}
+
+#[doc(hidden)]
+pub const fn __arg_meta_strings_len(defs: &[ArgMetaDef]) -> usize {
+    let mut len = 1; // leading "\0" sentinel
+    let mut i = 0;
+    while i < defs.len() {
+        let d = &defs[i];
+        if let Some(s) = d.help {
+            len += s.len();
+        }
+        if let Some(s) = d.long_help {
+            len += s.len();
+        }
+        if let Some(s) = d.env {
+            len += s.len();
+        }
+        len += crate::strtab::__const_list_len(d.default);
+        if let Some(s) = d.help_heading {
+            len += s.len();
+        }
+        i += 1;
+    }
+    len
+}
+
+#[doc(hidden)]
+pub const fn __pack_arg_metas<const N: usize, const S: usize>(
+    defs: &[ArgMetaDef; N],
+) -> ([u8; S], [ArgMeta<'static>; N]) {
+    let mut buf = [0u8; S];
+    let mut pos = 1usize; // byte 0 is '\0' sentinel
+    let mut metas = [ArgMeta::EMPTY; N];
+    let mut i = 0;
+    while i < N {
+        let d = &defs[i];
+        let help = match d.help {
+            Some(s) => {
+                let start = pos;
+                pos = crate::strtab::__const_copy_bytes(&mut buf, pos, s.as_bytes());
+                StrSpan::from_usize(start, s.len())
+            }
+            None => StrSpan::NONE,
+        };
+        let long_help = match d.long_help {
+            Some(s) => {
+                let start = pos;
+                pos = crate::strtab::__const_copy_bytes(&mut buf, pos, s.as_bytes());
+                StrSpan::from_usize(start, s.len())
+            }
+            None => StrSpan::NONE,
+        };
+        let env = match d.env {
+            Some(s) => {
+                let start = pos;
+                pos = crate::strtab::__const_copy_bytes(&mut buf, pos, s.as_bytes());
+                StrSpan::from_usize(start, s.len())
+            }
+            None => StrSpan::NONE,
+        };
+        let default = if d.default.is_empty() {
+            StrSpan::NONE
+        } else {
+            let (span, next_pos) = crate::strtab::__const_copy_list(&mut buf, pos, d.default);
+            pos = next_pos;
+            span
+        };
+        let help_heading = match d.help_heading {
+            Some(s) => {
+                let start = pos;
+                pos = crate::strtab::__const_copy_bytes(&mut buf, pos, s.as_bytes());
+                StrSpan::from_usize(start, s.len())
+            }
+            None => StrSpan::NONE,
+        };
+        let mut bits = 0u16;
+        if d.required {
+            bits |= AM_REQUIRED;
+        }
+        if d.hide {
+            bits |= AM_HIDE;
+        }
+        if d.hide_default_value {
+            bits |= AM_HIDE_DEFAULT_VALUE;
+        }
+        if d.hide_env {
+            bits |= AM_HIDE_ENV;
+        }
+        if d.hide_possible_values {
+            bits |= AM_HIDE_POSSIBLE_VALUES;
+        }
+        if d.hide_short_help {
+            bits |= AM_HIDE_SHORT_HELP;
+        }
+        if d.hide_long_help {
+            bits |= AM_HIDE_LONG_HELP;
+        }
+        if d.ignore_case {
+            bits |= AM_IGNORE_CASE;
+        }
+        if d.allow_unknown_choices {
+            bits |= AM_ALLOW_UNKNOWN_CHOICES;
+        }
+        metas[i] = ArgMeta {
+            help,
+            long_help,
+            env,
+            default,
+            help_heading,
+            bits,
+            extra: d.extra,
+        };
+        i += 1;
+    }
+    (buf, metas)
+}
+
+/// Pack hand-authored [`ArgMetaDef`] entries into a static [`ArgMetaTable`] at compile time.
+#[macro_export]
+macro_rules! arg_meta_table {
+    ($arg_table:expr, [ $($def:expr),* $(,)? ]) => {{
+        const __DEFS: &[$crate::spec::ArgMetaDef] = &[ $($def),* ];
+        const __COUNT: usize = __DEFS.len();
+        const __STR_LEN: usize = $crate::spec::__arg_meta_strings_len(__DEFS);
+        const __DEFS_ARR: [$crate::spec::ArgMetaDef; __COUNT] = [ $($def),* ];
+        const __PACKED: ([u8; __STR_LEN], [$crate::spec::ArgMeta<'static>; __COUNT]) =
+            $crate::spec::__pack_arg_metas::<__COUNT, __STR_LEN>(&__DEFS_ARR);
+        static __STR_BYTES: [u8; __STR_LEN] = __PACKED.0;
+        static __METAS: [$crate::spec::ArgMeta<'static>; __COUNT] = __PACKED.1;
+        $crate::spec::ArgMetaTable {
+            args: $arg_table,
+            strings: match ::core::str::from_utf8(&__STR_BYTES) {
+                Ok(s) => s,
+                Err(_) => panic!("arg_meta_table! string table must be valid UTF-8"),
+            },
+            metas: &__METAS,
+        }
+    }};
 }
 
 /// A worked example, for documentation.
@@ -2601,13 +3552,13 @@ impl Spec<'_> {
         if let Some(long_about) = self.long_about.or(self.root.long_about) {
             prop(out, "long_about", long_about)?;
         }
-        if let Some(message) = self.root.extra.deprecated {
+        if let Some(message) = self.root.deprecated() {
             prop(out, "deprecated", message)?;
         }
-        if let Some(at) = self.root.extra.deprecated_warn_at {
+        if let Some(at) = self.root.deprecated_warn_at() {
             prop(out, "deprecated_warn_at", at)?;
         }
-        if let Some(at) = self.root.extra.deprecated_remove_at {
+        if let Some(at) = self.root.deprecated_remove_at() {
             prop(out, "deprecated_remove_at", at)?;
         }
         // Before the text around the page, which is where usage-lib writes it, so that a
@@ -2625,10 +3576,10 @@ impl Spec<'_> {
         // preamble out of the spec that docs, manpages and completions read. Written in
         // usage-lib's order, and where usage-lib writes them, so the two documents match.
         for (node, text) in [
-            ("before_help", self.root.extra.before_help),
-            ("after_help", self.root.extra.after_help),
-            ("before_long_help", self.root.extra.before_long_help),
-            ("after_long_help", self.root.extra.after_long_help),
+            ("before_help", self.root.before_help()),
+            ("after_help", self.root.after_help()),
+            ("before_long_help", self.root.before_long_help()),
+            ("after_long_help", self.root.after_long_help()),
         ] {
             if let Some(text) = text {
                 prop(out, node, text)?;
@@ -2648,10 +3599,10 @@ impl Spec<'_> {
         if let Some(default_subcommand) = self.default_subcommand {
             prop(out, "default_subcommand", default_subcommand)?;
         }
-        if self.root.cmd.default_subcommand_flags {
+        if self.root.cmd.default_subcommand_flags() {
             writeln!(out, "default_subcommand_flags #true")?;
         }
-        if self.root.cmd.default_subcommand_on_empty {
+        if self.root.cmd.default_subcommand_on_empty() {
             writeln!(out, "default_subcommand_on_empty #true")?;
         }
         if self.default_subcommand_help {
@@ -2682,72 +3633,72 @@ impl Spec<'_> {
                 out.push_str("\n}\n");
             }
         }
-        if self.root.cmd.external_subcommand {
+        if self.root.cmd.external_subcommand() {
             writeln!(out, "external_subcommand #true")?;
         }
-        if self.root.cmd.arg_required_else_help {
+        if self.root.cmd.arg_required_else_help() {
             writeln!(out, "arg_required_else_help #true")?;
         }
-        if self.root.cmd.disable_help_flag {
+        if self.root.cmd.disable_help_flag() {
             writeln!(out, "disable_help_flag #true")?;
         }
-        if self.root.cmd.disable_help_subcommand {
+        if self.root.cmd.disable_help_subcommand() {
             writeln!(out, "disable_help_subcommand #true")?;
         }
-        if self.root.cmd.disable_version_flag {
+        if self.root.cmd.disable_version_flag() {
             writeln!(out, "disable_version_flag #true")?;
         }
-        if self.root.cmd.dont_delimit_trailing_values {
+        if self.root.cmd.dont_delimit_trailing_values() {
             writeln!(out, "dont_delimit_trailing_values #true")?;
         }
-        if !self.root.args_override_self {
+        if !self.root.args_override_self() {
             writeln!(out, "args_override_self #false")?;
         }
-        if self.root.cmd.subcommand_negates_reqs {
+        if self.root.cmd.subcommand_negates_reqs() {
             writeln!(out, "subcommand_negates_reqs #true")?;
         }
-        if self.root.cmd.args_conflicts_with_subcommands {
+        if self.root.cmd.args_conflicts_with_subcommands() {
             writeln!(out, "args_conflicts_with_subcommands #true")?;
         }
-        if self.root.cmd.subcommand_precedence_over_arg {
+        if self.root.cmd.subcommand_precedence_over_arg() {
             writeln!(out, "subcommand_precedence_over_arg #true")?;
         }
-        if self.root.cmd.allow_missing_positional {
+        if self.root.cmd.allow_missing_positional() {
             writeln!(out, "allow_missing_positional #true")?;
         }
         // Root metadata is written separately from `write_command`, so keep the required
         // subcommand bit here as well. Without it a required typed enum still parsed correctly,
         // but its emitted portable spec rendered `[COMMAND]` and accepted an empty invocation.
-        if self.root.extra.subcommand_required && !self.root.cmd.subcommands.is_empty() {
+        if self.root.subcommand_required() && !self.root.cmd.subcommands.is_empty() {
             writeln!(out, "subcommand_required #true")?;
         }
-        if let Some(heading) = self.root.extra.subcommand_help_heading {
+        if let Some(heading) = self.root.subcommand_help_heading() {
             prop(out, "subcommand_help_heading", heading)?;
         }
-        if let Some(name) = self.root.extra.subcommand_value_name {
+        if let Some(name) = self.root.subcommand_value_name() {
             prop(out, "subcommand_value_name", name)?;
         }
-        if self.root.extra.next_line_help {
+        if self.root.next_line_help() {
             writeln!(out, "next_line_help #true")?;
         }
-        if self.root.extra.flatten_help {
+        if self.root.flatten_help() {
             writeln!(out, "flatten_help #true")?;
         }
-        if let Some(surface) = self.root.extra.surface {
+        if let Some(surface) = self.root.surface() {
             prop(out, "surface", surface)?;
         }
-        if !self.root.extra.available_if.is_empty() {
+        if !self.root.available_if().is_empty() {
             indent(out, 0)?;
             write!(out, "available_if")?;
-            for condition in self.root.extra.available_if {
+            for condition in self.root.available_if() {
                 write!(out, " {}", quoted(condition))?;
             }
             out.push('\n');
         }
-        if let Some(width) = self.root.extra.term_width {
+        if let Some(width) = self.root.term_width() {
             writeln!(out, "term_width {width}")?;
         }
-        if let Some(width) = self.root.extra.max_term_width {
+        if let Some(width) = self.root.max_term_width() {
             writeln!(out, "max_term_width {width}")?;
         }
         // A `complete` block for every completer this CLI declares, naming the command that
@@ -2765,7 +3716,7 @@ impl Spec<'_> {
         // lossiness this module claims not to have — so it fails loudly in debug
         // builds instead; a root-level mount remains a possible spec extension.
         debug_assert!(
-            self.root.extra.mount.is_none(),
+            self.root.mount().is_none(),
             "a mount on the root command cannot be written: the spec accepts \
              `mount` only inside a `cmd` block"
         );
@@ -2773,11 +3724,11 @@ impl Spec<'_> {
         // one on the root is a mistake, and silently dropping it is the lossiness
         // this module claims not to have.
         debug_assert!(
-            self.root.extra.effect.is_none()
-                && !self.root.hide
-                && self.root.extra.restart_token.is_none()
+            self.root.effect().is_none()
+                && !self.root.hide()
+                && self.root.restart_token().is_none()
                 && self.root.cmd.aliases.is_empty()
-                && self.root.extra.hidden_aliases.is_empty(),
+                && self.root.hidden_aliases().is_empty(),
             "the root command cannot carry an effect, hide, a restart token, or \
              aliases: the spec accepts those only inside a `cmd` block"
         );
@@ -2807,11 +3758,10 @@ impl Spec<'_> {
 /// associated const, reached from every command that flattens the type.
 fn same_group(a: &CommandMeta<'_>, b: &CommandMeta<'_>) -> bool {
     core::ptr::eq(a, b)
-        || (a.flags.len() == b.flags.len()
-            && a.flags
-                .iter()
-                .zip(b.flags)
-                .all(|(x, y)| x.flag.key == y.flag.key))
+        || (a.flag_count() == b.flag_count()
+            && a.flags()
+                .zip(b.flags())
+                .all(|(x, y)| x.flag().key() == y.flag().key()))
 }
 
 /// The flagsets a spec is going to write, worked out before anything is written.
@@ -2905,7 +3855,7 @@ impl<'a> Flagsets<'a> {
     /// A set with no flags in it has nothing to declare and nothing to stand for: a
     /// flattened struct may hold only positionals, which stay where they are.
     fn worth_writing(entry: &FlagsetEntry<'_>) -> bool {
-        !entry.ambiguous && !entry.meta.flags.is_empty()
+        !entry.ambiguous && entry.meta.flag_count() > 0
     }
 }
 
@@ -2941,14 +3891,15 @@ fn write_flag_layout_with(
     sets: &Flagsets<'_>,
     inherited_heading: Option<&str>,
 ) -> core::fmt::Result {
+    let total = meta.flag_count();
     let mut i = 0;
-    while i < meta.flags.len() {
+    while i < total {
         // A group that contributed no flags has no run to stand for, and matching it would
         // advance nothing.
         let group = meta
             .flatten_groups
             .iter()
-            .find(|g| g.start == i && !g.meta.flags.is_empty());
+            .find(|g| g.start == i && g.meta.flag_count() > 0);
         match group {
             Some(group)
                 if sets.covers(group)
@@ -2957,7 +3908,7 @@ fn write_flag_layout_with(
             {
                 indent(out, depth)?;
                 writeln!(out, "use {}", quoted(group.name))?;
-                i += group.meta.flags.len();
+                i += group.meta.flag_count();
             }
             Some(group) => {
                 write_flag_layout_with(
@@ -2967,31 +3918,30 @@ fn write_flag_layout_with(
                     sets,
                     inherited_heading.or(group.help_heading),
                 )?;
-                i += group.meta.flags.len();
+                i += group.meta.flag_count();
             }
             None => {
+                let flag_meta = meta.flag_at(i).expect("index within flag_count");
                 // The two tables are written in the same order by construction, so a
                 // mismatch means a table was edited without its metadata.
                 debug_assert!(
                     meta.cmd
-                        .flags
-                        .get(i)
-                        .is_some_and(|f| core::ptr::eq(*f, meta.flags[i].flag)),
+                        .flag_at(i)
+                        .is_some_and(|f| f.ptr_eq(flag_meta.flag())),
                     "flag metadata is out of step with the parse table"
                 );
-                let scoped_to_clause = meta.extra.clause.is_some_and(|clause| {
+                let scoped_to_clause = meta.clause().is_some_and(|clause| {
                     clause
-                        .flags
-                        .iter()
-                        .any(|flag| core::ptr::eq(flag.flag, meta.flags[i].flag))
+                        .flags()
+                        .any(|flag| flag.flag().ptr_eq(flag_meta.flag()))
                 });
                 if !scoped_to_clause {
                     write_flag(
                         out,
-                        &meta.flags[i],
+                        flag_meta,
                         depth,
                         inherited_heading,
-                        meta.extra.clause.map(|clause| clause.canonical_selector),
+                        meta.clause().map(|clause| clause.canonical_selector),
                     )?;
                 }
                 i += 1;
@@ -3012,7 +3962,7 @@ fn write_body<'a>(
     inherited_unknown_flags: UnknownFlags,
     w: &Writing<'_, '_>,
     path: &mut Vec<&'a str>,
-    inherited_globals: &[&FlagMeta<'a>],
+    inherited_globals: &[FlagMetaRef<'a>],
 ) -> core::fmt::Result {
     // The effective setting for everything inside, which is this command's if it stated one
     // and otherwise whatever it inherited.
@@ -3020,17 +3970,17 @@ fn write_body<'a>(
     // Indexing by metadata position below cannot see a table entry with no
     // metadata, which would be silently unwritten. Check the lengths first.
     debug_assert_eq!(
-        meta.cmd.flags.len(),
-        meta.flags.len(),
+        meta.cmd.flag_count(),
+        meta.flag_count(),
         "every flag in the parse table needs metadata, or it will not be written"
     );
-    if let (Some(clause), Some(clause_meta)) = (meta.cmd.clause, meta.extra.clause) {
-        debug_assert_eq!(clause.args.len(), clause_meta.args.len());
-        debug_assert_eq!(clause.flags.len(), clause_meta.flags.len());
+    if let (Some(clause), Some(clause_meta)) = (meta.cmd.clause, meta.clause()) {
+        debug_assert_eq!(clause.arg_count(), clause_meta.arg_count());
+        debug_assert_eq!(clause.flag_count(), clause_meta.flag_count());
     } else {
         debug_assert_eq!(
-            meta.cmd.args.len(),
-            meta.args.len(),
+            meta.cmd.arg_count(),
+            meta.arg_count(),
             "every argument in the parse table needs metadata"
         );
     }
@@ -3041,9 +3991,9 @@ fn write_body<'a>(
     );
     write_flag_layout(out, meta, depth, &w.sets)?;
     let mut claimed = Vec::new();
-    for flag in inherited_globals.iter().copied().chain(meta.flags) {
+    for flag in inherited_globals.iter().copied().chain(meta.flags()) {
         crate::help::push_forms(&mut claimed, flag);
-        if let Some(negate) = flag.flag.negate {
+        if let Some(negate) = flag.flag().negate() {
             claimed.push(crate::help::Form::Long(negate));
         }
     }
@@ -3053,20 +4003,17 @@ fn write_body<'a>(
             supplied,
             depth,
             None,
-            meta.extra.clause.map(|clause| clause.canonical_selector),
+            meta.clause().map(|clause| clause.canonical_selector),
         )?;
     }
-    for (i, arg) in meta.args.iter().enumerate() {
+    for (i, arg) in meta.args().enumerate() {
         debug_assert!(
-            meta.cmd
-                .args
-                .get(i)
-                .is_some_and(|a| core::ptr::eq(*a, arg.arg)),
+            meta.cmd.arg_at(i).is_some_and(|a| a.ptr_eq(arg.arg())),
             "argument metadata is out of step with the parse table"
         );
         write_arg(out, arg, depth, None)?;
     }
-    if let Some(clause) = meta.extra.clause {
+    if let Some(clause) = meta.clause() {
         indent(out, depth)?;
         write!(out, "clause {}", quoted(clause.name))?;
         if let Some(separator) = clause.separator {
@@ -3079,10 +4026,10 @@ fn write_body<'a>(
             write!(out, " help_long={}", quoted(help))?;
         }
         out.push_str(" {\n");
-        for flag in clause.flags {
+        for flag in clause.flags() {
             write_flag(out, flag, depth + 1, None, Some(clause.canonical_selector))?;
         }
-        for arg in clause.args {
+        for arg in clause.args() {
             write_arg(out, arg, depth + 1, Some(clause.canonical_selector))?;
         }
         indent(out, depth)?;
@@ -3095,7 +4042,7 @@ fn write_body<'a>(
         write_group(out, group, depth)?;
     }
     if depth == 0 {
-        for example in meta.extra.examples {
+        for example in meta.examples() {
             write_example(out, example, depth)?;
         }
         write_headings(out, meta, depth)?;
@@ -3104,7 +4051,7 @@ fn write_body<'a>(
     #[cfg(feature = "complete")]
     write_completers(out, meta, w.bin, depth)?;
     let mut child_globals = inherited_globals.to_vec();
-    child_globals.extend(meta.flags.iter().filter(|flag| flag.flag.global));
+    child_globals.extend(meta.flags().filter(|flag| flag.flag().global()));
     for sub in meta.subcommands {
         write_command(
             out,
@@ -3126,27 +4073,25 @@ fn write_completion_types<'a>(
     depth: usize,
 ) -> core::fmt::Result {
     let mut written: Vec<(String, &'a str)> = Vec::new();
-    for arg in meta.args.iter().chain(
-        meta.extra
-            .clause
-            .into_iter()
-            .flat_map(|clause| clause.args.iter()),
-    ) {
-        if let Some(type_) = arg.complete_type {
+    for arg in meta
+        .args()
+        .chain(meta.clause().into_iter().flat_map(|clause| clause.args()))
+    {
+        if let Some(type_) = arg.complete_type() {
             write_completion_type(
                 out,
                 &mut written,
-                arg.arg.name.to_ascii_lowercase(),
+                arg.arg().name().to_ascii_lowercase(),
                 type_,
                 depth,
             )?;
         }
     }
-    for flag in meta.flags {
-        if let Some(type_) = flag.extra.complete_type {
+    for flag in meta.flags() {
+        if let Some(type_) = flag.complete_type() {
             let name = flag
-                .value_name
-                .unwrap_or(flag.flag.name)
+                .value_name()
+                .unwrap_or(flag.flag().name())
                 .to_ascii_lowercase();
             write_completion_type(out, &mut written, name, type_, depth)?;
         }
@@ -3180,41 +4125,41 @@ fn write_command<'a>(
     inherited_unknown_flags: UnknownFlags,
     w: &Writing<'_, '_>,
     path: &mut Vec<&'a str>,
-    inherited_globals: &[&FlagMeta<'a>],
+    inherited_globals: &[FlagMetaRef<'a>],
 ) -> core::fmt::Result {
     path.push(meta.cmd.name);
     indent(out, depth)?;
     write!(out, "cmd {}", quoted(meta.cmd.name))?;
     // Before `help`, because usage-lib's writer has it there.
-    if let Some(heading) = meta.extra.help_heading {
+    if let Some(heading) = meta.help_heading() {
         write!(out, " help_heading={}", quoted(heading))?;
     }
     if let Some(help) = meta.about {
         write!(out, " help={}", quoted(help))?;
     }
-    if let Some(deprecated) = meta.extra.deprecated {
+    if let Some(deprecated) = meta.deprecated() {
         write!(out, " deprecated={}", quoted(deprecated))?;
     }
-    if let Some(at) = meta.extra.deprecated_warn_at {
+    if let Some(at) = meta.deprecated_warn_at() {
         write!(out, " deprecated_warn_at={}", quoted(at))?;
     }
-    if let Some(at) = meta.extra.deprecated_remove_at {
+    if let Some(at) = meta.deprecated_remove_at() {
         write!(out, " deprecated_remove_at={}", quoted(at))?;
     }
-    if meta.hide {
+    if meta.hide() {
         out.push_str(" hide=#true");
     }
-    if let Some(surface) = meta.extra.surface {
+    if let Some(surface) = meta.surface() {
         write!(out, " surface={}", quoted(surface))?;
     }
-    write_single_list(out, "available_if", meta.extra.available_if)?;
+    write_single_list(out, "available_if", meta.available_if())?;
     let effect = w
         .overlays
         .iter()
         .rev()
         .find(|overlay| overlay.command.matches(meta, path))
         .map(|overlay| overlay.effect)
-        .or(meta.extra.effect);
+        .or(meta.effect());
     if let Some(effect) = effect {
         write!(out, " effect={}", quoted(effect.as_str()))?;
     }
@@ -3233,76 +4178,76 @@ fn write_command<'a>(
             })
         )?;
     }
-    if let Some(token) = meta.extra.restart_token {
+    if let Some(token) = meta.restart_token() {
         write!(out, " restart_token={}", quoted(token))?;
     }
     // Only where there is something to require. A command with no subcommands cannot
     // demand one, and the spec's own reader treats the pair as a mistake.
-    if meta.extra.subcommand_required && !meta.cmd.subcommands.is_empty() {
+    if meta.subcommand_required() && !meta.cmd.subcommands.is_empty() {
         out.push_str(" subcommand_required=#true");
     }
-    if let Some(order) = meta.extra.display_order {
+    if let Some(order) = meta.display_order() {
         write!(out, " display_order={order}")?;
     }
-    if let Some(heading) = meta.extra.subcommand_help_heading {
+    if let Some(heading) = meta.subcommand_help_heading() {
         write!(out, " subcommand_help_heading={}", quoted(heading))?;
     }
-    if let Some(name) = meta.extra.subcommand_value_name {
+    if let Some(name) = meta.subcommand_value_name() {
         write!(out, " subcommand_value_name={}", quoted(name))?;
     }
-    if meta.extra.next_line_help {
+    if meta.next_line_help() {
         out.push_str(" next_line_help=#true");
     }
-    if meta.extra.flatten_help {
+    if meta.flatten_help() {
         out.push_str(" flatten_help=#true");
     }
-    if let Some(width) = meta.extra.term_width {
+    if let Some(width) = meta.term_width() {
         write!(out, " term_width={width}")?;
     }
-    if let Some(width) = meta.extra.max_term_width {
+    if let Some(width) = meta.max_term_width() {
         write!(out, " max_term_width={width}")?;
     }
-    if meta.cmd.external_subcommand {
+    if meta.cmd.external_subcommand() {
         out.push_str(" external_subcommand=#true");
     }
-    if meta.cmd.arg_required_else_help {
+    if meta.cmd.arg_required_else_help() {
         out.push_str(" arg_required_else_help=#true");
     }
-    if meta.cmd.disable_help_flag {
+    if meta.cmd.disable_help_flag() {
         out.push_str(" disable_help_flag=#true");
     }
-    if meta.cmd.disable_help_subcommand {
+    if meta.cmd.disable_help_subcommand() {
         out.push_str(" disable_help_subcommand=#true");
     }
-    if meta.cmd.disable_version_flag {
+    if meta.cmd.disable_version_flag() {
         out.push_str(" disable_version_flag=#true");
     }
-    if meta.cmd.dont_delimit_trailing_values {
+    if meta.cmd.dont_delimit_trailing_values() {
         out.push_str(" dont_delimit_trailing_values=#true");
     }
-    if !meta.args_override_self {
+    if !meta.args_override_self() {
         out.push_str(" args_override_self=#false");
     }
-    if meta.cmd.subcommand_negates_reqs {
+    if meta.cmd.subcommand_negates_reqs() {
         out.push_str(" subcommand_negates_reqs=#true");
     }
-    if meta.cmd.args_conflicts_with_subcommands {
+    if meta.cmd.args_conflicts_with_subcommands() {
         out.push_str(" args_conflicts_with_subcommands=#true");
     }
-    if meta.cmd.subcommand_precedence_over_arg {
+    if meta.cmd.subcommand_precedence_over_arg() {
         out.push_str(" subcommand_precedence_over_arg=#true");
     }
-    if meta.cmd.allow_missing_positional {
+    if meta.cmd.allow_missing_positional() {
         out.push_str(" allow_missing_positional=#true");
     }
     out.push_str(" {\n");
 
     let inner = depth + 1;
-    write_many_list(out, "available_if", meta.extra.available_if, inner)?;
+    write_many_list(out, "available_if", meta.available_if(), inner)?;
     for alias in meta.cmd.aliases {
         indent(out, inner)?;
         write!(out, "alias {}", quoted(alias))?;
-        if meta.extra.hidden_aliases.contains(alias) {
+        if meta.hidden_aliases().contains(alias) {
             out.push_str(" hide=#true");
         }
         out.push('\n');
@@ -3314,17 +4259,17 @@ fn write_command<'a>(
     // Text around the rest of the page. Written in the spec's order so a round trip reads the
     // same way it was written.
     for (node, text) in [
-        ("before_help", meta.extra.before_help),
-        ("before_long_help", meta.extra.before_long_help),
-        ("after_help", meta.extra.after_help),
-        ("after_long_help", meta.extra.after_long_help),
+        ("before_help", meta.before_help()),
+        ("before_long_help", meta.before_long_help()),
+        ("after_help", meta.after_help()),
+        ("after_long_help", meta.after_long_help()),
     ] {
         if let Some(text) = text {
             indent(out, inner)?;
             writeln!(out, "{node} {}", quoted(text))?;
         }
     }
-    if let Some(mount) = meta.extra.mount {
+    if let Some(mount) = meta.mount() {
         indent(out, inner)?;
         writeln!(out, "mount run={}", quoted(mount))?;
     }
@@ -3339,7 +4284,7 @@ fn write_command<'a>(
     )?;
     // After the body, because usage-lib's writer puts these after the flags, args and
     // subcommands, and `canonical_kdl` compares the two documents byte for byte.
-    for example in meta.extra.examples {
+    for example in meta.examples() {
         write_example(out, example, inner)?;
     }
     write_headings(out, meta, inner)?;
@@ -3387,7 +4332,7 @@ fn write_outputs(out: &mut String, meta: &CommandMeta<'_>, depth: usize) -> core
 }
 
 fn write_output_decls(out: &mut String, meta: &CommandMeta<'_>, depth: usize) -> core::fmt::Result {
-    for output in meta.extra.outputs {
+    for output in meta.outputs() {
         indent(out, depth)?;
         write!(out, "output {}", quoted(output.name))?;
         if let Some(media_type) = output.media_type {
@@ -3426,7 +4371,7 @@ fn write_output_decls(out: &mut String, meta: &CommandMeta<'_>, depth: usize) ->
 }
 
 fn write_selects(out: &mut String, meta: &CommandMeta<'_>, depth: usize) -> core::fmt::Result {
-    if let Some(select) = meta.extra.select {
+    if let Some(select) = meta.select() {
         indent(out, depth)?;
         writeln!(out, "select {}", quoted_arg(select))?;
     }
@@ -3437,7 +4382,7 @@ fn write_selects(out: &mut String, meta: &CommandMeta<'_>, depth: usize) -> core
 }
 
 fn write_exit_codes(out: &mut String, meta: &CommandMeta<'_>, depth: usize) -> core::fmt::Result {
-    for exit_code in meta.extra.exit_codes {
+    for exit_code in meta.exit_codes() {
         indent(out, depth)?;
         writeln!(
             out,
@@ -3473,7 +4418,7 @@ fn write_headings(out: &mut String, meta: &CommandMeta<'_>, depth: usize) -> cor
 }
 
 fn collect_headings<'a>(titles: &mut Vec<&'a str>, meta: &CommandMeta<'a>) {
-    for heading in meta.extra.headings {
+    for heading in meta.headings() {
         titles.push(heading.title);
     }
     for group in meta.flatten_groups {
@@ -3483,8 +4428,7 @@ fn collect_headings<'a>(titles: &mut Vec<&'a str>, meta: &CommandMeta<'a>) {
 
 fn heading_help_of<'a>(meta: &CommandMeta<'a>, title: &str) -> Option<&'a str> {
     if let Some(help) = meta
-        .extra
-        .headings
+        .headings()
         .iter()
         .find(|heading| heading.title == title)
         .map(|heading| heading.help)
@@ -3555,52 +4499,53 @@ fn portable_selector(selector: &str, canonical: Option<CanonicalSelector>) -> &s
 
 fn write_flag(
     out: &mut String,
-    meta: &FlagMeta<'_>,
+    meta: FlagMetaRef<'_>,
     depth: usize,
     inherited_heading: Option<&str>,
     canonical: Option<CanonicalSelector>,
 ) -> core::fmt::Result {
+    let flag = meta.flag();
     indent(out, depth)?;
     write!(out, "flag {}", quoted(&flag_forms(meta)))?;
 
-    if let Some(help) = meta.help {
+    if let Some(help) = meta.help() {
         write!(out, " help={}", quoted(help))?;
     }
-    if let Some(deprecated) = meta.extra.deprecated {
+    if let Some(deprecated) = meta.deprecated() {
         write!(out, " deprecated={}", quoted(deprecated))?;
     }
-    if let Some(at) = meta.extra.deprecated_warn_at {
+    if let Some(at) = meta.deprecated_warn_at() {
         write!(out, " deprecated_warn_at={}", quoted(at))?;
     }
-    if let Some(at) = meta.extra.deprecated_remove_at {
+    if let Some(at) = meta.deprecated_remove_at() {
         write!(out, " deprecated_remove_at={}", quoted(at))?;
     }
-    if meta.required {
+    if meta.required() {
         out.push_str(" required=#true");
     }
-    if meta.flag.global {
+    if flag.global() {
         out.push_str(" global=#true");
     }
-    if meta.hide {
+    if meta.hide() {
         out.push_str(" hide=#true");
     }
     write_help_hides(
         out,
-        meta.hide_default_value,
-        meta.hide_env,
-        meta.extra.hide_env_values,
-        meta.hide_possible_values,
-        meta.hide_short_help,
-        meta.hide_long_help,
+        meta.hide_default_value(),
+        meta.hide_env(),
+        meta.hide_env_values(),
+        meta.hide_possible_values(),
+        meta.hide_short_help(),
+        meta.hide_long_help(),
     )?;
-    if meta.count {
+    if meta.count() {
         out.push_str(" count=#true");
     }
-    if meta.flag.action != crate::ArgAction::Set {
+    if flag.action() != crate::ArgAction::Set {
         write!(
             out,
             " action={}",
-            quoted(match meta.flag.action {
+            quoted(match flag.action() {
                 crate::ArgAction::Set => "set",
                 crate::ArgAction::Help => "help",
                 crate::ArgAction::HelpShort => "help_short",
@@ -3610,114 +4555,111 @@ fn write_flag(
             })
         )?;
     }
-    if meta.builtin {
+    if meta.builtin() {
         out.push_str(" builtin=#true");
     }
-    if meta.repeatable {
+    if meta.repeatable() {
         out.push_str(" var=#true");
     }
-    if let Some(min) = meta.extra.var_min {
+    if let Some(min) = meta.var_min() {
         write!(out, " var_min={min}")?;
     }
-    if let Some(max) = meta.extra.var_max {
+    if let Some(max) = meta.var_max() {
         write!(out, " var_max={max}")?;
     }
-    if let Some(negate) = meta.flag.negate {
+    if let Some(negate) = flag.negate() {
         // The spec writes the negation with its dashes; the table stores the bare
         // name, since that is what a token is matched against.
         write!(out, " negate={}", quoted(&format!("--{negate}")))?;
     }
-    if let Some(heading) = meta.help_heading.or(inherited_heading) {
+    if let Some(heading) = meta.help_heading().or(inherited_heading) {
         write!(out, " help_heading={}", quoted(heading))?;
     }
-    if let Some(surface) = meta.extra.surface {
+    if let Some(surface) = meta.surface() {
         write!(out, " surface={}", quoted(surface))?;
     }
-    write_single_list(out, "available_if", meta.extra.available_if)?;
-    if let Some(order) = meta.extra.display_order {
+    write_single_list(out, "available_if", meta.available_if())?;
+    if let Some(order) = meta.display_order() {
         write!(out, " display_order={order}")?;
     }
-    if let Some(effect) = meta.extra.effect {
+    if let Some(effect) = meta.effect() {
         write!(out, " effect={}", quoted(effect.as_str()))?;
     }
-    if let Some(env) = meta.env {
+    if let Some(env) = meta.env() {
         write!(out, " env={}", quoted(env))?;
     }
-    write_single_list(out, "env_fallback", meta.extra.env_fallback)?;
-    write_single_list(out, "deprecated_env", meta.extra.deprecated_env)?;
-    write_single_default(out, meta.default)?;
-    write_single_selectors(out, "overrides", meta.extra.overrides, canonical)?;
-    write_single_selectors(out, "conflicts", meta.extra.conflicts, canonical)?;
-    if meta.extra.exclusive {
+    write_single_list(out, "env_fallback", meta.env_fallback())?;
+    write_single_list(out, "deprecated_env", meta.deprecated_env())?;
+    write_single_default(out, meta.default())?;
+    write_single_selectors(out, "overrides", meta.overrides(), canonical)?;
+    write_single_selectors(out, "conflicts", meta.conflicts(), canonical)?;
+    if meta.exclusive() {
         out.push_str(" exclusive=#true");
     }
-    if let Some(delimiter) = meta.extra.delimiter {
+    if let Some(delimiter) = meta.delimiter() {
         write!(out, " delimiter={}", quoted(&delimiter.to_string()))?;
     }
-    if meta.flag.allow_hyphen_values {
+    if flag.allow_hyphen_values() {
         out.push_str(" allow_hyphen_values=#true");
     }
-    if meta.flag.allow_negative_numbers {
+    if flag.allow_negative_numbers() {
         out.push_str(" allow_negative_numbers=#true");
     }
-    if let Some(terminator) = meta.flag.value_terminator {
+    if let Some(terminator) = flag.value_terminator() {
         write!(
             out,
             " value_terminator={}",
             quoted(::core::str::from_utf8(terminator).unwrap_or_default())
         )?;
     }
-    if meta.flag.require_equals {
+    if flag.require_equals() {
         out.push_str(" require_equals=#true");
     }
-    if meta.flag.value_optional {
+    if flag.value_optional() {
         out.push_str(" value_optional=#true");
     }
-    if meta.flag.bool_value {
+    if flag.bool_value() {
         out.push_str(" bool_value=#true");
     }
-    if let Some(missing) = meta.flag.default_missing {
+    if let Some(missing) = flag.default_missing() {
         write!(
             out,
             " default_missing={}",
             quoted(::core::str::from_utf8(missing).unwrap_or_default())
         )?;
     }
-    write_single_selectors(out, "requires", meta.extra.requires, canonical)?;
-    write_single_selectors(out, "required_if", meta.extra.required_if, canonical)?;
-    write_single_selectors(
-        out,
-        "required_unless",
-        meta.extra.required_unless,
-        canonical,
-    )?;
+    write_single_selectors(out, "requires", meta.requires(), canonical)?;
+    write_single_selectors(out, "required_if", meta.required_if(), canonical)?;
+    write_single_selectors(out, "required_unless", meta.required_unless(), canonical)?;
     write_single_selectors(
         out,
         "required_unless_all",
-        meta.extra.required_unless_all,
+        meta.required_unless_all(),
         canonical,
     )?;
 
-    let has_children = meta.long_help.is_some()
-        || !meta.extra.admonitions.is_empty()
-        || !meta.extra.hidden_shorts.is_empty()
-        || !meta.extra.hidden_longs.is_empty()
-        || meta.flag.takes_value
-        || !meta.choices.is_empty()
-        || meta.default.len() > 1
-        || meta.extra.overrides.len() > 1
-        || meta.extra.conflicts.len() > 1
-        || meta.extra.requires.len() > 1
-        || !meta.extra.requires_if.is_empty()
-        || !meta.extra.default_if.is_empty()
-        || !meta.extra.required_if_eq.is_empty()
-        || !meta.extra.required_if_eq_all.is_empty()
-        || meta.extra.required_if.len() > 1
-        || meta.extra.required_unless.len() > 1
-        || meta.extra.required_unless_all.len() > 1
-        || meta.extra.env_fallback.len() > 1
-        || meta.extra.deprecated_env.len() > 1;
-    let has_children = has_children || meta.extra.available_if.len() > 1;
+    let has_children = meta.long_help().is_some()
+        || !meta.admonitions().is_empty()
+        || !meta.hidden_shorts().is_empty()
+        || !meta.hidden_longs().is_empty()
+        || flag.takes_value()
+        || !meta.choices().is_empty()
+        || !meta.accepted_choices().is_empty()
+        || !meta.choice_details().is_empty()
+        || meta.default().len() > 1
+        || meta.overrides().len() > 1
+        || meta.conflicts().len() > 1
+        || meta.requires().len() > 1
+        || !meta.requires_if().is_empty()
+        || !meta.default_if().is_empty()
+        || !meta.required_if_eq().is_empty()
+        || !meta.required_if_eq_all().is_empty()
+        || meta.required_if().len() > 1
+        || meta.required_unless().len() > 1
+        || meta.required_unless_all().len() > 1
+        || meta.env_fallback().len() > 1
+        || meta.deprecated_env().len() > 1
+        || meta.available_if().len() > 1;
     if !has_children {
         out.push('\n');
         return Ok(());
@@ -3725,11 +4667,11 @@ fn write_flag(
 
     out.push_str(" {\n");
     let inner = depth + 1;
-    if let Some(long_help) = meta.long_help {
+    if let Some(long_help) = meta.long_help() {
         indent(out, inner)?;
         writeln!(out, "long_help {}", quoted(long_help))?;
     }
-    for admonition in meta.extra.admonitions {
+    for admonition in meta.admonitions() {
         indent(out, inner)?;
         let kind = match admonition.kind {
             AdmonitionKind::Note => "note",
@@ -3737,22 +4679,22 @@ fn write_flag(
         };
         writeln!(out, "{kind} {}", quoted(admonition.text))?;
     }
-    if !meta.extra.hidden_shorts.is_empty() || !meta.extra.hidden_longs.is_empty() {
+    if !meta.hidden_shorts().is_empty() || !meta.hidden_longs().is_empty() {
         indent(out, inner)?;
         out.push_str("alias");
-        for alias in meta.extra.hidden_shorts {
+        for alias in meta.hidden_shorts() {
             write!(out, " {}", quoted(&format!("-{}", *alias as char)))?;
         }
-        for alias in meta.extra.hidden_longs {
+        for alias in meta.hidden_longs() {
             write!(out, " {}", quoted(&format!("--{alias}")))?;
         }
         out.push_str(" hide=#true\n");
     }
-    write_many_defaults(out, meta.default, inner)?;
-    write_many_selectors(out, "overrides", meta.extra.overrides, inner, canonical)?;
-    write_many_selectors(out, "conflicts", meta.extra.conflicts, inner, canonical)?;
-    write_many_selectors(out, "requires", meta.extra.requires, inner, canonical)?;
-    for condition in meta.extra.requires_if {
+    write_many_defaults(out, meta.default(), inner)?;
+    write_many_selectors(out, "overrides", meta.overrides(), inner, canonical)?;
+    write_many_selectors(out, "conflicts", meta.conflicts(), inner, canonical)?;
+    write_many_selectors(out, "requires", meta.requires(), inner, canonical)?;
+    for condition in meta.requires_if() {
         indent(out, inner)?;
         writeln!(
             out,
@@ -3761,7 +4703,7 @@ fn write_flag(
             quoted(portable_selector(condition.requires, canonical))
         )?;
     }
-    for condition in meta.extra.default_if {
+    for condition in meta.default_if() {
         indent(out, inner)?;
         match condition.when {
             None => writeln!(
@@ -3779,7 +4721,7 @@ fn write_flag(
             )?,
         }
     }
-    for condition in meta.extra.required_if_eq {
+    for condition in meta.required_if_eq() {
         indent(out, inner)?;
         writeln!(
             out,
@@ -3788,10 +4730,10 @@ fn write_flag(
             quoted(condition.value)
         )?;
     }
-    if !meta.extra.required_if_eq_all.is_empty() {
+    if !meta.required_if_eq_all().is_empty() {
         indent(out, inner)?;
         out.push_str("required_if_eq_all");
-        for condition in meta.extra.required_if_eq_all {
+        for condition in meta.required_if_eq_all() {
             write!(
                 out,
                 " {} {}",
@@ -3801,106 +4743,103 @@ fn write_flag(
         }
         out.push('\n');
     }
-    write_many_selectors(out, "required_if", meta.extra.required_if, inner, canonical)?;
+    write_many_selectors(out, "required_if", meta.required_if(), inner, canonical)?;
     write_many_selectors(
         out,
         "required_unless",
-        meta.extra.required_unless,
+        meta.required_unless(),
         inner,
         canonical,
     )?;
     write_many_selectors(
         out,
         "required_unless_all",
-        meta.extra.required_unless_all,
+        meta.required_unless_all(),
         inner,
         canonical,
     )?;
-    write_many_list(out, "env_fallback", meta.extra.env_fallback, inner)?;
-    write_many_list(out, "deprecated_env", meta.extra.deprecated_env, inner)?;
-    write_many_list(out, "available_if", meta.extra.available_if, inner)?;
-    if meta.flag.takes_value {
+    write_many_list(out, "env_fallback", meta.env_fallback(), inner)?;
+    write_many_list(out, "deprecated_env", meta.deprecated_env(), inner)?;
+    write_many_list(out, "available_if", meta.available_if(), inner)?;
+    if flag.takes_value() {
         indent(out, inner)?;
-        let exact = exact_arity(meta.extra.value_var_min, meta.extra.value_var_max);
-        let rendered = if meta.extra.value_names.len() <= 1 && exact.is_some_and(|n| n > 1) {
+        let exact = exact_arity(meta.value_var_min(), meta.value_var_max());
+        let rendered = if meta.value_names().len() <= 1 && exact.is_some_and(|n| n > 1) {
             let name = meta
-                .extra
-                .value_names
+                .value_names()
                 .first()
                 .copied()
-                .or(meta.value_name)
-                .unwrap_or(meta.flag.name);
+                .or(meta.value_name())
+                .unwrap_or(flag.name());
             (0..exact.unwrap())
-                .map(|_| placeholder(name, false, meta.value_optional))
+                .map(|_| placeholder(name, false, meta.value_optional()))
                 .collect::<Vec<_>>()
                 .join(" ")
-        } else if meta.extra.value_names.len() <= 1 {
+        } else if meta.value_names().len() <= 1 {
             let name = meta
-                .extra
-                .value_names
+                .value_names()
                 .first()
                 .copied()
-                .or(meta.value_name)
-                .unwrap_or(meta.flag.name);
-            placeholder(name, meta.flag.variadic, meta.value_optional)
+                .or(meta.value_name())
+                .unwrap_or(flag.name());
+            placeholder(name, flag.variadic(), meta.value_optional())
         } else {
-            meta.extra
-                .value_names
+            meta.value_names()
                 .iter()
-                .map(|name| placeholder(name, false, meta.value_optional))
+                .map(|name| placeholder(name, false, meta.value_optional()))
                 .collect::<Vec<_>>()
                 .join(" ")
         };
         write!(out, "arg {}", quoted(&rendered))?;
-        if let Some(min) = meta.extra.value_var_min {
+        if let Some(min) = meta.value_var_min() {
             write!(out, " var_min={min}")?;
         }
-        if let Some(max) = meta.extra.value_var_max {
+        if let Some(max) = meta.value_var_max() {
             write!(out, " var_max={max}")?;
         }
         // Square brackets alone would round-trip as required, since usage-lib reads the
         // brackets *and* the attribute: `[BUMP]` without it comes back `required=#true`.
-        if meta.value_optional {
+        if meta.value_optional() {
             out.push_str(" required=#false");
         }
-        if let Some(validate) = meta.extra.validate {
+        if let Some(validate) = meta.validate() {
             write!(out, " validate={}", quoted(validate))?;
         }
-        if meta.extra.validate.is_some()
-            && let Some(error) = meta.extra.validate_error
+        if meta.validate().is_some()
+            && let Some(error) = meta.validate_error()
         {
             write!(out, " validate_error={}", quoted(error))?;
         }
-        if meta.choices.is_empty()
-            && meta.accepted_choices.is_empty()
-            && meta.extra.choice_details.is_empty()
+        if meta.choices().is_empty()
+            && meta.accepted_choices().is_empty()
+            && meta.choice_details().is_empty()
         {
             out.push('\n');
         } else {
             out.push_str(" {\n");
             write_choices(
                 out,
-                meta.choices,
-                meta.accepted_choices,
-                meta.extra.choice_aliases,
-                meta.extra.choice_details,
-                (meta.ignore_case, meta.allow_unknown_choices),
+                meta.choices(),
+                meta.accepted_choices(),
+                meta.choice_aliases(),
+                meta.choice_details(),
+                (meta.ignore_case(), meta.allow_unknown_choices()),
                 inner + 1,
             )?;
             indent(out, inner)?;
             out.push_str("}\n");
         }
-    } else if !meta.choices.is_empty()
-        || !meta.accepted_choices.is_empty()
-        || !meta.extra.choice_details.is_empty()
+    } else if !meta.choices().is_empty()
+        || !meta.accepted_choices().is_empty()
+        || !meta.choice_details().is_empty()
     {
         write_choices(
             out,
-            meta.choices,
-            meta.accepted_choices,
-            meta.extra.choice_aliases,
-            meta.extra.choice_details,
-            (meta.ignore_case, meta.allow_unknown_choices),
+            meta.choices(),
+            meta.accepted_choices(),
+            meta.choice_aliases(),
+            meta.choice_details(),
+            (meta.ignore_case(), meta.allow_unknown_choices()),
             inner,
         )?;
     }
@@ -3935,18 +4874,19 @@ fn write_help_hides(
 
 fn write_arg(
     out: &mut String,
-    meta: &ArgMeta<'_>,
+    meta: ArgMetaRef<'_>,
     depth: usize,
     canonical: Option<CanonicalSelector>,
 ) -> core::fmt::Result {
+    let arg = meta.arg();
     indent(out, depth)?;
-    let name = if meta.arg.name.is_empty() {
+    let name = if arg.name().is_empty() {
         "arg"
     } else {
-        meta.arg.name
+        arg.name()
     };
     write!(out, "arg {}", quoted(&arg_placeholder(name, meta)))?;
-    if let Some(sigil) = meta.arg.sigil {
+    if let Some(sigil) = arg.sigil() {
         write!(
             out,
             " sigil={}",
@@ -3954,51 +4894,51 @@ fn write_arg(
         )?;
     }
 
-    if let Some(help) = meta.help {
+    if let Some(help) = meta.help() {
         write!(out, " help={}", quoted(help))?;
     }
-    if meta.arg.sigil.is_some() {
-        if !meta.required {
+    if arg.sigil().is_some() {
+        if !meta.required() {
             out.push_str(" required=#false");
         }
-        if meta.arg.var {
+        if arg.var() {
             out.push_str(" var=#true");
         }
     }
-    if meta.hide {
+    if meta.hide() {
         out.push_str(" hide=#true");
     }
     write_help_hides(
         out,
-        meta.hide_default_value,
-        meta.hide_env,
-        meta.hide_env_values,
-        meta.hide_possible_values,
-        meta.hide_short_help,
-        meta.hide_long_help,
+        meta.hide_default_value(),
+        meta.hide_env(),
+        meta.hide_env_values(),
+        meta.hide_possible_values(),
+        meta.hide_short_help(),
+        meta.hide_long_help(),
     )?;
-    write_single_selectors(out, "conflicts", meta.conflicts, canonical)?;
-    if let Some(min) = meta.var_min {
+    write_single_selectors(out, "conflicts", meta.conflicts(), canonical)?;
+    if let Some(min) = meta.var_min() {
         write!(out, " var_min={min}")?;
     }
-    if let Some(max) = meta.var_max {
+    if let Some(max) = meta.var_max() {
         write!(out, " var_max={max}")?;
     }
-    if let Some(delimiter) = meta.delimiter {
+    if let Some(delimiter) = meta.delimiter() {
         write!(out, " delimiter={}", quoted(&delimiter.to_string()))?;
     }
-    if meta.arg.allow_negative_numbers {
+    if arg.allow_negative_numbers() {
         out.push_str(" allow_negative_numbers=#true");
     }
-    if let Some(terminator) = meta.arg.value_terminator {
+    if let Some(terminator) = arg.value_terminator() {
         write!(
             out,
             " value_terminator={}",
             quoted(::core::str::from_utf8(terminator).unwrap_or_default())
         )?;
     }
-    if meta.arg.double_dash != DoubleDash::Optional {
-        let mode = match meta.arg.double_dash {
+    if arg.double_dash() != DoubleDash::Optional {
+        let mode = match arg.double_dash() {
             DoubleDash::Required => "required",
             DoubleDash::Preserve => "preserve",
             DoubleDash::Automatic => "automatic",
@@ -4006,56 +4946,56 @@ fn write_arg(
         };
         write!(out, " double_dash={}", quoted(mode))?;
     }
-    if let Some(heading) = meta.help_heading {
+    if let Some(heading) = meta.help_heading() {
         write!(out, " help_heading={}", quoted(heading))?;
     }
-    if let Some(surface) = meta.surface {
+    if let Some(surface) = meta.surface() {
         write!(out, " surface={}", quoted(surface))?;
     }
-    write_single_list(out, "available_if", meta.available_if)?;
-    if let Some(order) = meta.display_order {
+    write_single_list(out, "available_if", meta.available_if())?;
+    if let Some(order) = meta.display_order() {
         write!(out, " display_order={order}")?;
     }
-    if let Some(env) = meta.env {
+    if let Some(env) = meta.env() {
         write!(out, " env={}", quoted(env))?;
     }
-    write_single_list(out, "env_fallback", meta.env_fallback)?;
-    write_single_list(out, "deprecated_env", meta.deprecated_env)?;
-    if let Some(validate) = meta.validate {
+    write_single_list(out, "env_fallback", meta.env_fallback())?;
+    write_single_list(out, "deprecated_env", meta.deprecated_env())?;
+    if let Some(validate) = meta.validate() {
         write!(out, " validate={}", quoted(validate))?;
     }
-    if meta.validate.is_some()
-        && let Some(error) = meta.validate_error
+    if meta.validate().is_some()
+        && let Some(error) = meta.validate_error()
     {
         write!(out, " validate_error={}", quoted(error))?;
     }
-    write_single_default(out, meta.default)?;
-    write_single_selectors(out, "requires", meta.requires, canonical)?;
-    write_single_selectors(out, "required_if", meta.required_if, canonical)?;
-    write_single_selectors(out, "required_unless", meta.required_unless, canonical)?;
+    write_single_default(out, meta.default())?;
+    write_single_selectors(out, "requires", meta.requires(), canonical)?;
+    write_single_selectors(out, "required_if", meta.required_if(), canonical)?;
+    write_single_selectors(out, "required_unless", meta.required_unless(), canonical)?;
     write_single_selectors(
         out,
         "required_unless_all",
-        meta.required_unless_all,
+        meta.required_unless_all(),
         canonical,
     )?;
 
-    let has_children = meta.long_help.is_some()
-        || !meta.admonitions.is_empty()
-        || !meta.choices.is_empty()
-        || !meta.accepted_choices.is_empty()
-        || !meta.choice_details.is_empty()
-        || meta.default.len() > 1
-        || meta.conflicts.len() > 1
-        || meta.requires.len() > 1
-        || meta.required_if.len() > 1
-        || !meta.required_if_eq.is_empty()
-        || !meta.required_if_eq_all.is_empty()
-        || meta.required_unless.len() > 1
-        || meta.required_unless_all.len() > 1
-        || meta.env_fallback.len() > 1
-        || meta.deprecated_env.len() > 1;
-    let has_children = has_children || meta.available_if.len() > 1;
+    let has_children = meta.long_help().is_some()
+        || !meta.admonitions().is_empty()
+        || !meta.choices().is_empty()
+        || !meta.accepted_choices().is_empty()
+        || !meta.choice_details().is_empty()
+        || meta.default().len() > 1
+        || meta.conflicts().len() > 1
+        || meta.requires().len() > 1
+        || meta.required_if().len() > 1
+        || !meta.required_if_eq().is_empty()
+        || !meta.required_if_eq_all().is_empty()
+        || meta.required_unless().len() > 1
+        || meta.required_unless_all().len() > 1
+        || meta.env_fallback().len() > 1
+        || meta.deprecated_env().len() > 1
+        || meta.available_if().len() > 1;
     if !has_children {
         out.push('\n');
         return Ok(());
@@ -4063,11 +5003,11 @@ fn write_arg(
 
     out.push_str(" {\n");
     let inner = depth + 1;
-    if let Some(long_help) = meta.long_help {
+    if let Some(long_help) = meta.long_help() {
         indent(out, inner)?;
         writeln!(out, "long_help {}", quoted(long_help))?;
     }
-    for admonition in meta.admonitions {
+    for admonition in meta.admonitions() {
         indent(out, inner)?;
         let kind = match admonition.kind {
             AdmonitionKind::Note => "note",
@@ -4075,17 +5015,17 @@ fn write_arg(
         };
         writeln!(out, "{kind} {}", quoted(admonition.text))?;
     }
-    if meta.conflicts.len() > 1 {
+    if meta.conflicts().len() > 1 {
         indent(out, inner)?;
         out.push_str("conflicts");
-        for conflict in meta.conflicts {
+        for conflict in meta.conflicts() {
             write!(out, " {}", quoted(portable_selector(conflict, canonical)))?;
         }
         out.push('\n');
     }
-    write_many_selectors(out, "requires", meta.requires, inner, canonical)?;
-    write_many_selectors(out, "required_if", meta.required_if, inner, canonical)?;
-    for condition in meta.required_if_eq {
+    write_many_selectors(out, "requires", meta.requires(), inner, canonical)?;
+    write_many_selectors(out, "required_if", meta.required_if(), inner, canonical)?;
+    for condition in meta.required_if_eq() {
         indent(out, inner)?;
         writeln!(
             out,
@@ -4094,10 +5034,10 @@ fn write_arg(
             quoted(condition.value)
         )?;
     }
-    if !meta.required_if_eq_all.is_empty() {
+    if !meta.required_if_eq_all().is_empty() {
         indent(out, inner)?;
         out.push_str("required_if_eq_all");
-        for condition in meta.required_if_eq_all {
+        for condition in meta.required_if_eq_all() {
             write!(
                 out,
                 " {} {}",
@@ -4110,28 +5050,28 @@ fn write_arg(
     write_many_selectors(
         out,
         "required_unless",
-        meta.required_unless,
+        meta.required_unless(),
         inner,
         canonical,
     )?;
     write_many_selectors(
         out,
         "required_unless_all",
-        meta.required_unless_all,
+        meta.required_unless_all(),
         inner,
         canonical,
     )?;
-    write_many_list(out, "env_fallback", meta.env_fallback, inner)?;
-    write_many_list(out, "deprecated_env", meta.deprecated_env, inner)?;
-    write_many_list(out, "available_if", meta.available_if, inner)?;
-    write_many_defaults(out, meta.default, inner)?;
+    write_many_list(out, "env_fallback", meta.env_fallback(), inner)?;
+    write_many_list(out, "deprecated_env", meta.deprecated_env(), inner)?;
+    write_many_list(out, "available_if", meta.available_if(), inner)?;
+    write_many_defaults(out, meta.default(), inner)?;
     write_choices(
         out,
-        meta.choices,
-        meta.accepted_choices,
-        meta.choice_aliases,
-        meta.choice_details,
-        (meta.ignore_case, meta.allow_unknown_choices),
+        meta.choices(),
+        meta.accepted_choices(),
+        meta.choice_aliases(),
+        meta.choice_details(),
+        (meta.ignore_case(), meta.allow_unknown_choices()),
         inner,
     )?;
     indent(out, depth)?;
@@ -4206,15 +5146,17 @@ fn write_many_selectors(
 /// Several cannot: KDL properties are unique per node, so `default="a"
 /// default="b"` keeps only the last one. Those go in a child block instead, which
 /// is what [`write_many_defaults`] emits.
-fn write_single_default(out: &mut String, defaults: &[&str]) -> core::fmt::Result {
-    if let [only] = defaults {
+fn write_single_default(out: &mut String, mut defaults: StrList<'_>) -> core::fmt::Result {
+    if let Some(only) = defaults.next()
+        && defaults.next().is_none()
+    {
         write!(out, " default={}", quoted(only))?;
     }
     Ok(())
 }
 
 /// Several defaults, as `default { "a"; "b" }`.
-fn write_many_defaults(out: &mut String, defaults: &[&str], depth: usize) -> core::fmt::Result {
+fn write_many_defaults(out: &mut String, defaults: StrList<'_>, depth: usize) -> core::fmt::Result {
     if defaults.len() < 2 {
         return Ok(());
     }
@@ -4372,11 +5314,11 @@ fn write_choices(
 }
 
 /// The `-s --long` form a spec uses to declare a flag.
-fn flag_forms(meta: &FlagMeta<'_>) -> String {
-    let flag = meta.flag;
+fn flag_forms(meta: FlagMetaRef<'_>) -> String {
+    let flag = meta.flag();
     let mut forms = String::new();
-    for short in flag.shorts {
-        if meta.extra.hidden_shorts.contains(short) {
+    for short in flag.shorts() {
+        if meta.hidden_shorts().contains(short) {
             continue;
         }
         if !forms.is_empty() {
@@ -4387,8 +5329,8 @@ fn flag_forms(meta: &FlagMeta<'_>) -> String {
         forms.push('-');
         forms.push(*short as char);
     }
-    for long in flag.longs {
-        if meta.extra.hidden_longs.contains(long) {
+    for long in flag.longs() {
+        if meta.hidden_longs().contains(&long) {
             continue;
         }
         if !forms.is_empty() {
@@ -4398,7 +5340,7 @@ fn flag_forms(meta: &FlagMeta<'_>) -> String {
         forms.push_str(long);
     }
     if forms.is_empty() {
-        forms.push_str(flag.name);
+        forms.push_str(flag.name());
         forms.push(':');
     }
     forms
@@ -4419,48 +5361,48 @@ fn exact_arity(min: Option<u32>, max: Option<u32>) -> Option<usize> {
 }
 
 /// A positional's placeholder: angle brackets when required, square when not.
-fn arg_placeholder(name: &str, meta: &ArgMeta<'_>) -> String {
-    let sigil = meta
-        .arg
-        .sigil
+fn arg_placeholder(name: &str, meta: ArgMetaRef<'_>) -> String {
+    let arg = meta.arg();
+    let sigil = arg
+        .sigil()
         .and_then(|value| ::core::str::from_utf8(value).ok())
         .unwrap_or_default();
     let name = format!("{sigil}{name}");
-    if let Some(arity) =
-        exact_arity(meta.var_min, meta.var_max).filter(|n| *n > 1 && meta.value_names.len() <= 1)
+    if let Some(arity) = exact_arity(meta.var_min(), meta.var_max())
+        .filter(|n| *n > 1 && meta.value_names().len() <= 1)
     {
         let values = (0..arity)
-            .map(|_| placeholder(&name, false, !meta.required))
+            .map(|_| placeholder(&name, false, !meta.required()))
             .collect::<Vec<_>>()
             .join(" ");
         return values;
     }
-    if meta.value_names.len() > 1 {
-        let (open, close) = if meta.required {
+    if meta.value_names().len() > 1 {
+        let (open, close) = if meta.required() {
             ('<', '>')
         } else {
             ('[', ']')
         };
         let values = meta
-            .value_names
+            .value_names()
             .iter()
             .map(|value_name| format!("{open}{sigil}{value_name}{close}"))
             .collect::<Vec<_>>()
             .join(" ");
-        return if meta.arg.double_dash == DoubleDash::Required {
+        return if arg.double_dash() == DoubleDash::Required {
             format!("-- {values}")
         } else {
             values
         };
     }
-    let ellipsis = if meta.arg.var && meta.arg.sigil.is_some() {
+    let ellipsis = if arg.var() && arg.sigil().is_some() {
         "…"
-    } else if meta.arg.var {
+    } else if arg.var() {
         "..."
     } else {
         ""
     };
-    if meta.required {
+    if meta.required() {
         format!("<{name}>{ellipsis}")
     } else {
         format!("[{name}]{ellipsis}")
@@ -4765,9 +5707,9 @@ pub trait ArgGroup: Sized {
     ///
     /// A `const` for the same reason [`CommandArgs::COMMAND`] is: the tables stay `static`
     /// all the way down, so nothing is built at run time to start a parse.
-    const FLAGS: &'static [&'static Flag<'static>];
-    /// Metadata for [`FLAGS`](Self::FLAGS), in the same order.
-    const FLAG_METAS: &'static [FlagMeta<'static>];
+    const FLAG_TABLE: &'static FlagTable<'static>;
+    /// Metadata for [`FLAG_TABLE`](Self::FLAG_TABLE), in the same order.
+    const FLAG_META_TABLE: &'static FlagMetaTable<'static>;
     /// The selectors naming [`FLAGS`](Self::FLAGS), for [`GroupMeta::members`].
     const MEMBERS: &'static [&'static str];
     /// Whether every member occurrence is retained rather than enforcing exclusivity.
@@ -5075,16 +6017,16 @@ where
     while let Some(event) = parser.next_event() {
         let event = event?;
         if let crate::Event::Flag { flag, .. } = &event {
-            if crate::is_help_flag(flag) {
-                if flag.action == crate::ArgAction::HelpAll {
+            if crate::is_help_flag(*flag) {
+                if flag.action() == crate::ArgAction::HelpAll {
                     return Err(crate::Error::HelpAll {
                         cmd: parser.command(),
                     });
                 }
-                let long = match flag.action {
+                let long = match flag.action() {
                     crate::ArgAction::HelpShort => false,
                     crate::ArgAction::HelpLong => true,
-                    crate::ArgAction::Help => !flag.longs.is_empty(),
+                    crate::ArgAction::Help => !flag.longs().is_empty(),
                     _ => false,
                 };
                 return Err(crate::Error::Help {
@@ -5092,16 +6034,16 @@ where
                     long,
                 });
             }
-            if crate::is_version_flag(flag) {
+            if crate::is_version_flag(*flag) {
                 return Err(crate::Error::Version {
-                    long: !flag.longs.is_empty(),
+                    long: !flag.longs().is_empty(),
                 });
             }
         }
         T::apply(&mut partial, &event);
     }
 
-    if parser.command().arg_required_else_help && parser.command_start() == argv.len() {
+    if parser.command().arg_required_else_help() && parser.command_start() == argv.len() {
         return Err(crate::Error::MissingArgsHelp {
             cmd: parser.command(),
         });
@@ -5188,7 +6130,7 @@ pub trait CommandArgs: Sized {
     #[doc(hidden)]
     fn flag_type_id(
         partial: &Self::Partial,
-        flag: &crate::Flag<'_>,
+        flag: crate::FlagRef<'_>,
     ) -> Option<::core::any::TypeId> {
         let _ = (partial, flag);
         None
@@ -5534,52 +6476,37 @@ pub trait ViewCommandArgs<O>: CommandArgs {
 pub const fn flag_selector_count(command: &Command<'_>, selector: &str) -> usize {
     let selector = selector.as_bytes();
     let mut count = 0;
-    let mut i = 0;
-    while i < command.flags.len() {
-        let flag = command.flags[i];
-        let mut matched = false;
-        if selector.len() == 2 && selector[0] == b'-' && selector[1] != b'-' {
-            let mut short = 0;
-            while short < flag.shorts.len() {
-                if flag.shorts[short] == selector[1] {
+    let mut t = 0;
+    while t < command.flag_tables.len() {
+        let table = command.flag_tables[t];
+        let mut i = 0;
+        while i < table.flags.len() {
+            let flag = &table.flags[i];
+            let mut matched = false;
+            if selector.len() == 2 && selector[0] == b'-' && selector[1] != b'-' {
+                if flag.shorts.const_contains_byte(table.bytes, selector[1]) {
                     matched = true;
                 }
-                short += 1;
-            }
-        } else if selector.len() > 2 && selector[0] == b'-' && selector[1] == b'-' {
-            let mut long = 0;
-            while long < flag.longs.len() {
-                if long_selector_equal(selector, flag.longs[long].as_bytes()) {
-                    matched = true;
-                }
-                long += 1;
-            }
-            if let Some(negate) = flag.negate
-                && long_selector_equal(selector, negate.as_bytes())
+            } else if selector.len() > 2
+                && selector[0] == b'-'
+                && selector[1] == b'-'
+                && (flag
+                    .longs
+                    .const_list_matches_long_selector(table.strings, selector)
+                    || flag
+                        .negate
+                        .const_matches_long_selector(table.strings, selector))
             {
                 matched = true;
             }
+            if matched {
+                count += 1;
+            }
+            i += 1;
         }
-        if matched {
-            count += 1;
-        }
-        i += 1;
+        t += 1;
     }
     count
-}
-
-const fn long_selector_equal(selector: &[u8], name: &[u8]) -> bool {
-    if selector.len() != name.len() + 2 {
-        return false;
-    }
-    let mut i = 0;
-    while i < name.len() {
-        if selector[i + 2] != name[i] {
-            return false;
-        }
-        i += 1;
-    }
-    true
 }
 
 /// An enum whose variants are a command's subcommands.
@@ -5639,7 +6566,7 @@ pub trait Subcommands: Sized {
     fn flag_type_id(
         partial: &Self::Partial,
         selected: Option<usize>,
-        flag: &crate::Flag<'_>,
+        flag: crate::FlagRef<'_>,
     ) -> Option<::core::any::TypeId> {
         let _ = (partial, selected, flag);
         None
@@ -5844,18 +6771,20 @@ mod tests {
 
     #[test]
     fn composed_relationship_selectors_count_flag_spellings() {
-        static FIRST: Flag = Flag {
-            longs: &["first", "alias"],
-            shorts: b"f",
-            negate: Some("no-first"),
-            ..Flag::BOOL
-        };
-        static SECOND: Flag = Flag {
-            longs: &["second"],
-            ..Flag::BOOL
-        };
+        static FLAGS: FlagTable<'static> = crate::flag_table![
+            crate::FlagDef {
+                longs: &["first", "alias"],
+                shorts: b"f",
+                negate: Some("no-first"),
+                ..crate::FlagDef::BOOL
+            },
+            crate::FlagDef {
+                longs: &["second"],
+                ..crate::FlagDef::BOOL
+            },
+        ];
         static COMMAND: Command = Command {
-            flags: &[&FIRST, &SECOND],
+            flag_tables: &[&FLAGS],
             ..Command::EMPTY
         };
         assert_eq!(flag_selector_count(&COMMAND, "--first"), 1);
@@ -5993,22 +6922,28 @@ mod tests {
     #[test]
     #[cfg(feature = "complete")]
     fn generated_completer_bridges_preserve_the_argv_vector() {
-        static ARG: Arg = Arg {
+        static ARGS: ArgTable<'static> = crate::arg_table![crate::ArgDef {
             name: "ARG",
-            ..Arg::REQUIRED
-        };
-        static ARG_META: ArgMeta = ArgMeta {
-            arg: &ARG,
+            ..crate::ArgDef::REQUIRED
+        }];
+        static ARG_EXTRA: ArgExtra<'static> = ArgExtra {
             complete: Some(test_completer),
-            ..ArgMeta::EMPTY
+            ..ArgExtra::EMPTY
         };
+        static ARG_METAS: ArgMetaTable<'static> = crate::arg_meta_table!(
+            &ARGS,
+            [ArgMetaDef {
+                extra: Some(&ARG_EXTRA),
+                ..ArgMetaDef::EMPTY
+            }]
+        );
         static COMMAND: Command = Command {
-            args: &[&ARG],
+            arg_tables: &[&ARGS],
             ..Command::EMPTY
         };
         static META: CommandMeta = CommandMeta {
             cmd: &COMMAND,
-            args: &[ARG_META],
+            arg_meta_tables: &[&ARG_METAS],
             ..CommandMeta::EMPTY
         };
         static SPEC: Spec = Spec {
@@ -6091,43 +7026,43 @@ mod tests {
         // The arrangement `flatten` makes possible and neither expansion can see: an
         // unbounded variadic declared in one struct and an argument after it in another. The
         // derive checks this within a struct; across the boundary it has no way to.
-        static FILES: Arg = Arg {
+        static FILES: ArgTable<'static> = crate::arg_table![crate::ArgDef {
             name: "files",
-            ..Arg::VAR
-        };
-        static AFTER: Arg = Arg {
+            ..crate::ArgDef::VAR
+        }];
+        static AFTER: ArgTable<'static> = crate::arg_table![crate::ArgDef {
             name: "after",
-            ..Arg::REQUIRED
-        };
+            ..crate::ArgDef::REQUIRED
+        }];
         static BROKEN: Command = Command {
             name: "ex",
-            args: &[&FILES, &AFTER],
+            arg_tables: &[&FILES, &AFTER],
             ..Command::EMPTY
         };
         assert_eq!(unfillable_arg(&BROKEN), Some("after"));
 
         // A bound stops the variadic, so what follows is reachable.
-        static BOUNDED: Arg = Arg {
+        static BOUNDED: ArgTable<'static> = crate::arg_table![crate::ArgDef {
             name: "files",
             var_max: Some(2),
-            ..Arg::VAR
-        };
+            ..crate::ArgDef::VAR
+        }];
         static WITH_BOUND: Command = Command {
             name: "ex",
-            args: &[&BOUNDED, &AFTER],
+            arg_tables: &[&BOUNDED, &AFTER],
             ..Command::EMPTY
         };
         assert_eq!(unfillable_arg(&WITH_BOUND), None);
 
         // So does a `--`, which is what mise's `run`, `exec` and `git` rely on.
-        static PAST_SEPARATOR: Arg = Arg {
+        static PAST_SEPARATOR: ArgTable<'static> = crate::arg_table![crate::ArgDef {
             name: "args_last",
             double_dash: DoubleDash::Required,
-            ..Arg::VAR
-        };
+            ..crate::ArgDef::VAR
+        }];
         static WITH_SEPARATOR: Command = Command {
             name: "ex",
-            args: &[&FILES, &PAST_SEPARATOR],
+            arg_tables: &[&FILES, &PAST_SEPARATOR],
             ..Command::EMPTY
         };
         assert_eq!(unfillable_arg(&WITH_SEPARATOR), None);
@@ -6135,7 +7070,7 @@ mod tests {
         // But only one separator exists, so nothing can follow the variadic behind it.
         static AFTER_THE_SEPARATOR: Command = Command {
             name: "ex",
-            args: &[&PAST_SEPARATOR, &AFTER],
+            arg_tables: &[&PAST_SEPARATOR, &AFTER],
             ..Command::EMPTY
         };
         assert_eq!(unfillable_arg(&AFTER_THE_SEPARATOR), Some("after"));
@@ -6144,29 +7079,29 @@ mod tests {
         // `--` never ends anything, so the argument waiting for one waits forever. The derive
         // refuses this within one struct; here is where the same layout is caught when the two
         // halves are on either side of a `#[usage(flatten)]` and neither expansion can see it.
-        static KEEPS_SEPARATOR: Arg = Arg {
+        static KEEPS_SEPARATOR: ArgTable<'static> = crate::arg_table![crate::ArgDef {
             name: "kept",
             double_dash: DoubleDash::Preserve,
-            ..Arg::VAR
-        };
+            ..crate::ArgDef::VAR
+        }];
         static SEPARATOR_KEPT: Command = Command {
             name: "ex",
-            args: &[&KEEPS_SEPARATOR, &PAST_SEPARATOR],
+            arg_tables: &[&KEEPS_SEPARATOR, &PAST_SEPARATOR],
             ..Command::EMPTY
         };
         assert_eq!(unfillable_arg(&SEPARATOR_KEPT), Some("args_last"));
 
         // And a bound puts it back, `preserve` or not: the variadic hands over once it is full,
         // so what follows is reachable without needing a separator at all.
-        static KEEPS_SEPARATOR_BOUNDED: Arg = Arg {
+        static KEEPS_SEPARATOR_BOUNDED: ArgTable<'static> = crate::arg_table![crate::ArgDef {
             name: "kept",
             double_dash: DoubleDash::Preserve,
             var_max: Some(2),
-            ..Arg::VAR
-        };
+            ..crate::ArgDef::VAR
+        }];
         static BOUNDED_KEEPER: Command = Command {
             name: "ex",
-            args: &[&KEEPS_SEPARATOR_BOUNDED, &PAST_SEPARATOR],
+            arg_tables: &[&KEEPS_SEPARATOR_BOUNDED, &PAST_SEPARATOR],
             ..Command::EMPTY
         };
         assert_eq!(unfillable_arg(&BOUNDED_KEEPER), None);
@@ -6409,27 +7344,28 @@ mod tests {
 
     #[test]
     fn flag_forms_lists_shorts_then_longs() {
-        static F: Flag = Flag {
+        static FLAGS: FlagTable<'static> = crate::flag_table![crate::FlagDef {
             longs: &["jobs", "workers"],
             shorts: b"jw",
-            ..Flag::VALUE
+            ..crate::FlagDef::VALUE
+        }];
+        static EXTRA: FlagExtra<'static> = FlagExtra {
+            hidden_shorts: b"w",
+            hidden_longs: &["workers"],
+            ..FlagExtra::EMPTY
         };
-        assert_eq!(
-            flag_forms(&FlagMeta {
-                flag: &F,
-                extra: &FlagExtra {
-                    hidden_shorts: b"w",
-                    hidden_longs: &["workers"],
-                    ..FlagExtra::EMPTY
-                },
-                ..FlagMeta::EMPTY
-            }),
-            "-j --jobs"
+        static METAS: FlagMetaTable<'static> = crate::flag_meta_table!(
+            &FLAGS,
+            [FlagMetaDef {
+                extra: Some(&EXTRA),
+                ..FlagMetaDef::EMPTY
+            }]
         );
+        assert_eq!(flag_forms(FlagMetaRef::new(&METAS, 0)), "-j --jobs");
     }
 
     #[test]
-    fn flags_without_extras_share_one_instance() {
+    fn flags_without_extras_return_none() {
         const NOTHING: FlagExtra<'static> = FlagExtra::EMPTY;
         const DEPRECATED: FlagExtra<'static> = FlagExtra {
             deprecated: Some("use --new"),
@@ -6439,16 +7375,34 @@ mod tests {
             hide_env_values: true,
             ..FlagExtra::EMPTY
         };
-        assert!(core::ptr::eq(FlagExtra::shared(&NOTHING), &NO_FLAG_EXTRA));
-        assert!(core::ptr::eq(FlagMeta::EMPTY.extra, &NO_FLAG_EXTRA));
+        assert!(FlagExtra::shared(&NOTHING).is_none());
+        assert!(FlagMeta::EMPTY.extra.is_none());
         // Anything declared, even a lone `bool`, keeps the flag's own copy.
         for declared in [&DEPRECATED, &HIDDEN_VALUES] {
-            assert!(core::ptr::eq(FlagExtra::shared(declared), declared));
+            assert!(core::ptr::eq(
+                FlagExtra::shared(declared).unwrap(),
+                declared
+            ));
         }
     }
 
     #[test]
-    fn commands_without_extras_share_one_instance() {
+    fn args_without_extras_return_none() {
+        const NOTHING: ArgExtra<'static> = ArgExtra::EMPTY;
+        const VALIDATED: ArgExtra<'static> = ArgExtra {
+            validate: Some("len > 0"),
+            ..ArgExtra::EMPTY
+        };
+        assert!(ArgExtra::shared(&NOTHING).is_none());
+        assert!(ArgMeta::EMPTY.extra.is_none());
+        assert!(core::ptr::eq(
+            ArgExtra::shared(&VALIDATED).unwrap(),
+            &VALIDATED
+        ));
+    }
+
+    #[test]
+    fn commands_without_extras_return_none() {
         const NOTHING: CommandExtra<'static> = CommandExtra::EMPTY;
         const DEPRECATED: CommandExtra<'static> = CommandExtra {
             deprecated: Some("use `new`"),
@@ -6466,14 +7420,14 @@ mod tests {
             }],
             ..CommandExtra::EMPTY
         };
-        assert!(core::ptr::eq(
-            CommandExtra::shared(&NOTHING),
-            &NO_COMMAND_EXTRA
-        ));
-        assert!(core::ptr::eq(CommandMeta::EMPTY.extra, &NO_COMMAND_EXTRA));
+        assert!(CommandExtra::shared(&NOTHING).is_none());
+        assert!(CommandMeta::EMPTY.extra.is_none());
         // Anything declared, even a lone `bool`, keeps the command's own copy.
         for declared in [&DEPRECATED, &REQUIRED, &EXAMPLES] {
-            assert!(core::ptr::eq(CommandExtra::shared(declared), declared));
+            assert!(core::ptr::eq(
+                CommandExtra::shared(declared).unwrap(),
+                declared
+            ));
         }
     }
 
@@ -6481,76 +7435,89 @@ mod tests {
     fn getters_read_through_the_cold_half() {
         // Neighbouring fields of the same type get distinct values, so a getter that returns
         // its sibling fails here.
-        const FLAG: FlagMeta<'static> = FlagMeta {
-            help: Some("short"),
-            long_help: Some("long"),
-            extra: &FlagExtra {
-                env_fallback: &["OLD_PATH"],
-                deprecated_env: &["OLDER_PATH"],
-                ..FlagExtra::EMPTY
-            },
-            ..FlagMeta::EMPTY
+        static FLAGS: FlagTable<'static> = crate::flag_table![crate::FlagDef::BOOL];
+        static FLAG_EXTRA: FlagExtra<'static> = FlagExtra {
+            env_fallback: &["OLD_PATH"],
+            deprecated_env: &["OLDER_PATH"],
+            ..FlagExtra::EMPTY
+        };
+        static FLAG_METAS: FlagMetaTable<'static> = crate::flag_meta_table!(
+            &FLAGS,
+            [FlagMetaDef {
+                help: Some("short"),
+                long_help: Some("long"),
+                extra: Some(&FLAG_EXTRA),
+                ..FlagMetaDef::EMPTY
+            }]
+        );
+        static CMD_EXTRA: CommandExtra<'static> = CommandExtra {
+            deprecated: Some("use `new`"),
+            deprecated_warn_at: Some("7.0"),
+            ..CommandExtra::EMPTY
         };
         const CMD: CommandMeta<'static> = CommandMeta {
             about: Some("run it"),
             long_about: Some("run it, at length"),
-            extra: &CommandExtra {
-                deprecated: Some("use `new`"),
-                deprecated_warn_at: Some("7.0"),
-                ..CommandExtra::EMPTY
-            },
+            extra: Some(&CMD_EXTRA),
             ..CommandMeta::EMPTY
         };
-        const ARG: ArgMeta<'static> = ArgMeta {
-            help: Some("the input"),
-            long_help: Some("the input, at length"),
-            ..ArgMeta::EMPTY
-        };
-        // Every read is a `const` item, so a getter that stops being `const fn` fails here
-        // rather than in an adopter's static.
-        const FLAG_HELP: Option<&str> = FLAG.help();
-        const FLAG_LONG_HELP: Option<&str> = FLAG.long_help();
-        const FLAG_ENV_FALLBACK: &[&str] = FLAG.env_fallback();
-        const FLAG_DEPRECATED_ENV: &[&str] = FLAG.deprecated_env();
+        static ARGS: ArgTable<'static> = crate::arg_table![crate::ArgDef::REQUIRED];
+        static ARG_METAS: ArgMetaTable<'static> = crate::arg_meta_table!(
+            &ARGS,
+            [ArgMetaDef {
+                help: Some("the input"),
+                long_help: Some("the input, at length"),
+                ..ArgMetaDef::EMPTY
+            }]
+        );
+        let flag = FlagMetaRef::new(&FLAG_METAS, 0);
+        let arg = ArgMetaRef::new(&ARG_METAS, 0);
         const CMD_ABOUT: Option<&str> = CMD.about();
         const CMD_LONG_ABOUT: Option<&str> = CMD.long_about();
         const CMD_DEPRECATED: Option<&str> = CMD.deprecated();
         const CMD_DEPRECATED_WARN_AT: Option<&str> = CMD.deprecated_warn_at();
-        const ARG_HELP: Option<&str> = ARG.help();
-        const ARG_LONG_HELP: Option<&str> = ARG.long_help();
-        assert_eq!(FLAG_HELP, Some("short"));
-        assert_eq!(FLAG_LONG_HELP, Some("long"));
-        assert_eq!(FLAG_ENV_FALLBACK, ["OLD_PATH"]);
-        assert_eq!(FLAG_DEPRECATED_ENV, ["OLDER_PATH"]);
+        assert_eq!(flag.help(), Some("short"));
+        assert_eq!(flag.long_help(), Some("long"));
+        assert_eq!(flag.env_fallback(), ["OLD_PATH"]);
+        assert_eq!(flag.deprecated_env(), ["OLDER_PATH"]);
         assert_eq!(CMD_ABOUT, Some("run it"));
         assert_eq!(CMD_LONG_ABOUT, Some("run it, at length"));
         assert_eq!(CMD_DEPRECATED, Some("use `new`"));
         assert_eq!(CMD_DEPRECATED_WARN_AT, Some("7.0"));
-        assert_eq!(ARG_HELP, Some("the input"));
-        assert_eq!(ARG_LONG_HELP, Some("the input, at length"));
+        assert_eq!(arg.help(), Some("the input"));
+        assert_eq!(arg.long_help(), Some("the input, at length"));
     }
 
     #[test]
     fn placeholders_show_arity_and_optionality() {
-        static REQ: Arg = Arg {
-            name: "file",
-            ..Arg::REQUIRED
-        };
-        static VAR: Arg = Arg {
-            name: "rest",
-            ..Arg::VAR
-        };
-        let required = ArgMeta {
-            arg: &REQ,
-            ..ArgMeta::EMPTY
-        };
-        let optional_var = ArgMeta {
-            arg: &VAR,
-            required: false,
-            ..ArgMeta::EMPTY
-        };
-        assert_eq!(arg_placeholder("file", &required), "<file>");
-        assert_eq!(arg_placeholder("rest", &optional_var), "[rest]...");
+        static ARGS: ArgTable<'static> = crate::arg_table![
+            crate::ArgDef {
+                name: "file",
+                ..crate::ArgDef::REQUIRED
+            },
+            crate::ArgDef {
+                name: "rest",
+                ..crate::ArgDef::VAR
+            },
+        ];
+        static METAS: ArgMetaTable<'static> = crate::arg_meta_table!(
+            &ARGS,
+            [
+                ArgMetaDef::EMPTY,
+                ArgMetaDef {
+                    required: false,
+                    ..ArgMetaDef::EMPTY
+                },
+            ]
+        );
+        assert_eq!(
+            arg_placeholder("file", ArgMetaRef::new(&METAS, 0)),
+            "<file>"
+        );
+        assert_eq!(
+            arg_placeholder("rest", ArgMetaRef::new(&METAS, 1)),
+            "[rest]..."
+        );
         assert_eq!(placeholder("n", false, false), "<n>");
         assert_eq!(placeholder("pattern", true, false), "<pattern>...");
         assert_eq!(placeholder("BUMP", false, true), "[BUMP]");

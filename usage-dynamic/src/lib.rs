@@ -733,7 +733,7 @@ impl<'a> Builder<'a> {
             // there — so nothing downstream has to know where a spec came from.
             spec.restamp();
             let (parent, parent_meta) = resolve_parent(host.root, &requested_parent)?;
-            if !parent_meta.cmd.external_subcommand {
+            if !parent_meta.cmd.external_subcommand() {
                 return Err(Error::ParentNotExternal(parent));
             }
             let name = if spec.name.trim().is_empty() {
@@ -763,9 +763,9 @@ impl<'a> Builder<'a> {
             for command in parent_meta.subcommands {
                 static_forms.insert(command.cmd.name);
                 static_forms.extend(command.cmd.aliases.iter().copied());
-                static_forms.extend(command.extra.hidden_aliases.iter().copied());
+                static_forms.extend(command.hidden_aliases().iter().copied());
             }
-            if !parent_meta.cmd.disable_help_subcommand {
+            if !parent_meta.cmd.disable_help_subcommand() {
                 static_forms.insert("help");
             }
             let parent_claimed = claimed.entry(parent.clone()).or_default();
@@ -843,7 +843,7 @@ fn resolve_parent<'a>(
                 || candidate.cmd.aliases.contains(&component)
                 // A hidden alias is one the CLI answers to, and an application naming its own
                 // static command is not "a user" being kept from an old spelling.
-                || candidate.extra.hidden_aliases.contains(&component)
+                || candidate.hidden_aliases().contains(&component)
         }) else {
             return Err(Error::MissingParent(requested.to_owned()));
         };

@@ -13,110 +13,114 @@
 
 use usage::Spec as LibSpec;
 use usage_argv::spec::{
-    ArgMeta, CommandExtra, CommandMeta, Effect, Example, ExitCodeMeta, FlagExtra, FlagMeta,
-    Framing, OutputMeta, Spec,
+    ArgExtra, ArgMetaDef, ArgMetaTable, CM_HIDE, CommandExtra, CommandMeta, Effect, Example,
+    ExitCodeMeta, FlagExtra, FlagMetaDef, FlagMetaTable, Framing, OutputMeta, Spec,
 };
-use usage_argv::{Arg, Command, DoubleDash, Flag};
+use usage_argv::{ArgDef, ArgTable, Command, DoubleDash, FlagDef, FlagTable};
 
-static JOBS: Flag = Flag {
-    key: 1,
-    name: "jobs",
-    longs: &["jobs"],
-    shorts: b"j",
-    global: true,
-    ..Flag::VALUE
-};
-static COLOR: Flag = Flag {
-    key: 2,
-    name: "color",
-    longs: &["color"],
-    negate: Some("no-color"),
-    ..Flag::BOOL
-};
-static VERBOSE: Flag = Flag {
-    key: 3,
-    name: "verbose",
-    longs: &["verbose"],
-    shorts: b"v",
-    ..Flag::BOOL
-};
-static INCLUDE: Flag = Flag {
-    key: 4,
-    name: "include",
-    longs: &["include"],
-    variadic: true,
-    ..Flag::VALUE
-};
-static SHELL: Flag = Flag {
-    key: 5,
-    name: "shell",
-    longs: &["shell"],
-    ..Flag::VALUE
-};
-static FORCE: Flag = Flag {
-    key: 6,
-    name: "force",
-    longs: &["force"],
-    shorts: b"f",
-    ..Flag::BOOL
-};
-static PRUNE: Flag = Flag {
-    key: 7,
-    name: "prune",
-    longs: &["prune"],
-    ..Flag::BOOL
-};
-/// The value-taking flag `install`'s outputs are selected with.
-static FORMAT: Flag = Flag {
-    key: 20,
-    name: "format",
-    longs: &["format"],
-    ..Flag::VALUE
-};
-static PATHS: Flag = Flag {
-    key: 8,
-    name: "paths",
-    longs: &["paths"],
-    ..Flag::VALUE
-};
+static ROOT_FLAGS: FlagTable<'static> = usage_argv::flag_table![
+    FlagDef {
+        key: 1,
+        name: "jobs",
+        longs: &["jobs"],
+        shorts: b"j",
+        global: true,
+        ..FlagDef::VALUE
+    },
+    FlagDef {
+        key: 2,
+        name: "color",
+        longs: &["color"],
+        negate: Some("no-color"),
+        ..FlagDef::BOOL
+    },
+    FlagDef {
+        key: 3,
+        name: "verbose",
+        longs: &["verbose"],
+        shorts: b"v",
+        ..FlagDef::BOOL
+    },
+    FlagDef {
+        key: 4,
+        name: "include",
+        longs: &["include"],
+        variadic: true,
+        ..FlagDef::VALUE
+    },
+    FlagDef {
+        key: 5,
+        name: "shell",
+        longs: &["shell"],
+        ..FlagDef::VALUE
+    },
+    FlagDef {
+        key: 7,
+        name: "prune",
+        longs: &["prune"],
+        ..FlagDef::BOOL
+    },
+    FlagDef {
+        key: 8,
+        name: "paths",
+        longs: &["paths"],
+        ..FlagDef::VALUE
+    },
+];
+static INSTALL_FLAGS: FlagTable<'static> = usage_argv::flag_table![
+    FlagDef {
+        key: 6,
+        name: "force",
+        longs: &["force"],
+        shorts: b"f",
+        ..FlagDef::BOOL
+    },
+    // The value-taking flag `install`'s outputs are selected with.
+    FlagDef {
+        key: 20,
+        name: "format",
+        longs: &["format"],
+        ..FlagDef::VALUE
+    },
+];
 
-static FILE: Arg = Arg {
+static FILE_ARGS: ArgTable<'static> = usage_argv::arg_table![ArgDef {
     key: 10,
     name: "file",
-    ..Arg::REQUIRED
-};
-static MODE: Arg = Arg {
+    ..ArgDef::REQUIRED
+}];
+static MODE_ARGS: ArgTable<'static> = usage_argv::arg_table![ArgDef {
     key: 11,
     name: "mode",
-    ..Arg::REQUIRED
-};
-static PASSTHROUGH: Arg = Arg {
+    ..ArgDef::REQUIRED
+}];
+static PASSTHROUGH_ARGS: ArgTable<'static> = usage_argv::arg_table![ArgDef {
     key: 12,
     name: "cmd",
     double_dash: DoubleDash::Required,
-    ..Arg::VAR
-};
-static TOOL: Arg = Arg {
+    ..ArgDef::VAR
+}];
+static TOOL_ARGS: ArgTable<'static> = usage_argv::arg_table![ArgDef {
     key: 13,
     name: "tool",
-    ..Arg::REQUIRED
-};
-static TASK_ARGS: Arg = Arg {
+    ..ArgDef::REQUIRED
+}];
+static TASK_ARGS_TABLE: ArgTable<'static> = usage_argv::arg_table![ArgDef {
     key: 14,
     name: "args",
     double_dash: DoubleDash::Preserve,
-    ..Arg::VAR
-};
-static FILES: Arg = Arg {
+    ..ArgDef::VAR
+}];
+static FILES_ARGS: ArgTable<'static> = usage_argv::arg_table![ArgDef {
     key: 15,
     name: "files",
     double_dash: DoubleDash::Automatic,
-    ..Arg::VAR
-};
+    ..ArgDef::VAR
+}];
 
 static SET: Command = Command {
     name: "set",
-    args: &[&MODE],
+    arg_tables: &[&MODE_ARGS],
     key: 100,
     ..Command::EMPTY
 };
@@ -129,46 +133,53 @@ static SETTINGS: Command = Command {
 static INSTALL: Command = Command {
     name: "install",
     aliases: &["i", "add"],
-    flags: &[&FORCE, &FORMAT],
-    args: &[&TOOL],
+    flag_tables: &[&INSTALL_FLAGS],
+    arg_tables: &[&TOOL_ARGS],
     key: 102,
     ..Command::EMPTY
 };
 static RUN: Command = Command {
     name: "run",
-    args: &[&TASK_ARGS],
+    arg_tables: &[&TASK_ARGS_TABLE],
     key: 103,
     ..Command::EMPTY
 };
 static EXEC: Command = Command {
     name: "exec",
-    args: &[&PASSTHROUGH],
+    arg_tables: &[&PASSTHROUGH_ARGS],
     key: 104,
     ..Command::EMPTY
 };
 static WATCH: Command = Command {
     name: "watch",
-    args: &[&FILES],
+    arg_tables: &[&FILES_ARGS],
     key: 105,
     ..Command::EMPTY
 };
 static ROOT: Command = Command {
     name: "ex",
-    flags: &[&JOBS, &COLOR, &VERBOSE, &INCLUDE, &SHELL, &PRUNE, &PATHS],
-    args: &[&FILE],
+    flag_tables: &[&ROOT_FLAGS],
+    arg_tables: &[&FILE_ARGS],
     subcommands: &[&INSTALL, &SETTINGS, &RUN, &EXEC, &WATCH],
     key: 106,
     ..Command::EMPTY
 };
 
+static MODE_EXTRA: ArgExtra = ArgExtra {
+    choices: &["on", "off"],
+    ..ArgExtra::EMPTY
+};
+static MODE_META: ArgMetaTable = usage_argv::arg_meta_table!(
+    &MODE_ARGS,
+    [ArgMetaDef {
+        extra: Some(&MODE_EXTRA),
+        ..ArgMetaDef::EMPTY
+    }]
+);
 static SET_META: CommandMeta = CommandMeta {
     cmd: &SET,
     about: Some("set a value"),
-    args: &[ArgMeta {
-        arg: &MODE,
-        choices: &["on", "off"],
-        ..ArgMeta::EMPTY
-    }],
+    arg_meta_tables: &[&MODE_META],
     ..CommandMeta::EMPTY
 };
 static SETTINGS_META: CommandMeta = CommandMeta {
@@ -177,27 +188,30 @@ static SETTINGS_META: CommandMeta = CommandMeta {
     subcommands: &[&SET_META],
     ..CommandMeta::EMPTY
 };
+static INSTALL_FLAG_METAS: FlagMetaTable = usage_argv::flag_meta_table!(
+    &INSTALL_FLAGS,
+    [
+        FlagMetaDef {
+            help: Some("overwrite an existing install"),
+            ..FlagMetaDef::EMPTY
+        },
+        FlagMetaDef::EMPTY,
+    ]
+);
+static TOOL_META: ArgMetaTable = usage_argv::arg_meta_table!(
+    &TOOL_ARGS,
+    [ArgMetaDef {
+        help: Some("the tool to install"),
+        ..ArgMetaDef::EMPTY
+    }]
+);
 static INSTALL_META: CommandMeta = CommandMeta {
     cmd: &INSTALL,
     about: Some("install a tool"),
     long_about: Some("Installs a tool.\n\nTakes a while."),
-    flags: &[
-        FlagMeta {
-            flag: &FORCE,
-            help: Some("overwrite an existing install"),
-            ..FlagMeta::EMPTY
-        },
-        FlagMeta {
-            flag: &FORMAT,
-            ..FlagMeta::EMPTY
-        },
-    ],
-    args: &[ArgMeta {
-        arg: &TOOL,
-        help: Some("the tool to install"),
-        ..ArgMeta::EMPTY
-    }],
-    extra: &CommandExtra {
+    flag_meta_tables: &[&INSTALL_FLAG_METAS],
+    arg_meta_tables: &[&TOOL_META],
+    extra: Some(&CommandExtra {
         // `i` stays visible; `add` works but is not advertised.
         hidden_aliases: &["add"],
         effect: Some(Effect::Write),
@@ -234,138 +248,147 @@ static INSTALL_META: CommandMeta = CommandMeta {
             help: "the tool was not found",
         }],
         ..CommandExtra::EMPTY
-    },
+    }),
     ..CommandMeta::EMPTY
 };
+static TASK_ARGS_META: ArgMetaTable = usage_argv::arg_meta_table!(
+    &TASK_ARGS_TABLE,
+    [ArgMetaDef {
+        required: false,
+        ..ArgMetaDef::EMPTY
+    }]
+);
 static RUN_META: CommandMeta = CommandMeta {
     cmd: &RUN,
     about: Some("run a task"),
-    args: &[ArgMeta {
-        arg: &TASK_ARGS,
-        required: false,
-        ..ArgMeta::EMPTY
-    }],
-    extra: &CommandExtra {
+    arg_meta_tables: &[&TASK_ARGS_META],
+    extra: Some(&CommandExtra {
         mount: Some("ex tasks --usage"),
         restart_token: Some(":::"),
         ..CommandExtra::EMPTY
-    },
+    }),
     ..CommandMeta::EMPTY
 };
+static PASSTHROUGH_META: ArgMetaTable =
+    usage_argv::arg_meta_table!(&PASSTHROUGH_ARGS, [ArgMetaDef::EMPTY]);
 static EXEC_META: CommandMeta = CommandMeta {
     cmd: &EXEC,
     about: Some("run a command"),
-    args: &[ArgMeta {
-        arg: &PASSTHROUGH,
-        ..ArgMeta::EMPTY
-    }],
-    extra: &CommandExtra {
+    arg_meta_tables: &[&PASSTHROUGH_META],
+    extra: Some(&CommandExtra {
         effect: Some(Effect::Destructive),
         ..CommandExtra::EMPTY
-    },
+    }),
     ..CommandMeta::EMPTY
 };
+static FILES_META: ArgMetaTable = usage_argv::arg_meta_table!(
+    &FILES_ARGS,
+    [ArgMetaDef {
+        required: false,
+        ..ArgMetaDef::EMPTY
+    }]
+);
 static WATCH_META: CommandMeta = CommandMeta {
     cmd: &WATCH,
     about: Some("watch files"),
-    hide: true,
-    args: &[ArgMeta {
-        arg: &FILES,
-        required: false,
-        ..ArgMeta::EMPTY
-    }],
+    bits: CommandMeta::EMPTY.bits | CM_HIDE,
+    arg_meta_tables: &[&FILES_META],
     ..CommandMeta::EMPTY
 };
-static ROOT_META: CommandMeta = CommandMeta {
-    cmd: &ROOT,
-    flags: &[
-        FlagMeta {
-            flag: &JOBS,
+static INCLUDE_EXTRA: FlagExtra = FlagExtra {
+    var_min: Some(1),
+    var_max: Some(5),
+    overrides: &["--exclude"],
+    // One target, which the writer puts on the node as a property.
+    required_if: &["--verbose"],
+    ..FlagExtra::EMPTY
+};
+static SHELL_EXTRA: FlagExtra = FlagExtra {
+    choices: &["bash", "zsh", "fish"],
+    // Two of them, which cannot be written as repeated properties.
+    required_unless: &["--jobs", "--color"],
+    ..FlagExtra::EMPTY
+};
+static PRUNE_EXTRA: FlagExtra = FlagExtra {
+    effect: Some(Effect::Destructive),
+    overrides: &["--keep", "--dry-run"],
+    conflicts: &["--force"],
+    ..FlagExtra::EMPTY
+};
+static PATHS_EXTRA: FlagExtra = FlagExtra {
+    conflicts: &["--include", "--prune"],
+    required_if: &["--force", "--prune"],
+    ..FlagExtra::EMPTY
+};
+static ROOT_FLAG_METAS: FlagMetaTable = usage_argv::flag_meta_table!(
+    &ROOT_FLAGS,
+    [
+        FlagMetaDef {
             help: Some(r#"how many jobs, and a quote: ""#),
             long_help: Some("More about jobs.\nOn two lines."),
             value_name: Some("n"),
             env: Some("EX_JOBS"),
             default: &["4"],
             help_heading: Some("Performance"),
-            ..FlagMeta::EMPTY
+            ..FlagMetaDef::EMPTY
         },
-        FlagMeta {
-            flag: &COLOR,
+        FlagMetaDef {
             help: Some("colorize output"),
             default: &["true"],
-            ..FlagMeta::EMPTY
+            ..FlagMetaDef::EMPTY
         },
-        FlagMeta {
-            flag: &VERBOSE,
+        FlagMetaDef {
             count: true,
             hide: true,
-            ..FlagMeta::EMPTY
+            ..FlagMetaDef::EMPTY
         },
-        FlagMeta {
-            flag: &INCLUDE,
+        FlagMetaDef {
             help: Some("patterns to include"),
             value_name: Some("pattern"),
             repeatable: true,
-            extra: &FlagExtra {
-                var_min: Some(1),
-                var_max: Some(5),
-                overrides: &["--exclude"],
-                // One target, which the writer puts on the node as a property.
-                required_if: &["--verbose"],
-                ..FlagExtra::EMPTY
-            },
-            ..FlagMeta::EMPTY
+            extra: Some(&INCLUDE_EXTRA),
+            ..FlagMetaDef::EMPTY
         },
-        FlagMeta {
-            flag: &SHELL,
+        FlagMetaDef {
             required: true,
-            choices: &["bash", "zsh", "fish"],
-            extra: &FlagExtra {
-                // Two of them, which cannot be written as repeated properties.
-                required_unless: &["--jobs", "--color"],
-                ..FlagExtra::EMPTY
-            },
-            ..FlagMeta::EMPTY
+            extra: Some(&SHELL_EXTRA),
+            ..FlagMetaDef::EMPTY
         },
         // A flag that destroys something: the effect belongs on the flag, not
         // only on the command.
-        FlagMeta {
-            flag: &PRUNE,
+        FlagMetaDef {
             help: Some("delete anything unused"),
             // A control character, which KDL will not take literally. Help text
             // really does contain these: ANSI-colored help has an escape in it.
             long_help: Some("Deletes things.\u{1b}[0m Carefully."),
-            extra: &FlagExtra {
-                effect: Some(Effect::Destructive),
-                overrides: &["--keep", "--dry-run"],
-                conflicts: &["--force"],
-                ..FlagExtra::EMPTY
-            },
-            ..FlagMeta::EMPTY
+            extra: Some(&PRUNE_EXTRA),
+            ..FlagMetaDef::EMPTY
         },
         // More than one default, which cannot be written as a property. Neither can
         // more than one conflict or condition, so they go in the same child block.
-        FlagMeta {
-            flag: &PATHS,
+        FlagMetaDef {
             value_name: Some("path"),
             default: &["/usr/bin", "/usr/local/bin"],
-            extra: &FlagExtra {
-                conflicts: &["--include", "--prune"],
-                required_if: &["--force", "--prune"],
-                ..FlagExtra::EMPTY
-            },
-            ..FlagMeta::EMPTY
+            extra: Some(&PATHS_EXTRA),
+            ..FlagMetaDef::EMPTY
         },
-    ],
-    args: &[ArgMeta {
-        arg: &FILE,
+    ]
+);
+static FILE_META: ArgMetaTable = usage_argv::arg_meta_table!(
+    &FILE_ARGS,
+    [ArgMetaDef {
         help: Some("the file"),
         env: Some("EX_FILE"),
         default: &["a.txt"],
         required: false,
         help_heading: Some("Input"),
-        ..ArgMeta::EMPTY
-    }],
+        ..ArgMetaDef::EMPTY
+    }]
+);
+static ROOT_META: CommandMeta = CommandMeta {
+    cmd: &ROOT,
+    flag_meta_tables: &[&ROOT_FLAG_METAS],
+    arg_meta_tables: &[&FILE_META],
     subcommands: &[
         &INSTALL_META,
         &SETTINGS_META,
@@ -373,7 +396,7 @@ static ROOT_META: CommandMeta = CommandMeta {
         &EXEC_META,
         &WATCH_META,
     ],
-    extra: &CommandExtra {
+    extra: Some(&CommandExtra {
         // The root's own examples live at the top level of the document rather than
         // inside a `cmd` block, which is easy to forget when writing it out.
         examples: &[Example {
@@ -394,7 +417,7 @@ static ROOT_META: CommandMeta = CommandMeta {
             },
         ],
         ..CommandExtra::EMPTY
-    },
+    }),
     ..CommandMeta::EMPTY
 };
 static SPEC: Spec = Spec {
@@ -878,11 +901,14 @@ fn nothing_is_dropped_on_the_way_out() {
     // Counts, so an entry the writer skips entirely shows up here rather than in
     // whichever assertion happened to name it.
     let spec = parsed();
-    for declared in ROOT.flags {
+    for declared in ROOT.flags() {
         assert!(
-            spec.cmd.flags.iter().any(|flag| flag.name == declared.name),
+            spec.cmd
+                .flags
+                .iter()
+                .any(|flag| flag.name == declared.name()),
             "declared flag {} should reach the spec",
-            declared.name
+            declared.name()
         );
     }
     assert!(
@@ -891,7 +917,7 @@ fn nothing_is_dropped_on_the_way_out() {
     );
     assert_eq!(
         spec.cmd.args.len(),
-        ROOT.args.len(),
+        ROOT.arg_count(),
         "every declared argument should reach the spec"
     );
     assert_eq!(
@@ -966,24 +992,31 @@ fn a_declared_completer_becomes_a_run_the_reference_can_read() {
     // The point of generating the `run=` rather than writing one: there is one place a completer
     // is said to exist — the Rust function — and the spec still says something a reader can act
     // on. What it says is a command asking *this binary*, which is the thing the binary answers.
-    static ARG: Arg = Arg {
+    static ARG: ArgTable = usage_argv::arg_table![ArgDef {
         key: 90,
         name: "TOOL",
-        ..Arg::REQUIRED
-    };
+        ..ArgDef::REQUIRED
+    }];
     static CMD: Command = Command {
         name: "ex",
-        args: &[&ARG],
+        arg_tables: &[&ARG],
         ..Command::EMPTY
     };
+    static ARG_EXTRA: ArgExtra = ArgExtra {
+        complete: Some(tools),
+        ..ArgExtra::EMPTY
+    };
+    static ARG_META: ArgMetaTable = usage_argv::arg_meta_table!(
+        &ARG,
+        [ArgMetaDef {
+            help: Some("Which tool"),
+            extra: Some(&ARG_EXTRA),
+            ..ArgMetaDef::EMPTY
+        }]
+    );
     static META: CommandMeta = CommandMeta {
         cmd: &CMD,
-        args: &[ArgMeta {
-            arg: &ARG,
-            help: Some("Which tool"),
-            complete: Some(tools),
-            ..ArgMeta::EMPTY
-        }],
+        arg_meta_tables: &[&ARG_META],
         ..CommandMeta::EMPTY
     };
     static SPEC: Spec = Spec {
@@ -1081,24 +1114,24 @@ fn two_commands_can_mean_different_things_by_one_name() {
     // and answer differently — the installed ones against the available ones. A single top-level
     // block could not say that, and answering with whichever came first in tree order would be
     // answering about the wrong command.
-    static USE_TOOL: Arg = Arg {
+    static USE_TOOL: ArgTable = usage_argv::arg_table![ArgDef {
         key: 91,
         name: "TOOL",
-        ..Arg::REQUIRED
-    };
-    static INSTALL_TOOL: Arg = Arg {
+        ..ArgDef::REQUIRED
+    }];
+    static INSTALL_TOOL: ArgTable = usage_argv::arg_table![ArgDef {
         key: 92,
         name: "TOOL",
-        ..Arg::REQUIRED
-    };
+        ..ArgDef::REQUIRED
+    }];
     static USE_CMD: Command = Command {
         name: "use",
-        args: &[&USE_TOOL],
+        arg_tables: &[&USE_TOOL],
         ..Command::EMPTY
     };
     static INSTALL_CMD: Command = Command {
         name: "install",
-        args: &[&INSTALL_TOOL],
+        arg_tables: &[&INSTALL_TOOL],
         ..Command::EMPTY
     };
     static ROOT: Command = Command {
@@ -1106,22 +1139,36 @@ fn two_commands_can_mean_different_things_by_one_name() {
         subcommands: &[&USE_CMD, &INSTALL_CMD],
         ..Command::EMPTY
     };
+    static USE_TOOL_EXTRA: ArgExtra = ArgExtra {
+        complete: Some(local_tools),
+        ..ArgExtra::EMPTY
+    };
+    static USE_TOOL_META: ArgMetaTable = usage_argv::arg_meta_table!(
+        &USE_TOOL,
+        [ArgMetaDef {
+            extra: Some(&USE_TOOL_EXTRA),
+            ..ArgMetaDef::EMPTY
+        }]
+    );
+    static INSTALL_TOOL_EXTRA: ArgExtra = ArgExtra {
+        complete: Some(remote_tools),
+        ..ArgExtra::EMPTY
+    };
+    static INSTALL_TOOL_META: ArgMetaTable = usage_argv::arg_meta_table!(
+        &INSTALL_TOOL,
+        [ArgMetaDef {
+            extra: Some(&INSTALL_TOOL_EXTRA),
+            ..ArgMetaDef::EMPTY
+        }]
+    );
     static USE_META: CommandMeta = CommandMeta {
         cmd: &USE_CMD,
-        args: &[ArgMeta {
-            arg: &USE_TOOL,
-            complete: Some(local_tools),
-            ..ArgMeta::EMPTY
-        }],
+        arg_meta_tables: &[&USE_TOOL_META],
         ..CommandMeta::EMPTY
     };
     static INSTALL_META: CommandMeta = CommandMeta {
         cmd: &INSTALL_CMD,
-        args: &[ArgMeta {
-            arg: &INSTALL_TOOL,
-            complete: Some(remote_tools),
-            ..ArgMeta::EMPTY
-        }],
+        arg_meta_tables: &[&INSTALL_TOOL_META],
         ..CommandMeta::EMPTY
     };
     static ROOT_META_TWO: CommandMeta = CommandMeta {
@@ -1171,24 +1218,31 @@ fn two_commands_can_mean_different_things_by_one_name() {
     // A root may also declare the same name. Cursor identity still wins over that name-based
     // fallback: otherwise a promoted view or an ordinary child argument could silently run the
     // root completer merely because both fields use a conventional name such as `tool`.
-    static ROOT_TOOL: Arg = Arg {
+    static ROOT_TOOL: ArgTable = usage_argv::arg_table![ArgDef {
         key: 93,
         name: "TOOL",
-        ..Arg::REQUIRED
-    };
+        ..ArgDef::REQUIRED
+    }];
     static ROOT_WITH_ARG: Command = Command {
         name: "ex",
-        args: &[&ROOT_TOOL],
+        arg_tables: &[&ROOT_TOOL],
         subcommands: &[&USE_CMD, &INSTALL_CMD],
         ..Command::EMPTY
     };
+    static ROOT_TOOL_EXTRA: ArgExtra = ArgExtra {
+        complete: Some(root_tools),
+        ..ArgExtra::EMPTY
+    };
+    static ROOT_TOOL_META: ArgMetaTable = usage_argv::arg_meta_table!(
+        &ROOT_TOOL,
+        [ArgMetaDef {
+            extra: Some(&ROOT_TOOL_EXTRA),
+            ..ArgMetaDef::EMPTY
+        }]
+    );
     static ROOT_META_THREE: CommandMeta = CommandMeta {
         cmd: &ROOT_WITH_ARG,
-        args: &[ArgMeta {
-            arg: &ROOT_TOOL,
-            complete: Some(root_tools),
-            ..ArgMeta::EMPTY
-        }],
+        arg_meta_tables: &[&ROOT_TOOL_META],
         subcommands: &[&USE_META, &INSTALL_META],
         ..CommandMeta::EMPTY
     };
@@ -1253,36 +1307,50 @@ fn two_fields_on_one_command_can_mean_different_things_by_one_name() {
     // A spec has one `complete` block per normalized name, but the line sent back to the binary
     // still says whether the cursor is in the positional or the flag. Dispatch by that position,
     // not by whichever field happened to be declared first.
-    static TOOL: Arg = Arg {
+    static TOOL: ArgTable = usage_argv::arg_table![ArgDef {
         key: 94,
         name: "TOOL",
-        ..Arg::REQUIRED
-    };
-    static SOURCE: Flag = Flag {
+        ..ArgDef::REQUIRED
+    }];
+    static SOURCE: FlagTable = usage_argv::flag_table![FlagDef {
         key: 95,
         name: "source",
         longs: &["source"],
-        ..Flag::VALUE
-    };
+        ..FlagDef::VALUE
+    }];
     static CMD: Command = Command {
         name: "ex",
-        flags: &[&SOURCE],
-        args: &[&TOOL],
+        flag_tables: &[&SOURCE],
+        arg_tables: &[&TOOL],
         ..Command::EMPTY
     };
+    static SOURCE_EXTRA: FlagExtra = FlagExtra {
+        complete: Some(remote_tools),
+        ..FlagExtra::EMPTY
+    };
+    static SOURCE_META: FlagMetaTable = usage_argv::flag_meta_table!(
+        &SOURCE,
+        [FlagMetaDef {
+            value_name: Some("TOOL"),
+            extra: Some(&SOURCE_EXTRA),
+            ..FlagMetaDef::EMPTY
+        }]
+    );
+    static TOOL_EXTRA: ArgExtra = ArgExtra {
+        complete: Some(local_tools),
+        ..ArgExtra::EMPTY
+    };
+    static TOOL_META: ArgMetaTable = usage_argv::arg_meta_table!(
+        &TOOL,
+        [ArgMetaDef {
+            extra: Some(&TOOL_EXTRA),
+            ..ArgMetaDef::EMPTY
+        }]
+    );
     static META: CommandMeta = CommandMeta {
         cmd: &CMD,
-        flags: &[FlagMeta {
-            flag: &SOURCE,
-            value_name: Some("TOOL"),
-            complete: Some(remote_tools),
-            ..FlagMeta::EMPTY
-        }],
-        args: &[ArgMeta {
-            arg: &TOOL,
-            complete: Some(local_tools),
-            ..ArgMeta::EMPTY
-        }],
+        flag_meta_tables: &[&SOURCE_META],
+        arg_meta_tables: &[&TOOL_META],
         ..CommandMeta::EMPTY
     };
     static SPEC: Spec = Spec {

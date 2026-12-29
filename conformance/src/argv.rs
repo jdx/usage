@@ -87,10 +87,16 @@ pub fn run(vector: &Vector) -> Outcome {
             let default = subcommands()
                 .find(|sub| sub.name == name)
                 .or_else(|| subcommands().find(|sub| sub.aliases.contains(&name)));
+            let mut bits = root.bits;
+            if spec.default_subcommand_flags {
+                bits |= usage_argv::CMD_DEFAULT_SUBCOMMAND_FLAGS;
+            }
+            if spec.default_subcommand_on_empty {
+                bits |= usage_argv::CMD_DEFAULT_SUBCOMMAND_ON_EMPTY;
+            }
             Box::leak(Box::new(Command {
                 default_subcommand: default,
-                default_subcommand_flags: spec.default_subcommand_flags,
-                default_subcommand_on_empty: spec.default_subcommand_on_empty,
+                bits,
                 ..*root
             }))
         }
@@ -129,7 +135,7 @@ pub fn run(vector: &Vector) -> Outcome {
                 value,
                 negated,
             }) => {
-                let name = flag.name.to_string();
+                let name = flag.name().to_string();
                 match (multi.get(name.as_str()), value) {
                     // A count flag records one entry per occurrence.
                     (Some(Multi::Count), _) => {
@@ -140,7 +146,9 @@ pub fn run(vector: &Vector) -> Outcome {
                     }
                     (Some(Multi::Var), Some(v)) => {
                         match flags.entry(name).or_insert(Value::Strs(vec![])) {
-                            Value::Strs(list) => list.extend(split_value(v, flag.delimiter, true)),
+                            Value::Strs(list) => {
+                                list.extend(split_value(v, flag.delimiter(), true))
+                            }
                             _ => unreachable!("var flags only ever hold strings"),
                         }
                     }
@@ -157,11 +165,11 @@ pub fn run(vector: &Vector) -> Outcome {
                 value,
                 delimit,
             }) => {
-                let name = arg.name.to_string();
-                if arg.var {
+                let name = arg.name().to_string();
+                if arg.var() {
                     match args.entry(name).or_insert(Value::Strs(vec![])) {
                         Value::Strs(list) => {
-                            list.extend(split_value(value, arg.delimiter, delimit))
+                            list.extend(split_value(value, arg.delimiter(), delimit))
                         }
                         _ => unreachable!("var args only ever hold strings"),
                     }

@@ -873,9 +873,14 @@ mod value_terminator {
 
     #[test]
     fn the_terminator_ends_the_value_without_becoming_a_positional() {
-        assert!(UsageCli::spec().root.cmd.flags[0].variadic);
+        assert!(UsageCli::spec().root.cmd.flag_at(0).unwrap().variadic());
         assert_eq!(
-            UsageCli::spec().root.cmd.flags[0].value_terminator,
+            UsageCli::spec()
+                .root
+                .cmd
+                .flag_at(0)
+                .unwrap()
+                .value_terminator(),
             Some(b";".as_slice())
         );
         let clap =

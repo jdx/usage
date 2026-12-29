@@ -18,14 +18,18 @@
 //! deserializes into your type instead of into a `Value`.
 //!
 //! ```
-//! use usage_argv::{Arg, Command, Event, Flag, Parser};
+//! use usage_argv::{arg_table, flag_table, ArgDef, Command, Event, FlagDef, FlagTable, ArgTable, Parser};
 //!
-//! static FORCE: Flag = Flag { key: 0, longs: &["force"], shorts: b"f", ..Flag::BOOL };
-//! static FILE: Arg = Arg { key: 1, ..Arg::REQUIRED };
+//! static FLAGS: FlagTable = flag_table![
+//!     FlagDef { key: 0, longs: &["force"], shorts: b"f", ..FlagDef::BOOL },
+//! ];
+//! static ARGS: ArgTable = arg_table![
+//!     ArgDef { key: 1, ..ArgDef::REQUIRED },
+//! ];
 //! static ROOT: Command = Command {
 //!     name: "ex",
-//!     flags: &[&FORCE],
-//!     args: &[&FILE],
+//!     flag_tables: &[&FLAGS],
+//!     arg_tables: &[&ARGS],
 //!     ..Command::EMPTY
 //! };
 //!
@@ -36,7 +40,7 @@
 //! let mut file = None;
 //! while let Some(event) = parser.next_event() {
 //!     match event.expect("valid command line") {
-//!         Event::Flag { flag, .. } if flag.key == 0 => force = true,
+//!         Event::Flag { flag, .. } if flag.key() == 0 => force = true,
 //!         Event::Arg { value, .. } => file = Some(value),
 //!         _ => {}
 //!     }
@@ -257,6 +261,8 @@ pub mod help;
 #[cfg(feature = "spec")]
 mod order;
 mod slice;
+pub mod strtab;
+pub use strtab::{StrList, StrSpan, StrTableBuilder};
 #[cfg(feature = "spec")]
 mod text;
 // Behind no feature: two traits and no code, so there is nothing here for a binary that
@@ -296,133 +302,206 @@ pub const PARSER_FEATURES_ALL: u32 = PARSER_FEATURE_DEFAULT_FLAG_ROUTE
 /// levels deep.
 pub const MAX_DEPTH: usize = 16;
 
+/// Bit flags packed into [`Command::bits`].
+pub const CMD_DEFAULT_SUBCOMMAND_FLAGS: u16 = 1 << 0;
+/// See [`Command::default_subcommand_on_empty`].
+pub const CMD_DEFAULT_SUBCOMMAND_ON_EMPTY: u16 = 1 << 1;
+/// See [`Command::external_subcommand`].
+pub const CMD_EXTERNAL_SUBCOMMAND: u16 = 1 << 2;
+/// See [`Command::arg_required_else_help`].
+pub const CMD_ARG_REQUIRED_ELSE_HELP: u16 = 1 << 3;
+/// See [`Command::subcommand_negates_reqs`].
+pub const CMD_SUBCOMMAND_NEGATES_REQS: u16 = 1 << 4;
+/// See [`Command::args_conflicts_with_subcommands`].
+pub const CMD_ARGS_CONFLICTS_WITH_SUBCOMMANDS: u16 = 1 << 5;
+/// See [`Command::subcommand_precedence_over_arg`].
+pub const CMD_SUBCOMMAND_PRECEDENCE_OVER_ARG: u16 = 1 << 6;
+/// See [`Command::allow_missing_positional`].
+pub const CMD_ALLOW_MISSING_POSITIONAL: u16 = 1 << 7;
+/// See [`Command::dont_delimit_trailing_values`].
+pub const CMD_DONT_DELIMIT_TRAILING_VALUES: u16 = 1 << 8;
+/// See [`Command::version`].
+pub const CMD_VERSION: u16 = 1 << 9;
+/// See [`Command::disable_help_flag`].
+pub const CMD_DISABLE_HELP_FLAG: u16 = 1 << 10;
+/// See [`Command::disable_help_subcommand`].
+pub const CMD_DISABLE_HELP_SUBCOMMAND: u16 = 1 << 11;
+/// See [`Command::disable_version_flag`].
+pub const CMD_DISABLE_VERSION_FLAG: u16 = 1 << 12;
+
 /// A command: its flags, its positional arguments, and its subcommands.
 ///
-/// Every field is a borrowed slice so that a derive can emit the whole tree as
-/// `static` data. Use `..Command::EMPTY` to fill in the parts you do not need.
+/// Every field is borrowed so a derive can emit the whole tree as `static` data.
+/// Flags and arguments are grouped into chunked [`FlagTable`] / [`ArgTable`] slices
+/// so flattened structs are referenced once rather than copied into every parent.
+/// Use `..Command::EMPTY` to fill in the parts you do not need.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Command<'a> {
     /// The canonical name, used to select this command.
     pub name: &'a str,
     /// Alternative names that also select it.
     pub aliases: &'a [&'a str],
-    pub flags: &'a [&'a Flag<'a>],
-    /// Positional arguments, in the order they are filled.
-    pub args: &'a [&'a Arg<'a>],
+    /// Chunked flag tables (this command's own flags plus any flattened groups).
+    pub flag_tables: &'a [&'a FlagTable<'a>],
+    /// Chunked positional argument tables, in the order they are filled.
+    pub arg_tables: &'a [&'a ArgTable<'a>],
     /// A repeatable group of scoped flags and positional arguments, if this command has one.
     ///
-    /// Behind a reference because hardly any command has one: held inline, the clause's five
-    /// slices were two thirds of every command's table whether it declared one or not.
+    /// Behind a reference because hardly any command has one: held inline, the clause's slices
+    /// were two thirds of every command's table whether it declared one or not.
     pub clause: ::core::option::Option<&'a Clause<'a>>,
     pub subcommands: &'a [&'a Command<'a>],
     /// Where a word goes when it names no subcommand of this one.
     ///
-    /// The spec's `default_subcommand`. `mise build` means `mise run build`: the word names
-    /// no command, so the parser descends into `run` and lets *`run`* have it — even where
-    /// this command declares an argument of its own, which is what makes the property worth
-    /// having rather than a synonym for a positional.
-    ///
-    /// Applied at most once per parse, so a CLI cannot loop through it, and only where a
-    /// subcommand could still be selected.
-    ///
     /// Resolve it with [`find_subcommand`], which turns a name that no subcommand answers to
     /// into a compile error.
     pub default_subcommand: ::core::option::Option<&'a Command<'a>>,
-    /// Look ahead past parent/default flags before implicitly selecting the default.
-    /// A sibling name before any default-only flag stays on the parent; after one,
-    /// later words are the default command's args.
-    pub default_subcommand_flags: bool,
-    /// Select the default subcommand for an otherwise empty successful invocation.
-    pub default_subcommand_on_empty: bool,
-    /// Whether an unmatched word is forwarded as an external command plus the rest of argv.
-    ///
-    /// clap's `allow_external_subcommands`. Known subcommands still win; a
-    /// [`default_subcommand`](Self::default_subcommand) still catches first. Once the
-    /// unmatched word is taken, remaining tokens — including `--help` — are not parsed
-    /// as this command's flags.
-    pub external_subcommand: bool,
-    /// Show this command's help when no argv token follows its name.
-    ///
-    /// This is clap's `arg_required_else_help`. It deliberately observes argv rather than
-    /// bound values: an environment variable or default may fill a field, but neither means
-    /// the user supplied an argument to this invocation.
-    pub arg_required_else_help: bool,
-    /// Selecting a subcommand suppresses this command's required arguments.
-    pub subcommand_negates_reqs: bool,
-    /// Once this command binds a flag or positional, selecting one of its
-    /// subcommands is an error.
-    pub args_conflicts_with_subcommands: bool,
-    /// Let a known subcommand interrupt a variadic argument that would otherwise consume it.
-    pub subcommand_precedence_over_arg: bool,
-    /// Let a later required positional take a word while an earlier optional positional
-    /// remains empty.
-    pub allow_missing_positional: bool,
-    /// Disable delimiter splitting for positional values after `--` or on an
-    /// automatic trailing argument. Inherited by subcommands.
-    pub dont_delimit_trailing_values: bool,
     /// What an unrecognized flag-like token means here, or `None` to keep whatever the
     /// enclosing command said. See [`UnknownFlags`].
-    ///
-    /// Inherited rather than resolved per command, which is what usage-lib does — its
-    /// `effective_unknown_flags` walks outward from the command that ran and falls back to
-    /// the spec's. Resolving it in the tables instead was possible only for a builder that
-    /// can see the whole tree: a derive expands one struct at a time and cannot see its
-    /// parent, so `#[usage(unknown_flags = "error")]` on the root reached the root alone and
-    /// a subcommand had no way to say it at all.
-    ///
-    /// The parser carries the effective value down as it descends, so a command that states
-    /// nothing costs nothing.
     pub unknown_flags: ::core::option::Option<UnknownFlags>,
-    /// Whether this command answers to `--version` and `-V`.
-    ///
-    /// Set on the root, and only when the CLI declares a version: clap adds the flag exactly
-    /// then, and a `--version` that answers with nothing is worse than one that is not there.
-    /// A field rather than a rule about depth, so a CLI that wants it on a subcommand — clap's
-    /// `propagate_version` — has somewhere to say so.
-    pub version: bool,
-    /// Do not synthesize `--help` and `-h` for this command.
-    pub disable_help_flag: bool,
-    /// Do not synthesize the `help` subcommand route for this command.
-    pub disable_help_subcommand: bool,
-    /// Do not synthesize `--version` and `-V` for this command.
-    pub disable_version_flag: bool,
+    /// Packed boolean policy flags (`CMD_*`).
+    pub bits: u16,
     /// Caller-assigned identifier, echoed back in [`Event::Command`].
-    ///
-    /// Wide enough for a derive to make these unique without coordination: two
-    /// macro expansions cannot see each other, so the generated keys carry a hash
-    /// of the type they came from in the high half and a per-type index in the low
-    /// half. A parse dispatches on this, so a collision would bind the wrong field
-    /// — [`Spec::to_kdl`](crate::spec::Spec::to_kdl) checks the tree for duplicates
-    /// in debug builds.
     pub key: u64,
 }
 
-impl Command<'_> {
+impl<'a> Command<'a> {
     /// A command with nothing declared, for use with struct update syntax.
     pub const EMPTY: Command<'static> = Command {
         name: "",
         aliases: &[],
-        flags: &[],
-        args: &[],
+        flag_tables: &[],
+        arg_tables: &[],
         clause: ::core::option::Option::None,
         subcommands: &[],
         default_subcommand: ::core::option::Option::None,
-        default_subcommand_flags: false,
-        default_subcommand_on_empty: false,
-        external_subcommand: false,
-        arg_required_else_help: false,
-        subcommand_negates_reqs: false,
-        args_conflicts_with_subcommands: false,
-        subcommand_precedence_over_arg: false,
-        allow_missing_positional: false,
-        dont_delimit_trailing_values: false,
         unknown_flags: ::core::option::Option::None,
-        version: false,
-        disable_help_flag: false,
-        disable_help_subcommand: false,
-        disable_version_flag: false,
+        bits: 0,
         key: 0,
     };
+
+    /// Iterate every flag declared on this command (own + flattened), in declaration order.
+    #[inline]
+    pub fn flags(&'a self) -> FlagIter<'a> {
+        FlagIter::new(self.flag_tables)
+    }
+
+    /// Iterate every positional argument declared on this command, in declaration order.
+    #[inline]
+    pub fn args(&'a self) -> ArgIter<'a> {
+        ArgIter::new(self.arg_tables)
+    }
+
+    /// Total number of flags across all chunked tables.
+    pub const fn flag_count(&self) -> usize {
+        let mut total = 0;
+        let mut i = 0;
+        while i < self.flag_tables.len() {
+            total += self.flag_tables[i].flags.len();
+            i += 1;
+        }
+        total
+    }
+
+    /// Total number of positional arguments across all chunked tables.
+    pub const fn arg_count(&self) -> usize {
+        let mut total = 0;
+        let mut i = 0;
+        while i < self.arg_tables.len() {
+            total += self.arg_tables[i].args.len();
+            i += 1;
+        }
+        total
+    }
+
+    /// Flag at global index `index` across [`Self::flag_tables`], if in bounds.
+    #[inline]
+    pub fn flag_at(&'a self, mut index: usize) -> Option<FlagRef<'a>> {
+        for &table in self.flag_tables {
+            if index < table.flags.len() {
+                return Some(FlagRef::new(table, index));
+            }
+            index -= table.flags.len();
+        }
+        None
+    }
+
+    /// Positional argument at global index `index` across [`Self::arg_tables`], if in bounds.
+    #[inline]
+    pub fn arg_at(&'a self, mut index: usize) -> Option<ArgRef<'a>> {
+        for &table in self.arg_tables {
+            if index < table.args.len() {
+                return Some(ArgRef::new(table, index));
+            }
+            index -= table.args.len();
+        }
+        None
+    }
+
+    #[inline]
+    pub const fn default_subcommand_flags(&self) -> bool {
+        (self.bits & CMD_DEFAULT_SUBCOMMAND_FLAGS) != 0
+    }
+
+    #[inline]
+    pub const fn default_subcommand_on_empty(&self) -> bool {
+        (self.bits & CMD_DEFAULT_SUBCOMMAND_ON_EMPTY) != 0
+    }
+
+    #[inline]
+    pub const fn external_subcommand(&self) -> bool {
+        (self.bits & CMD_EXTERNAL_SUBCOMMAND) != 0
+    }
+
+    #[inline]
+    pub const fn arg_required_else_help(&self) -> bool {
+        (self.bits & CMD_ARG_REQUIRED_ELSE_HELP) != 0
+    }
+
+    #[inline]
+    pub const fn subcommand_negates_reqs(&self) -> bool {
+        (self.bits & CMD_SUBCOMMAND_NEGATES_REQS) != 0
+    }
+
+    #[inline]
+    pub const fn args_conflicts_with_subcommands(&self) -> bool {
+        (self.bits & CMD_ARGS_CONFLICTS_WITH_SUBCOMMANDS) != 0
+    }
+
+    #[inline]
+    pub const fn subcommand_precedence_over_arg(&self) -> bool {
+        (self.bits & CMD_SUBCOMMAND_PRECEDENCE_OVER_ARG) != 0
+    }
+
+    #[inline]
+    pub const fn allow_missing_positional(&self) -> bool {
+        (self.bits & CMD_ALLOW_MISSING_POSITIONAL) != 0
+    }
+
+    #[inline]
+    pub const fn dont_delimit_trailing_values(&self) -> bool {
+        (self.bits & CMD_DONT_DELIMIT_TRAILING_VALUES) != 0
+    }
+
+    #[inline]
+    pub const fn version(&self) -> bool {
+        (self.bits & CMD_VERSION) != 0
+    }
+
+    #[inline]
+    pub const fn disable_help_flag(&self) -> bool {
+        (self.bits & CMD_DISABLE_HELP_FLAG) != 0
+    }
+
+    #[inline]
+    pub const fn disable_help_subcommand(&self) -> bool {
+        (self.bits & CMD_DISABLE_HELP_SUBCOMMAND) != 0
+    }
+
+    #[inline]
+    pub const fn disable_version_flag(&self) -> bool {
+        (self.bits & CMD_DISABLE_VERSION_FLAG) != 0
+    }
 }
 
 /// A repeatable group of scoped flags and positional arguments.
@@ -433,8 +512,40 @@ pub struct Clause<'a> {
     /// An explicit token that starts the next instance. When absent, consuming the
     /// clause's sole required positional completes the current instance.
     pub separator: ::core::option::Option<&'a [u8]>,
-    pub flags: &'a [&'a Flag<'a>],
-    pub args: &'a [&'a Arg<'a>],
+    pub flag_tables: &'a [&'a FlagTable<'a>],
+    pub arg_tables: &'a [&'a ArgTable<'a>],
+}
+
+impl<'a> Clause<'a> {
+    #[inline]
+    pub fn flags(&self) -> FlagIter<'a> {
+        FlagIter::new(self.flag_tables)
+    }
+
+    pub const fn flag_count(&self) -> usize {
+        let mut total = 0;
+        let mut i = 0;
+        while i < self.flag_tables.len() {
+            total += self.flag_tables[i].flags.len();
+            i += 1;
+        }
+        total
+    }
+
+    #[inline]
+    pub fn args(&self) -> ArgIter<'a> {
+        ArgIter::new(self.arg_tables)
+    }
+
+    pub const fn arg_count(&self) -> usize {
+        let mut total = 0;
+        let mut i = 0;
+        while i < self.arg_tables.len() {
+            total += self.arg_tables[i].args.len();
+            i += 1;
+        }
+        total
+    }
 }
 
 /// Basename of argv[0] for a multicall CLI: last path component, with a trailing
@@ -465,109 +576,405 @@ pub fn multicall_applet<'a>(argv0: &'a str, name: &str, bin: Option<&str>) -> Op
     Some(base)
 }
 
-/// A flag, addressed by any of its long or short forms.
+/// Bit flags packed into [`Flag::bits`].
+#[doc(hidden)]
+pub const FLAG_TAKES_VALUE: u16 = 1 << 0;
+#[doc(hidden)]
+pub const FLAG_VARIADIC: u16 = 1 << 1;
+#[doc(hidden)]
+pub const FLAG_ALLOW_HYPHEN_VALUES: u16 = 1 << 2;
+#[doc(hidden)]
+pub const FLAG_ALLOW_NEGATIVE_NUMBERS: u16 = 1 << 3;
+#[doc(hidden)]
+pub const FLAG_REQUIRE_EQUALS: u16 = 1 << 4;
+#[doc(hidden)]
+pub const FLAG_VALUE_OPTIONAL: u16 = 1 << 5;
+#[doc(hidden)]
+pub const FLAG_BOOL_VALUE: u16 = 1 << 6;
+#[doc(hidden)]
+pub const FLAG_GLOBAL: u16 = 1 << 7;
+#[doc(hidden)]
+pub const FLAG_HAS_VAR_MAX: u16 = 1 << 8;
+#[doc(hidden)]
+pub const FLAG_HAS_DELIMITER: u16 = 1 << 9;
+
+/// A compact, relocation-free flag entry inside a [`FlagTable`].
+///
+/// String fields are stored as 6-byte [`StrSpan`] offsets into the enclosing [`FlagTable::strings`]
+/// blob; inspect them through [`FlagRef`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Flag<'a> {
-    /// Caller-assigned identifier, echoed back in [`Event::Flag`]. This is how
-    /// generated code knows which field to assign without any string comparison.
-    /// See [`Command::key`] on why it is this wide.
+pub struct Flag {
+    /// Caller-assigned identifier, echoed back in [`Event::Flag`].
+    #[doc(hidden)]
     pub key: u64,
     /// Compatibility key for mirroring a redeclared child global into an ancestor field.
-    ///
-    /// Zero means no typed binding contract is declared. Derive-generated tables hash the
-    /// binding shape and portable metadata so only equivalent bindings receive the same event.
+    #[doc(hidden)]
     pub binding_key: u64,
-    /// Unused by binding, kept so a table entry can carry its own name for
-    /// diagnostics.
-    pub name: &'a str,
-    /// Long forms, written without the leading `--`.
-    pub longs: &'a [&'a str],
-    /// Short forms, as single bytes.
-    ///
-    /// **Should be ASCII.** A cluster like `-xyz` is walked one byte at a time, so a
-    /// non-ASCII short can never be matched, and the remainder after a value-taking one —
-    /// which becomes its value — would begin in the middle of a character.
-    /// `#[derive(Cli)]` rejects a non-ASCII `short`; a table written by hand should keep to
-    /// it. Nothing is unsound if it does not: the value would simply be cut in a place that
-    /// makes no sense, and on Windows would then fail to convert.
-    pub shorts: &'a [u8],
-    /// A long form that sets the flag to false, written without the `--`.
-    pub negate: Option<&'a str>,
-    /// Whether the flag takes a value.
-    pub takes_value: bool,
-    /// Whether one occurrence of this flag keeps taking values, until a flag-like
-    /// token or the end of the command line.
-    ///
-    /// This is the spec's variadic flag *argument* (`--include <pattern>...`). It
-    /// is not the spec's flag-level `var=#true`, which means the flag may be
-    /// repeated and takes one value each time — repetition needs nothing from the
-    /// parser, since it already reports every occurrence separately. Conflating
-    /// the two makes a merely repeatable flag greedy enough to eat a positional.
-    pub variadic: bool,
-    /// How many values one variadic occurrence may take, after which the next word
-    /// belongs to whatever comes next.
-    ///
-    /// Only for [`variadic`](Self::variadic). A merely repeatable flag — the spec's
-    /// `var=#true` — is bounded on how many times it was *given*, which no single token
-    /// can decide, so that bound stays with the metadata and is checked after the parse.
-    pub var_max: ::core::option::Option<u32>,
-    /// The byte that makes one word several values, if the flag declares one.
-    ///
-    /// Here rather than with the metadata for the same reason [`var_max`](Self::var_max)
-    /// is: it decides *where* a word lands. A bound counts values, and a delimiter is what
-    /// makes a word stop being one of them — `--include a,b,c` is three, so a `var_max` of
-    /// two is already past its bound on the single word it was entitled to take. Binding
-    /// cannot count without it.
-    pub delimiter: ::core::option::Option<u8>,
-    /// Whether a detached value may itself look like a flag.
-    ///
-    /// The default is to refuse: `--jobs --force` is far more likely a forgotten
-    /// value than a jobs of `"--force"`. Declared, the next token is taken
-    /// whatever it looks like — including `--` — which is clap's
-    /// `allow_hyphen_values` and the spec's property of the same name. A variadic
-    /// occurrence still stops collecting at a later flag-like token, so a second
-    /// occurrence of the flag is not eaten as a value.
-    pub allow_hyphen_values: bool,
-    /// Whether a detached value may be a negative number while other flag-like
-    /// tokens still stop collection or report as flags.
-    pub allow_negative_numbers: bool,
-    /// A token that ends one variadic occurrence without becoming a value.
-    pub value_terminator: ::core::option::Option<&'a [u8]>,
-    /// Whether the value must be attached with `=`.
-    ///
-    /// `--flag=value` is accepted and `--flag value` is not, which is clap's
-    /// `require_equals` and the spec's property of the same name. A short's
-    /// attached form (`-i9229`, `-i=9229`) still binds: only the following word
-    /// is refused.
-    pub require_equals: bool,
-    /// Whether this value-taking flag may be present without a value.
-    ///
-    /// A missing value emits the flag event with `value: None`; bindings such as
-    /// `Option<Option<T>>` can therefore distinguish an absent flag from a bare
-    /// flag and from a flag with an explicit value.
-    pub value_optional: bool,
-    /// Whether a boolean long flag accepts an attached `true` or `false` value.
-    ///
-    /// This does not make the flag value-taking in the ordinary sense: a detached
-    /// word is never consumed, and help keeps rendering a switch. Only
-    /// `--flag=true` and `--flag=false` opt into an explicit boolean value.
-    pub bool_value: bool,
-    /// Value used when the flag is present but no value is given.
-    ///
-    /// clap's `default_missing_value` and the spec's `default_missing`. `--color`
-    /// binds this, `--color=never` binds `never`, and an absent flag is not bound.
-    /// Combined with [`Self::require_equals`], a following word is still refused.
-    pub default_missing: ::core::option::Option<&'a [u8]>,
-    /// Whether the flag is recognized by every command beneath the one that
-    /// declares it.
-    pub global: bool,
-    /// Whether this declared flag binds a field or requests a built-in response.
+    /// Explicit canonical name when it differs from `longs[0]` (or for short-only flags).
+    /// [`StrSpan::NONE`] falls back to `longs[0]`.
+    #[doc(hidden)]
+    pub name: StrSpan,
+    /// `\0`-separated long spellings, without leading `--`.
+    #[doc(hidden)]
+    pub longs: StrSpan,
+    /// Short spellings as ASCII bytes.
+    #[doc(hidden)]
+    pub shorts: StrSpan,
+    /// Long negation spelling, without leading `--`.
+    #[doc(hidden)]
+    pub negate: StrSpan,
+    /// Token ending a variadic occurrence without becoming a value.
+    #[doc(hidden)]
+    pub value_terminator: StrSpan,
+    /// Value used when the flag is given without a value.
+    #[doc(hidden)]
+    pub default_missing: StrSpan,
+    /// Variadic bound (valid when [`FLAG_HAS_VAR_MAX`] is set).
+    #[doc(hidden)]
+    pub var_max: u32,
+    /// Packed boolean properties (`FLAG_*`).
+    #[doc(hidden)]
+    pub bits: u16,
+    /// Delimiter byte (valid when [`FLAG_HAS_DELIMITER`] is set).
+    #[doc(hidden)]
+    pub delimiter: u8,
+    /// Built-in action or field binding.
+    #[doc(hidden)]
     pub action: ArgAction,
 }
 
-impl Flag<'_> {
-    /// A value-less flag, for use with struct update syntax.
-    pub const BOOL: Flag<'static> = Flag {
+impl Flag {
+    /// A value-less flag entry with all spans empty.
+    pub const BOOL: Flag = Flag {
+        key: 0,
+        binding_key: 0,
+        name: StrSpan::NONE,
+        longs: StrSpan::NONE,
+        shorts: StrSpan::NONE,
+        negate: StrSpan::NONE,
+        value_terminator: StrSpan::NONE,
+        default_missing: StrSpan::NONE,
+        var_max: 0,
+        bits: 0,
+        delimiter: 0,
+        action: ArgAction::Set,
+    };
+
+    /// A value-taking flag entry with all spans empty.
+    pub const VALUE: Flag = Flag {
+        bits: FLAG_TAKES_VALUE,
+        ..Flag::BOOL
+    };
+}
+
+/// A contiguous table of [`Flag`] entries sharing one `"\0"`-prefixed string blob and one
+/// `0`-prefixed raw byte blob.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FlagTable<'a> {
+    #[doc(hidden)]
+    pub strings: &'a str,
+    #[doc(hidden)]
+    pub bytes: &'a [u8],
+    #[doc(hidden)]
+    pub flags: &'a [Flag],
+}
+
+impl<'a> FlagTable<'a> {
+    /// An empty flag table.
+    pub const EMPTY: FlagTable<'static> = FlagTable {
+        strings: "\0",
+        bytes: b"\0",
+        flags: &[],
+    };
+
+    /// Number of flags in this table.
+    #[inline]
+    pub const fn len(&self) -> usize {
+        self.flags.len()
+    }
+
+    /// Whether this table has no flags.
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.flags.is_empty()
+    }
+
+    /// Borrow flag `index` as a [`FlagRef`].
+    #[inline]
+    pub fn get(&'a self, index: usize) -> Option<FlagRef<'a>> {
+        (index < self.flags.len()).then(|| FlagRef::new(self, index))
+    }
+
+    /// Iterate every flag in this table.
+    #[inline]
+    pub fn iter(&'a self) -> impl Iterator<Item = FlagRef<'a>> + 'a {
+        (0..self.flags.len()).map(move |i| FlagRef::new(self, i))
+    }
+}
+
+/// Table-aware identity key for a flag or argument handle, distinguishing merged constant rows
+/// backed by different string or byte blobs.
+#[cfg(feature = "spec")]
+pub(crate) type EntryIdentity = (usize, usize, usize);
+
+/// A lightweight, `Copy` handle to one [`Flag`] inside its [`FlagTable`].
+#[derive(Clone, Copy)]
+pub struct FlagRef<'a> {
+    table: &'a FlagTable<'a>,
+    index: usize,
+}
+
+impl<'a> FlagRef<'a> {
+    #[doc(hidden)]
+    #[inline]
+    pub const fn new(table: &'a FlagTable<'a>, index: usize) -> Self {
+        Self { table, index }
+    }
+
+    #[inline]
+    fn raw(self) -> &'a Flag {
+        &self.table.flags[self.index]
+    }
+
+    /// The table holding this flag.
+    #[inline]
+    pub const fn table(self) -> &'a FlagTable<'a> {
+        self.table
+    }
+
+    /// Stable address of the underlying [`Flag`] entry, for identity dispatch.
+    #[inline]
+    pub fn as_ptr(self) -> *const Flag {
+        self.raw() as *const Flag
+    }
+
+    /// Table-aware identity key distinguishing merged constant rows backed by different blobs.
+    #[cfg(feature = "spec")]
+    #[inline]
+    pub(crate) fn identity_key(self) -> EntryIdentity {
+        (
+            self.as_ptr() as usize,
+            self.table.strings.as_ptr() as usize,
+            self.table.bytes.as_ptr() as usize,
+        )
+    }
+
+    /// Whether two handles refer to the exact same static [`Flag`] entry in the same table.
+    #[inline]
+    pub fn ptr_eq(self, other: Self) -> bool {
+        core::ptr::eq(self.as_ptr(), other.as_ptr())
+            && core::ptr::eq(self.table.strings.as_ptr(), other.table.strings.as_ptr())
+            && core::ptr::eq(self.table.bytes.as_ptr(), other.table.bytes.as_ptr())
+    }
+
+    #[inline]
+    pub fn key(self) -> u64 {
+        self.raw().key
+    }
+
+    #[inline]
+    pub fn binding_key(self) -> u64 {
+        self.raw().binding_key
+    }
+
+    /// Canonical name, falling back to the first long spelling when no explicit name was stored.
+    #[inline]
+    pub fn name(self) -> &'a str {
+        self.raw()
+            .name
+            .get(self.table.strings)
+            .or_else(|| self.longs().first())
+            .unwrap_or("")
+    }
+
+    /// Long spellings without leading `--`.
+    #[inline]
+    pub fn longs(self) -> StrList<'a> {
+        self.raw().longs.list(self.table.strings)
+    }
+
+    /// Short spellings as ASCII bytes.
+    #[inline]
+    pub fn shorts(self) -> &'a [u8] {
+        self.raw()
+            .shorts
+            .bytes_from(self.table.bytes)
+            .unwrap_or(&[])
+    }
+
+    /// Negation long spelling without leading `--`.
+    #[inline]
+    pub fn negate(self) -> Option<&'a str> {
+        self.raw().negate.get(self.table.strings)
+    }
+
+    /// Token that ends a variadic occurrence without becoming a value.
+    #[inline]
+    pub fn value_terminator(self) -> Option<&'a [u8]> {
+        self.raw().value_terminator.bytes_from(self.table.bytes)
+    }
+
+    /// Value used when the flag is given without a value.
+    #[inline]
+    pub fn default_missing(self) -> Option<&'a [u8]> {
+        self.raw().default_missing.bytes_from(self.table.bytes)
+    }
+
+    #[inline]
+    pub fn takes_value(self) -> bool {
+        (self.raw().bits & FLAG_TAKES_VALUE) != 0
+    }
+
+    #[inline]
+    pub fn variadic(self) -> bool {
+        (self.raw().bits & FLAG_VARIADIC) != 0
+    }
+
+    #[inline]
+    pub fn var_max(self) -> Option<u32> {
+        ((self.raw().bits & FLAG_HAS_VAR_MAX) != 0).then_some(self.raw().var_max)
+    }
+
+    #[inline]
+    pub fn delimiter(self) -> Option<u8> {
+        ((self.raw().bits & FLAG_HAS_DELIMITER) != 0).then_some(self.raw().delimiter)
+    }
+
+    #[inline]
+    pub fn allow_hyphen_values(self) -> bool {
+        (self.raw().bits & FLAG_ALLOW_HYPHEN_VALUES) != 0
+    }
+
+    #[inline]
+    pub fn allow_negative_numbers(self) -> bool {
+        (self.raw().bits & FLAG_ALLOW_NEGATIVE_NUMBERS) != 0
+    }
+
+    #[inline]
+    pub fn require_equals(self) -> bool {
+        (self.raw().bits & FLAG_REQUIRE_EQUALS) != 0
+    }
+
+    #[inline]
+    pub fn value_optional(self) -> bool {
+        (self.raw().bits & FLAG_VALUE_OPTIONAL) != 0
+    }
+
+    #[inline]
+    pub fn bool_value(self) -> bool {
+        (self.raw().bits & FLAG_BOOL_VALUE) != 0
+    }
+
+    #[inline]
+    pub fn global(self) -> bool {
+        (self.raw().bits & FLAG_GLOBAL) != 0
+    }
+
+    #[inline]
+    pub fn action(self) -> ArgAction {
+        self.raw().action
+    }
+}
+
+impl ::core::fmt::Debug for FlagRef<'_> {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("FlagRef")
+            .field("key", &self.key())
+            .field("name", &self.name())
+            .field("longs", &self.longs().to_vec())
+            .field("shorts", &self.shorts())
+            .finish()
+    }
+}
+
+impl PartialEq for FlagRef<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        if self.ptr_eq(*other) {
+            return true;
+        }
+        let (a, b) = (self.raw(), other.raw());
+        a.key == b.key
+            && a.binding_key == b.binding_key
+            && a.bits == b.bits
+            && a.var_max == b.var_max
+            && a.delimiter == b.delimiter
+            && a.action == b.action
+            && self.name() == other.name()
+            && self.longs() == other.longs()
+            && self.shorts() == other.shorts()
+            && self.negate() == other.negate()
+            && self.value_terminator() == other.value_terminator()
+            && self.default_missing() == other.default_missing()
+    }
+}
+
+impl Eq for FlagRef<'_> {}
+
+/// Iterator over flags across chunked [`FlagTable`] slices, allocating nothing.
+#[derive(Clone, Copy, Debug)]
+pub struct FlagIter<'a> {
+    tables: &'a [&'a FlagTable<'a>],
+    table_idx: usize,
+    flag_idx: usize,
+}
+
+impl<'a> FlagIter<'a> {
+    #[inline]
+    pub(crate) fn new(tables: &'a [&'a FlagTable<'a>]) -> Self {
+        Self {
+            tables,
+            table_idx: 0,
+            flag_idx: 0,
+        }
+    }
+}
+
+impl<'a> Iterator for FlagIter<'a> {
+    type Item = FlagRef<'a>;
+
+    #[inline]
+    fn next(&mut self) -> Option<FlagRef<'a>> {
+        while self.table_idx < self.tables.len() {
+            let table = self.tables[self.table_idx];
+            if self.flag_idx < table.flags.len() {
+                let idx = self.flag_idx;
+                self.flag_idx += 1;
+                return Some(FlagRef::new(table, idx));
+            }
+            self.table_idx += 1;
+            self.flag_idx = 0;
+        }
+        None
+    }
+}
+
+/// Hand-authored flag specification packed into a [`FlagTable`] at compile time by [`flag_table!`].
+#[derive(Debug, Clone, Copy)]
+pub struct FlagDef {
+    pub key: u64,
+    pub binding_key: u64,
+    pub name: &'static str,
+    pub longs: &'static [&'static str],
+    pub shorts: &'static [u8],
+    pub negate: Option<&'static str>,
+    pub takes_value: bool,
+    pub variadic: bool,
+    pub var_max: Option<u32>,
+    pub delimiter: Option<u8>,
+    pub allow_hyphen_values: bool,
+    pub allow_negative_numbers: bool,
+    pub value_terminator: Option<&'static [u8]>,
+    pub require_equals: bool,
+    pub value_optional: bool,
+    pub bool_value: bool,
+    pub default_missing: Option<&'static [u8]>,
+    pub global: bool,
+    pub action: ArgAction,
+}
+
+impl FlagDef {
+    /// A value-less flag definition, for use with struct update syntax inside [`flag_table!`].
+    pub const BOOL: FlagDef = FlagDef {
         key: 0,
         binding_key: 0,
         name: "",
@@ -576,24 +983,240 @@ impl Flag<'_> {
         negate: None,
         takes_value: false,
         variadic: false,
-        var_max: ::core::option::Option::None,
-        delimiter: ::core::option::Option::None,
+        var_max: None,
+        delimiter: None,
         allow_hyphen_values: false,
         allow_negative_numbers: false,
-        value_terminator: ::core::option::Option::None,
+        value_terminator: None,
         require_equals: false,
         value_optional: false,
         bool_value: false,
-        default_missing: ::core::option::Option::None,
+        default_missing: None,
         global: false,
         action: ArgAction::Set,
     };
 
-    /// A flag that takes a value, for use with struct update syntax.
-    pub const VALUE: Flag<'static> = Flag {
+    /// A value-taking flag definition, for use with struct update syntax inside [`flag_table!`].
+    pub const VALUE: FlagDef = FlagDef {
         takes_value: true,
-        ..Flag::BOOL
+        ..FlagDef::BOOL
     };
+}
+
+const fn flag_def_needs_name(def: &FlagDef) -> bool {
+    !def.name.is_empty() && (def.longs.is_empty() || !str_eq(def.name, def.longs[0]))
+}
+
+#[doc(hidden)]
+pub const fn __const_flag_table_str_bytes(defs: &[FlagDef]) -> usize {
+    let mut len = 1; // sentinel '\0' at offset 0
+    let mut i = 0;
+    while i < defs.len() {
+        let def = &defs[i];
+        if flag_def_needs_name(def) {
+            len += def.name.len();
+        }
+        len += strtab::__const_list_len(def.longs);
+        if let Some(negate) = def.negate {
+            len += negate.len();
+        }
+        i += 1;
+    }
+    len
+}
+
+#[doc(hidden)]
+pub const fn __const_flag_table_raw_bytes(defs: &[FlagDef]) -> usize {
+    let mut len = 1; // sentinel 0 at offset 0
+    let mut i = 0;
+    while i < defs.len() {
+        let def = &defs[i];
+        len += def.shorts.len();
+        if let Some(term) = def.value_terminator {
+            len += term.len();
+        }
+        if let Some(dm) = def.default_missing {
+            len += dm.len();
+        }
+        i += 1;
+    }
+    len
+}
+
+#[doc(hidden)]
+pub const fn __const_flag_table_pack_str_bytes<const N: usize>(defs: &[FlagDef]) -> [u8; N] {
+    let mut buf = [0u8; N];
+    let mut at = 1;
+    let mut i = 0;
+    while i < defs.len() {
+        let def = &defs[i];
+        if flag_def_needs_name(def) {
+            at = strtab::__const_copy_bytes(&mut buf, at, def.name.as_bytes());
+        }
+        let (_, next) = strtab::__const_copy_list(&mut buf, at, def.longs);
+        at = next;
+        if let Some(negate) = def.negate {
+            at = strtab::__const_copy_bytes(&mut buf, at, negate.as_bytes());
+        }
+        i += 1;
+    }
+    assert!(at == N);
+    buf
+}
+
+#[doc(hidden)]
+pub const fn __const_flag_table_pack_raw_bytes<const N: usize>(defs: &[FlagDef]) -> [u8; N] {
+    let mut buf = [0u8; N];
+    let mut at = 1;
+    let mut i = 0;
+    while i < defs.len() {
+        let def = &defs[i];
+        at = strtab::__const_copy_bytes(&mut buf, at, def.shorts);
+        if let Some(term) = def.value_terminator {
+            at = strtab::__const_copy_bytes(&mut buf, at, term);
+        }
+        if let Some(dm) = def.default_missing {
+            at = strtab::__const_copy_bytes(&mut buf, at, dm);
+        }
+        i += 1;
+    }
+    assert!(at == N);
+    buf
+}
+
+#[doc(hidden)]
+pub const fn __const_flag_table_pack_flags<const M: usize>(defs: &[FlagDef]) -> [Flag; M] {
+    let mut out = [Flag::BOOL; M];
+    let mut str_at = 1;
+    let mut raw_at = 1;
+    let mut i = 0;
+    while i < defs.len() {
+        let def = &defs[i];
+        let name = if flag_def_needs_name(def) {
+            let span = StrSpan::from_usize(str_at, def.name.len());
+            str_at += def.name.len();
+            span
+        } else {
+            StrSpan::NONE
+        };
+        let longs_len = strtab::__const_list_len(def.longs);
+        let longs = if def.longs.is_empty() {
+            StrSpan::NONE
+        } else {
+            let span = StrSpan::from_usize(str_at, longs_len);
+            str_at += longs_len;
+            span
+        };
+        let shorts = if def.shorts.is_empty() {
+            StrSpan::NONE
+        } else {
+            let span = StrSpan::from_usize(raw_at, def.shorts.len());
+            raw_at += def.shorts.len();
+            span
+        };
+        let negate = if let Some(n) = def.negate {
+            let span = StrSpan::from_usize(str_at, n.len());
+            str_at += n.len();
+            span
+        } else {
+            StrSpan::NONE
+        };
+        let value_terminator = if let Some(term) = def.value_terminator {
+            let span = StrSpan::from_usize(raw_at, term.len());
+            raw_at += term.len();
+            span
+        } else {
+            StrSpan::NONE
+        };
+        let default_missing = if let Some(dm) = def.default_missing {
+            let span = StrSpan::from_usize(raw_at, dm.len());
+            raw_at += dm.len();
+            span
+        } else {
+            StrSpan::NONE
+        };
+        let mut bits = 0u16;
+        if def.takes_value {
+            bits |= FLAG_TAKES_VALUE;
+        }
+        if def.variadic {
+            bits |= FLAG_VARIADIC;
+        }
+        if def.allow_hyphen_values {
+            bits |= FLAG_ALLOW_HYPHEN_VALUES;
+        }
+        if def.allow_negative_numbers {
+            bits |= FLAG_ALLOW_NEGATIVE_NUMBERS;
+        }
+        if def.require_equals {
+            bits |= FLAG_REQUIRE_EQUALS;
+        }
+        if def.value_optional {
+            bits |= FLAG_VALUE_OPTIONAL;
+        }
+        if def.bool_value {
+            bits |= FLAG_BOOL_VALUE;
+        }
+        if def.global {
+            bits |= FLAG_GLOBAL;
+        }
+        let var_max = match def.var_max {
+            Some(max) => {
+                bits |= FLAG_HAS_VAR_MAX;
+                max
+            }
+            None => 0,
+        };
+        let delimiter = match def.delimiter {
+            Some(d) => {
+                bits |= FLAG_HAS_DELIMITER;
+                d
+            }
+            None => 0,
+        };
+        out[i] = Flag {
+            key: def.key,
+            binding_key: def.binding_key,
+            name,
+            longs,
+            shorts,
+            negate,
+            value_terminator,
+            default_missing,
+            var_max,
+            bits,
+            delimiter,
+            action: def.action,
+        };
+        i += 1;
+    }
+    out
+}
+
+/// Pack hand-authored [`FlagDef`] entries into a compile-time [`FlagTable`].
+#[macro_export]
+macro_rules! flag_table {
+    ($($flag:expr),* $(,)?) => {{
+        const __USAGE_DEFS: &[$crate::FlagDef] = &[$($flag),*];
+        const __USAGE_STR_LEN: usize = $crate::__const_flag_table_str_bytes(__USAGE_DEFS);
+        const __USAGE_STR_BUF: [u8; __USAGE_STR_LEN] =
+            $crate::__const_flag_table_pack_str_bytes::<__USAGE_STR_LEN>(__USAGE_DEFS);
+        const __USAGE_STR: &str = match ::core::str::from_utf8(&__USAGE_STR_BUF) {
+            ::core::result::Result::Ok(s) => s,
+            ::core::result::Result::Err(_) => panic!("flag_table! strings must be valid UTF-8"),
+        };
+        const __USAGE_RAW_LEN: usize = $crate::__const_flag_table_raw_bytes(__USAGE_DEFS);
+        const __USAGE_RAW_BUF: [u8; __USAGE_RAW_LEN] =
+            $crate::__const_flag_table_pack_raw_bytes::<__USAGE_RAW_LEN>(__USAGE_DEFS);
+        const __USAGE_COUNT: usize = __USAGE_DEFS.len();
+        const __USAGE_FLAGS: [$crate::Flag; __USAGE_COUNT] =
+            $crate::__const_flag_table_pack_flags::<__USAGE_COUNT>(__USAGE_DEFS);
+        $crate::FlagTable {
+            strings: __USAGE_STR,
+            bytes: &__USAGE_RAW_BUF,
+            flags: &__USAGE_FLAGS,
+        }
+    }};
 }
 
 /// What supplying a declared flag does.
@@ -614,65 +1237,466 @@ pub enum ArgAction {
     Version,
 }
 
-/// A positional argument.
+/// Bit flags packed into [`Arg::bits`].
+#[doc(hidden)]
+pub const ARG_REQUIRED: u8 = 1 << 0;
+#[doc(hidden)]
+pub const ARG_VAR: u8 = 1 << 1;
+#[doc(hidden)]
+pub const ARG_ALLOW_NEGATIVE_NUMBERS: u8 = 1 << 2;
+#[doc(hidden)]
+pub const ARG_HAS_VAR_MAX: u8 = 1 << 3;
+#[doc(hidden)]
+pub const ARG_HAS_DELIMITER: u8 = 1 << 4;
+
+/// A compact, relocation-free positional argument entry inside an [`ArgTable`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Arg<'a> {
-    /// Caller-assigned identifier, echoed back in [`Event::Arg`]. See
-    /// [`Command::key`] on why it is this wide.
+pub struct Arg {
+    /// Caller-assigned identifier, echoed back in [`Event::Arg`].
+    #[doc(hidden)]
     pub key: u64,
+    /// Canonical name for diagnostics.
+    #[doc(hidden)]
+    pub name: StrSpan,
     /// Prefix that classifies this positional independently of declaration order.
-    /// The prefix is removed from the value emitted in [`Event::Arg`].
-    pub sigil: ::core::option::Option<&'a [u8]>,
-    /// Whether post-binding requires this positional to have a value. Kept in the hot
-    /// table because `allow_missing_positional` must reserve words for later required args.
-    pub required: bool,
-    /// Whether this argument keeps taking values once it has one.
-    pub var: bool,
-    /// How many words a variadic may take before the next argument gets the rest.
-    ///
-    /// A bound belongs here, in the table binding reads, rather than with the metadata:
-    /// it decides *where* a word lands, not whether what landed is acceptable. clap's
-    /// `num_args` works the same way, and every spec in the wild is generated from a clap
-    /// command. `u32` rather than `usize` because a CLI that bounds a variadic above four
-    /// billion has other problems, and this table is read on the hot path.
-    pub var_max: ::core::option::Option<u32>,
-    /// The byte that makes one word several values, if the argument declares one.
-    ///
-    /// See [`Flag::delimiter`]: a bound counts values, and only this says how many values a
-    /// word carries.
-    pub delimiter: ::core::option::Option<u8>,
-    /// Whether a negative-number token is accepted as this positional even in
-    /// strict flag mode.
-    pub allow_negative_numbers: bool,
-    /// A token that ends this variadic positional without becoming a value.
-    pub value_terminator: ::core::option::Option<&'a [u8]>,
-    /// This argument's relationship to the `--` separator.
+    #[doc(hidden)]
+    pub sigil: StrSpan,
+    /// Token ending this variadic positional without becoming a value.
+    #[doc(hidden)]
+    pub value_terminator: StrSpan,
+    /// Variadic bound (valid when [`ARG_HAS_VAR_MAX`] is set).
+    #[doc(hidden)]
+    pub var_max: u32,
+    /// Packed boolean properties (`ARG_*`).
+    #[doc(hidden)]
+    pub bits: u8,
+    /// Delimiter byte (valid when [`ARG_HAS_DELIMITER`] is set).
+    #[doc(hidden)]
+    pub delimiter: u8,
+    /// Relationship to the `--` separator.
+    #[doc(hidden)]
     pub double_dash: DoubleDash,
-    /// Unused by binding, kept so a table entry can carry its own name for
-    /// diagnostics.
-    pub name: &'a str,
 }
 
-impl Arg<'_> {
-    /// A single-value argument, for use with struct update syntax.
-    pub const REQUIRED: Arg<'static> = Arg {
+impl Arg {
+    /// A single-value required positional entry with all spans empty.
+    pub const REQUIRED: Arg = Arg {
         key: 0,
-        sigil: ::core::option::Option::None,
+        name: StrSpan::NONE,
+        sigil: StrSpan::NONE,
+        value_terminator: StrSpan::NONE,
+        var_max: 0,
+        bits: ARG_REQUIRED,
+        delimiter: 0,
+        double_dash: DoubleDash::Optional,
+    };
+
+    /// A variadic positional entry with all spans empty.
+    pub const VAR: Arg = Arg {
+        bits: ARG_REQUIRED | ARG_VAR,
+        ..Arg::REQUIRED
+    };
+}
+
+/// A contiguous table of [`Arg`] entries sharing one `"\0"`-prefixed string blob and one
+/// `0`-prefixed raw byte blob.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArgTable<'a> {
+    #[doc(hidden)]
+    pub strings: &'a str,
+    #[doc(hidden)]
+    pub bytes: &'a [u8],
+    #[doc(hidden)]
+    pub args: &'a [Arg],
+}
+
+impl<'a> ArgTable<'a> {
+    /// An empty argument table.
+    pub const EMPTY: ArgTable<'static> = ArgTable {
+        strings: "\0",
+        bytes: b"\0",
+        args: &[],
+    };
+
+    #[inline]
+    pub const fn len(&self) -> usize {
+        self.args.len()
+    }
+
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.args.is_empty()
+    }
+
+    #[inline]
+    pub fn get(&'a self, index: usize) -> Option<ArgRef<'a>> {
+        (index < self.args.len()).then(|| ArgRef::new(self, index))
+    }
+
+    #[inline]
+    pub fn iter(&'a self) -> impl Iterator<Item = ArgRef<'a>> + 'a {
+        (0..self.args.len()).map(move |i| ArgRef::new(self, i))
+    }
+}
+
+/// A lightweight, `Copy` handle to one [`Arg`] inside its [`ArgTable`].
+#[derive(Clone, Copy)]
+pub struct ArgRef<'a> {
+    table: &'a ArgTable<'a>,
+    index: usize,
+}
+
+impl<'a> ArgRef<'a> {
+    #[doc(hidden)]
+    #[inline]
+    pub const fn new(table: &'a ArgTable<'a>, index: usize) -> Self {
+        Self { table, index }
+    }
+
+    #[inline]
+    fn raw(self) -> &'a Arg {
+        &self.table.args[self.index]
+    }
+
+    /// The table holding this argument.
+    #[inline]
+    pub const fn table(self) -> &'a ArgTable<'a> {
+        self.table
+    }
+
+    /// Stable address of the underlying [`Arg`] entry, for identity dispatch.
+    #[inline]
+    pub fn as_ptr(self) -> *const Arg {
+        self.raw() as *const Arg
+    }
+
+    /// Table-aware identity key distinguishing merged constant rows backed by different blobs.
+    #[cfg(feature = "spec")]
+    #[inline]
+    pub(crate) fn identity_key(self) -> EntryIdentity {
+        (
+            self.as_ptr() as usize,
+            self.table.strings.as_ptr() as usize,
+            self.table.bytes.as_ptr() as usize,
+        )
+    }
+
+    /// Whether two handles refer to the exact same static [`Arg`] entry in the same table.
+    #[inline]
+    pub fn ptr_eq(self, other: Self) -> bool {
+        core::ptr::eq(self.as_ptr(), other.as_ptr())
+            && core::ptr::eq(self.table.strings.as_ptr(), other.table.strings.as_ptr())
+            && core::ptr::eq(self.table.bytes.as_ptr(), other.table.bytes.as_ptr())
+    }
+
+    #[inline]
+    pub fn key(self) -> u64 {
+        self.raw().key
+    }
+
+    #[inline]
+    pub fn name(self) -> &'a str {
+        self.raw().name.get(self.table.strings).unwrap_or("")
+    }
+
+    #[inline]
+    pub fn sigil(self) -> Option<&'a [u8]> {
+        self.raw().sigil.bytes_from(self.table.bytes)
+    }
+
+    #[inline]
+    pub fn value_terminator(self) -> Option<&'a [u8]> {
+        self.raw().value_terminator.bytes_from(self.table.bytes)
+    }
+
+    #[inline]
+    pub fn required(self) -> bool {
+        (self.raw().bits & ARG_REQUIRED) != 0
+    }
+
+    #[inline]
+    pub fn var(self) -> bool {
+        (self.raw().bits & ARG_VAR) != 0
+    }
+
+    #[inline]
+    pub fn var_max(self) -> Option<u32> {
+        ((self.raw().bits & ARG_HAS_VAR_MAX) != 0).then_some(self.raw().var_max)
+    }
+
+    #[inline]
+    pub fn delimiter(self) -> Option<u8> {
+        ((self.raw().bits & ARG_HAS_DELIMITER) != 0).then_some(self.raw().delimiter)
+    }
+
+    #[inline]
+    pub fn allow_negative_numbers(self) -> bool {
+        (self.raw().bits & ARG_ALLOW_NEGATIVE_NUMBERS) != 0
+    }
+
+    #[inline]
+    pub fn double_dash(self) -> DoubleDash {
+        self.raw().double_dash
+    }
+}
+
+impl ::core::fmt::Debug for ArgRef<'_> {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("ArgRef")
+            .field("key", &self.key())
+            .field("name", &self.name())
+            .field("var", &self.var())
+            .finish()
+    }
+}
+
+impl PartialEq for ArgRef<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        if self.ptr_eq(*other) {
+            return true;
+        }
+        let (a, b) = (self.raw(), other.raw());
+        a.key == b.key
+            && a.bits == b.bits
+            && a.var_max == b.var_max
+            && a.delimiter == b.delimiter
+            && a.double_dash == b.double_dash
+            && self.name() == other.name()
+            && self.sigil() == other.sigil()
+            && self.value_terminator() == other.value_terminator()
+    }
+}
+
+impl Eq for ArgRef<'_> {}
+
+/// Iterator over positional arguments across chunked [`ArgTable`] slices, allocating nothing.
+#[derive(Clone, Copy, Debug)]
+pub struct ArgIter<'a> {
+    tables: &'a [&'a ArgTable<'a>],
+    table_idx: usize,
+    arg_idx: usize,
+}
+
+impl<'a> ArgIter<'a> {
+    #[inline]
+    pub(crate) fn new(tables: &'a [&'a ArgTable<'a>]) -> Self {
+        Self {
+            tables,
+            table_idx: 0,
+            arg_idx: 0,
+        }
+    }
+}
+
+impl<'a> Iterator for ArgIter<'a> {
+    type Item = ArgRef<'a>;
+
+    #[inline]
+    fn next(&mut self) -> Option<ArgRef<'a>> {
+        while self.table_idx < self.tables.len() {
+            let table = self.tables[self.table_idx];
+            if self.arg_idx < table.args.len() {
+                let idx = self.arg_idx;
+                self.arg_idx += 1;
+                return Some(ArgRef::new(table, idx));
+            }
+            self.table_idx += 1;
+            self.arg_idx = 0;
+        }
+        None
+    }
+}
+
+/// Hand-authored positional specification packed into an [`ArgTable`] at compile time by
+/// [`arg_table!`].
+#[derive(Debug, Clone, Copy)]
+pub struct ArgDef {
+    pub key: u64,
+    pub sigil: Option<&'static [u8]>,
+    pub required: bool,
+    pub var: bool,
+    pub var_max: Option<u32>,
+    pub delimiter: Option<u8>,
+    pub allow_negative_numbers: bool,
+    pub value_terminator: Option<&'static [u8]>,
+    pub double_dash: DoubleDash,
+    pub name: &'static str,
+}
+
+impl ArgDef {
+    /// A single-value required positional definition for [`arg_table!`].
+    pub const REQUIRED: ArgDef = ArgDef {
+        key: 0,
+        sigil: None,
         required: true,
         var: false,
-        var_max: ::core::option::Option::None,
-        delimiter: ::core::option::Option::None,
+        var_max: None,
+        delimiter: None,
         allow_negative_numbers: false,
-        value_terminator: ::core::option::Option::None,
+        value_terminator: None,
         double_dash: DoubleDash::Optional,
         name: "",
     };
 
-    /// A variadic argument, for use with struct update syntax.
-    pub const VAR: Arg<'static> = Arg {
+    /// A variadic positional definition for [`arg_table!`].
+    pub const VAR: ArgDef = ArgDef {
         var: true,
-        ..Arg::REQUIRED
+        ..ArgDef::REQUIRED
     };
+}
+
+#[doc(hidden)]
+pub const fn __const_arg_table_str_bytes(defs: &[ArgDef]) -> usize {
+    let mut len = 1;
+    let mut i = 0;
+    while i < defs.len() {
+        len += defs[i].name.len();
+        i += 1;
+    }
+    len
+}
+
+#[doc(hidden)]
+pub const fn __const_arg_table_raw_bytes(defs: &[ArgDef]) -> usize {
+    let mut len = 1;
+    let mut i = 0;
+    while i < defs.len() {
+        let def = &defs[i];
+        if let Some(sigil) = def.sigil {
+            len += sigil.len();
+        }
+        if let Some(term) = def.value_terminator {
+            len += term.len();
+        }
+        i += 1;
+    }
+    len
+}
+
+#[doc(hidden)]
+pub const fn __const_arg_table_pack_str_bytes<const N: usize>(defs: &[ArgDef]) -> [u8; N] {
+    let mut buf = [0u8; N];
+    let mut at = 1;
+    let mut i = 0;
+    while i < defs.len() {
+        at = strtab::__const_copy_bytes(&mut buf, at, defs[i].name.as_bytes());
+        i += 1;
+    }
+    assert!(at == N);
+    buf
+}
+
+#[doc(hidden)]
+pub const fn __const_arg_table_pack_raw_bytes<const N: usize>(defs: &[ArgDef]) -> [u8; N] {
+    let mut buf = [0u8; N];
+    let mut at = 1;
+    let mut i = 0;
+    while i < defs.len() {
+        let def = &defs[i];
+        if let Some(sigil) = def.sigil {
+            at = strtab::__const_copy_bytes(&mut buf, at, sigil);
+        }
+        if let Some(term) = def.value_terminator {
+            at = strtab::__const_copy_bytes(&mut buf, at, term);
+        }
+        i += 1;
+    }
+    assert!(at == N);
+    buf
+}
+
+#[doc(hidden)]
+pub const fn __const_arg_table_pack_args<const M: usize>(defs: &[ArgDef]) -> [Arg; M] {
+    let mut out = [Arg::REQUIRED; M];
+    let mut str_at = 1;
+    let mut raw_at = 1;
+    let mut i = 0;
+    while i < defs.len() {
+        let def = &defs[i];
+        let name = if def.name.is_empty() {
+            StrSpan::NONE
+        } else {
+            let span = StrSpan::from_usize(str_at, def.name.len());
+            str_at += def.name.len();
+            span
+        };
+        let sigil = if let Some(s) = def.sigil {
+            let span = StrSpan::from_usize(raw_at, s.len());
+            raw_at += s.len();
+            span
+        } else {
+            StrSpan::NONE
+        };
+        let value_terminator = if let Some(term) = def.value_terminator {
+            let span = StrSpan::from_usize(raw_at, term.len());
+            raw_at += term.len();
+            span
+        } else {
+            StrSpan::NONE
+        };
+        let mut bits = 0u8;
+        if def.required {
+            bits |= ARG_REQUIRED;
+        }
+        if def.var {
+            bits |= ARG_VAR;
+        }
+        if def.allow_negative_numbers {
+            bits |= ARG_ALLOW_NEGATIVE_NUMBERS;
+        }
+        let var_max = match def.var_max {
+            Some(max) => {
+                bits |= ARG_HAS_VAR_MAX;
+                max
+            }
+            None => 0,
+        };
+        let delimiter = match def.delimiter {
+            Some(d) => {
+                bits |= ARG_HAS_DELIMITER;
+                d
+            }
+            None => 0,
+        };
+        out[i] = Arg {
+            key: def.key,
+            name,
+            sigil,
+            value_terminator,
+            var_max,
+            bits,
+            delimiter,
+            double_dash: def.double_dash,
+        };
+        i += 1;
+    }
+    out
+}
+
+/// Pack hand-authored [`ArgDef`] entries into a compile-time [`ArgTable`].
+#[macro_export]
+macro_rules! arg_table {
+    ($($arg:expr),* $(,)?) => {{
+        const __USAGE_DEFS: &[$crate::ArgDef] = &[$($arg),*];
+        const __USAGE_STR_LEN: usize = $crate::__const_arg_table_str_bytes(__USAGE_DEFS);
+        const __USAGE_STR_BUF: [u8; __USAGE_STR_LEN] =
+            $crate::__const_arg_table_pack_str_bytes::<__USAGE_STR_LEN>(__USAGE_DEFS);
+        const __USAGE_STR: &str = match ::core::str::from_utf8(&__USAGE_STR_BUF) {
+            ::core::result::Result::Ok(s) => s,
+            ::core::result::Result::Err(_) => panic!("arg_table! strings must be valid UTF-8"),
+        };
+        const __USAGE_RAW_LEN: usize = $crate::__const_arg_table_raw_bytes(__USAGE_DEFS);
+        const __USAGE_RAW_BUF: [u8; __USAGE_RAW_LEN] =
+            $crate::__const_arg_table_pack_raw_bytes::<__USAGE_RAW_LEN>(__USAGE_DEFS);
+        const __USAGE_COUNT: usize = __USAGE_DEFS.len();
+        const __USAGE_ARGS: [$crate::Arg; __USAGE_COUNT] =
+            $crate::__const_arg_table_pack_args::<__USAGE_COUNT>(__USAGE_DEFS);
+        $crate::ArgTable {
+            strings: __USAGE_STR,
+            bytes: &__USAGE_RAW_BUF,
+            args: &__USAGE_ARGS,
+        }
+    }};
 }
 
 /// What to do with a flag-like token that names no flag in scope.
@@ -718,14 +1742,14 @@ pub enum Event<'t, 'a, 'v> {
     /// A flag was given. `value` is `Some` for a flag that takes one, and
     /// `negated` is true when the flag was set through its `negate` form.
     Flag {
-        flag: &'t Flag<'t>,
+        flag: FlagRef<'t>,
         value: Option<&'v [u8]>,
         negated: bool,
     },
     /// A word was bound to a positional argument. A variadic argument produces
     /// one event per value.
     Arg {
-        arg: &'t Arg<'t>,
+        arg: ArgRef<'t>,
         value: &'v [u8],
         /// Whether this value should be split by the argument's declared delimiter.
         delimit: bool,
@@ -756,12 +1780,12 @@ pub enum Error<'t, 'v> {
     UnknownFlag { token: &'v [u8] },
     /// A flag that needs a value did not get one, either because the command
     /// line ended or because the next token was flag-like.
-    MissingFlagValue { flag: &'t Flag<'t> },
+    MissingFlagValue { flag: FlagRef<'t> },
     /// A word arrived with no argument left to hold it.
     UnexpectedArg { token: &'v [u8] },
     /// A word was offered to a `double_dash = "required"` argument before any
     /// `--` had been seen.
-    ArgRequiresDoubleDash { arg: &'t Arg<'t> },
+    ArgRequiresDoubleDash { arg: ArgRef<'t> },
     /// A subcommand was selected after this command had already bound an argument.
     SubcommandConflict { subcommand: &'t Command<'t> },
     /// The command tree is deeper than [`MAX_DEPTH`].
@@ -966,18 +1990,8 @@ pub fn as_str(value: &[u8]) -> Result<&str, std::str::Utf8Error> {
 
 /// How many entries a group of tables holds in total.
 ///
-/// The length for [`concat_flags`] and [`concat_args`], which need it as a const generic — so
-/// it has to be computable separately from the concatenation itself.
-///
-/// ```
-/// use usage_argv::{table_len, Flag};
-///
-/// static A: Flag = Flag { name: "a", ..Flag::BOOL };
-/// static B: Flag = Flag { name: "b", ..Flag::BOOL };
-/// const GROUPS: &[&[&Flag]] = &[&[&A], &[], &[&B]];
-/// const N: usize = table_len(GROUPS);
-/// assert_eq!(N, 2);
-/// ```
+/// The length for [`concat_flag_tables`] and [`concat_arg_tables`], which need it as a const
+/// generic — so it has to be computable separately from the concatenation itself.
 pub const fn table_len<T>(groups: &[&[T]]) -> usize {
     let mut total = 0;
     let mut i = 0;
@@ -999,41 +2013,14 @@ pub const fn __usage_subslice<T>(all: &'static [T], start: usize, len: usize) ->
     run
 }
 
-/// Join groups of flag tables into one, at compile time.
+/// Join groups of chunked [`FlagTable`] references into one slice, at compile time.
 ///
-/// This is how `#[usage(flatten)]` stays free. A flattened struct's flags have to appear in
-/// the parent's own table, and the parent's macro expansion cannot see them — it has only a
-/// type. But it can name that type's [`CommandArgs::COMMAND`](crate::spec::CommandArgs::COMMAND),
-/// and a `const fn` can read through it, so the two lists become one `static` array before the
-/// program runs. The parser then walks a single flat slice, exactly as it does for a command
-/// that declared everything itself: flatten costs nothing at run time.
-///
-/// Groups are laid out in the order given, which is what lets a flattened group sit *between*
-/// two of the parent's own declarations — necessary for positional arguments, where order is
-/// the meaning.
-///
-/// `N` must be [`table_len`] of the same groups. It cannot be inferred, and a wrong one fails
-/// to compile rather than leaving the difference filled with padding.
-///
-/// ```
-/// use usage_argv::{concat_flags, table_len, Flag};
-///
-/// static FORCE: Flag = Flag { name: "force", longs: &["force"], ..Flag::BOOL };
-/// static QUIET: Flag = Flag { name: "quiet", longs: &["quiet"], ..Flag::BOOL };
-/// static SHARED: &[&Flag] = &[&QUIET];
-///
-/// const GROUPS: &[&[&Flag]] = &[&[&FORCE], SHARED];
-/// static FLAGS: [&Flag; table_len(GROUPS)] = concat_flags(GROUPS);
-///
-/// assert_eq!(FLAGS.iter().map(|f| f.name).collect::<Vec<_>>(), ["force", "quiet"]);
-/// ```
-pub const fn concat_flags<const N: usize>(
-    groups: &[&[&'static Flag<'static>]],
-) -> [&'static Flag<'static>; N] {
-    // Every slot is written below, but an array has to start somewhere and `MaybeUninit`
-    // would mean `unsafe`. A `Flag` nobody can reach is cheaper than that.
-    static PLACEHOLDER: Flag<'static> = Flag::BOOL;
-    let mut out = [&PLACEHOLDER; N];
+/// This is how `#[usage(flatten)]` stays free without duplicating flags: each flattened
+/// struct's [`FlagTable`] is referenced once rather than copied into every parent command.
+pub const fn concat_flag_tables<const N: usize>(
+    groups: &[&[&'static FlagTable<'static>]],
+) -> [&'static FlagTable<'static>; N] {
+    let mut out = [&FlagTable::EMPTY; N];
     let mut at = 0;
     let mut g = 0;
     while g < groups.len() {
@@ -1054,19 +2041,11 @@ pub const fn concat_flags<const N: usize>(
     out
 }
 
-/// Join groups of argument tables into one, at compile time.
-///
-/// The positional counterpart of [`concat_flags`] — see there for why this exists. Order
-/// matters more here: an argument's position *is* its identity, so a flattened group has to
-/// land exactly where the field was written.
-///
-/// Two functions rather than one generic: each needs a value to fill an array with before
-/// overwriting it, and there is no way to ask a type parameter for one in a `const fn`.
-pub const fn concat_args<const N: usize>(
-    groups: &[&[&'static Arg<'static>]],
-) -> [&'static Arg<'static>; N] {
-    static PLACEHOLDER: Arg<'static> = Arg::REQUIRED;
-    let mut out = [&PLACEHOLDER; N];
+/// Join groups of chunked [`ArgTable`] references into one slice, at compile time.
+pub const fn concat_arg_tables<const N: usize>(
+    groups: &[&[&'static ArgTable<'static>]],
+) -> [&'static ArgTable<'static>; N] {
+    let mut out = [&ArgTable::EMPTY; N];
     let mut at = 0;
     let mut g = 0;
     while g < groups.len() {
@@ -1095,54 +2074,50 @@ pub const fn concat_args<const N: usize>(
 pub const HELP_LONG_KEY: u64 = u64::MAX;
 /// See [`HELP_LONG_KEY`].
 pub const HELP_SHORT_KEY: u64 = u64::MAX - 1;
-
-/// `--help`, which every command answers to.
-///
-/// In the parse table and *not* in the metadata, which is the whole trick: the parser has to
-/// recognise the flag, and help output must not list it — a spec does not declare `--help`, so
-/// showing one would make the rendered page disagree with the spec it came from.
-pub static HELP_LONG: Flag<'static> = Flag {
-    key: HELP_LONG_KEY,
-    name: "help",
-    longs: &["help"],
-    action: ArgAction::HelpLong,
-    ..Flag::BOOL
-};
-
 /// See [`HELP_LONG_KEY`].
 pub const VERSION_LONG_KEY: u64 = u64::MAX - 2;
 /// See [`HELP_LONG_KEY`].
 pub const VERSION_SHORT_KEY: u64 = u64::MAX - 3;
 
-/// `--version`, where the CLI declared one.
-///
-/// In the parse table and not in the metadata, exactly as `--help` is: a spec does not declare
-/// `--version`, so listing one would make the rendered page disagree with the spec it came from.
-pub static VERSION_LONG: Flag<'static> = Flag {
-    key: VERSION_LONG_KEY,
-    name: "version",
-    longs: &["version"],
-    action: ArgAction::Version,
-    ..Flag::BOOL
-};
+static BUILTIN_FLAGS: FlagTable<'static> = flag_table![
+    FlagDef {
+        key: HELP_LONG_KEY,
+        name: "help",
+        longs: &["help"],
+        action: ArgAction::HelpLong,
+        ..FlagDef::BOOL
+    },
+    FlagDef {
+        key: HELP_SHORT_KEY,
+        name: "help",
+        shorts: b"h",
+        action: ArgAction::HelpShort,
+        ..FlagDef::BOOL
+    },
+    FlagDef {
+        key: VERSION_LONG_KEY,
+        name: "version",
+        longs: &["version"],
+        action: ArgAction::Version,
+        ..FlagDef::BOOL
+    },
+    FlagDef {
+        key: VERSION_SHORT_KEY,
+        name: "version",
+        shorts: b"V",
+        action: ArgAction::Version,
+        ..FlagDef::BOOL
+    },
+];
 
-/// `-V`, which clap also supplies.
-pub static VERSION_SHORT: Flag<'static> = Flag {
-    key: VERSION_SHORT_KEY,
-    name: "version",
-    shorts: b"V",
-    action: ArgAction::Version,
-    ..Flag::BOOL
-};
-
+/// `--help`, which every command answers to.
+pub static HELP_LONG: FlagRef<'static> = FlagRef::new(&BUILTIN_FLAGS, 0);
 /// `-h`, which prints the shorter form.
-pub static HELP_SHORT: Flag<'static> = Flag {
-    key: HELP_SHORT_KEY,
-    name: "help",
-    shorts: b"h",
-    action: ArgAction::HelpShort,
-    ..Flag::BOOL
-};
+pub static HELP_SHORT: FlagRef<'static> = FlagRef::new(&BUILTIN_FLAGS, 1);
+/// `--version`, where the CLI declared one.
+pub static VERSION_LONG: FlagRef<'static> = FlagRef::new(&BUILTIN_FLAGS, 2);
+/// `-V`, which clap also supplies.
+pub static VERSION_SHORT: FlagRef<'static> = FlagRef::new(&BUILTIN_FLAGS, 3);
 
 /// A named subcommand of a given command, by name or alias.
 ///
@@ -1405,16 +2380,16 @@ pub fn is_spec_request(root: &Command<'_>, argv: &[&OsStr]) -> bool {
 }
 
 /// Whether a flag is one of the two the parser supplies rather than the CLI declaring it.
-pub fn is_help_flag(flag: &Flag<'_>) -> bool {
+pub fn is_help_flag(flag: FlagRef<'_>) -> bool {
     matches!(
-        flag.action,
+        flag.action(),
         ArgAction::Help | ArgAction::HelpShort | ArgAction::HelpLong | ArgAction::HelpAll
     )
 }
 
 /// Whether a flag is one of the two the parser supplies for `--version`.
-pub fn is_version_flag(flag: &Flag<'_>) -> bool {
-    flag.action == ArgAction::Version
+pub fn is_version_flag(flag: FlagRef<'_>) -> bool {
+    flag.action() == ArgAction::Version
 }
 
 /// Whether one exact root argument selects a declared or synthesized version action.
@@ -1425,26 +2400,22 @@ pub fn is_version_flag(flag: &Flag<'_>) -> bool {
 pub fn is_version_arg(cmd: &Command<'_>, word: &OsStr) -> bool {
     let token = word.as_encoded_bytes();
     if let Some(long) = token.strip_prefix(b"--") {
-        if let Some(flag) = cmd.flags.iter().find(|flag| {
-            flag.longs
-                .iter()
-                .any(|spelling| spelling.as_bytes() == long)
-        }) {
+        if let Some(flag) = cmd.flags().find(|flag| flag.longs().contains_bytes(long)) {
             return is_version_flag(flag);
         }
-        if cmd.flags.iter().any(|flag| {
-            flag.negate
-                .is_some_and(|spelling| spelling.as_bytes() == long)
-        }) {
+        if cmd
+            .flags()
+            .any(|flag| flag.negate().is_some_and(|s| s.as_bytes() == long))
+        {
             return false;
         }
-        return long == b"version" && cmd.version && !cmd.disable_version_flag;
+        return long == b"version" && cmd.version() && !cmd.disable_version_flag();
     }
     if let [b'-', short] = token {
-        if let Some(flag) = cmd.flags.iter().find(|flag| has_byte(flag.shorts, *short)) {
+        if let Some(flag) = cmd.flags().find(|flag| has_byte(flag.shorts(), *short)) {
             return is_version_flag(flag);
         }
-        return *short == b'V' && cmd.version && !cmd.disable_version_flag;
+        return *short == b'V' && cmd.version() && !cmd.disable_version_flag();
     }
     false
 }
@@ -1542,6 +2513,38 @@ pub const fn assert_unique_subcommand_names(subcommands: &[&Command<'_>]) {
     }
 }
 
+/// Compile-time check that an implicit clause (no separator) obeys the grammar invariants.
+pub const fn assert_implicit_clause(inner: &Command<'_>) {
+    assert!(
+        inner.arg_count() == 1,
+        "an implicit clause needs exactly one positional argument",
+    );
+    let mut t = 0;
+    let mut first: Option<&Arg> = None;
+    while t < inner.arg_tables.len() {
+        if !inner.arg_tables[t].args.is_empty() {
+            first = Some(&inner.arg_tables[t].args[0]);
+            break;
+        }
+        t += 1;
+    }
+    let Some(arg) = first else {
+        panic!("an implicit clause needs exactly one positional argument");
+    };
+    assert!(
+        (arg.bits & ARG_REQUIRED) != 0 && (arg.bits & ARG_VAR) == 0,
+        "an implicit clause positional must be required and non-variadic",
+    );
+    assert!(
+        inner.subcommands.is_empty(),
+        "an implicit clause cannot contain subcommands",
+    );
+    assert!(
+        arg.sigil.is_none(),
+        "an implicit clause positional cannot use a sigil",
+    );
+}
+
 /// Assert that flags scoped to a clause do not reuse a command-level spelling.
 ///
 /// Derive-generated command tables include scoped flags so the parser can find them. Entries
@@ -1551,78 +2554,53 @@ pub const fn assert_clause_flag_spellings(command: &Command<'_>) {
     let Some(clause) = command.clause else {
         return;
     };
-    let mut scoped_at = 0;
-    while scoped_at < clause.flags.len() {
-        let scoped = clause.flags[scoped_at];
-        let mut command_at = 0;
-        while command_at < command.flags.len() {
-            let flag = command.flags[command_at];
-            if flag.key != scoped.key && const_flag_forms_overlap(flag, scoped) {
-                panic!("a clause flag spelling conflicts with a command-level flag");
+    let mut scoped_t = 0;
+    while scoped_t < clause.flag_tables.len() {
+        let scoped_table = clause.flag_tables[scoped_t];
+        let mut scoped_i = 0;
+        while scoped_i < scoped_table.flags.len() {
+            let scoped = &scoped_table.flags[scoped_i];
+            let mut cmd_t = 0;
+            while cmd_t < command.flag_tables.len() {
+                let cmd_table = command.flag_tables[cmd_t];
+                let mut cmd_i = 0;
+                while cmd_i < cmd_table.flags.len() {
+                    let flag = &cmd_table.flags[cmd_i];
+                    if flag.key != scoped.key
+                        && const_flag_forms_overlap(
+                            flag,
+                            cmd_table.strings,
+                            cmd_table.bytes,
+                            scoped,
+                            scoped_table.strings,
+                            scoped_table.bytes,
+                        )
+                    {
+                        panic!("a clause flag spelling conflicts with a command-level flag");
+                    }
+                    cmd_i += 1;
+                }
+                cmd_t += 1;
             }
-            command_at += 1;
+            scoped_i += 1;
         }
-        scoped_at += 1;
+        scoped_t += 1;
     }
 }
 
-const fn const_flag_forms_overlap(a: &Flag<'_>, b: &Flag<'_>) -> bool {
-    let mut i = 0;
-    while i < a.longs.len() {
-        let mut j = 0;
-        while j < b.longs.len() {
-            if const_bytes_eq(a.longs[i].as_bytes(), b.longs[j].as_bytes()) {
-                return true;
-            }
-            j += 1;
-        }
-        if let Some(negate) = b.negate
-            && const_bytes_eq(a.longs[i].as_bytes(), negate.as_bytes())
-        {
-            return true;
-        }
-        i += 1;
-    }
-    i = 0;
-    while i < a.shorts.len() {
-        let mut j = 0;
-        while j < b.shorts.len() {
-            if a.shorts[i] == b.shorts[j] {
-                return true;
-            }
-            j += 1;
-        }
-        i += 1;
-    }
-    if let Some(negate) = a.negate {
-        let mut j = 0;
-        while j < b.longs.len() {
-            if const_bytes_eq(negate.as_bytes(), b.longs[j].as_bytes()) {
-                return true;
-            }
-            j += 1;
-        }
-        if let Some(other) = b.negate
-            && const_bytes_eq(negate.as_bytes(), other.as_bytes())
-        {
-            return true;
-        }
-    }
-    false
-}
-
-const fn const_bytes_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut i = 0;
-    while i < a.len() {
-        if a[i] != b[i] {
-            return false;
-        }
-        i += 1;
-    }
-    true
+const fn const_flag_forms_overlap(
+    a: &Flag,
+    a_str: &str,
+    a_bytes: &[u8],
+    b: &Flag,
+    b_str: &str,
+    b_bytes: &[u8],
+) -> bool {
+    a.longs.const_list_overlaps(a_str, b.longs, b_str)
+        || a.longs.const_list_contains_span(a_str, b.negate, b_str)
+        || b.longs.const_list_contains_span(b_str, a.negate, a_str)
+        || a.negate.const_span_eq(a_str, b.negate, b_str)
+        || a.shorts.const_bytes_overlap(a_bytes, b.shorts, b_bytes)
 }
 
 /// `==` on strings, in a `const fn`.
@@ -1688,9 +2666,9 @@ pub fn os_string_from_bytes(value: Vec<u8>) -> Result<OsString, Vec<u8>> {
 /// parser report it, and neither is on the path of a command line that parses.
 #[cold]
 #[inline(never)]
-fn sigil_without_value<'t, 'v>(arg: &'t Arg<'t>, token: &[u8], sigil: &[u8]) -> Error<'t, 'v> {
+fn sigil_without_value<'t, 'v>(arg: ArgRef<'t>, token: &[u8], sigil: &[u8]) -> Error<'t, 'v> {
     invalid_value_error(
-        arg.name,
+        arg.name(),
         as_str(token).unwrap_or_default().to_string(),
         format!(
             "expected a value after sigil {:?}",
@@ -1959,7 +2937,7 @@ pub struct Parser<'t, 'a, 'v, const FEATURES: u32 = PARSER_FEATURES_ALL> {
     /// through it can still name what the user typed.
     bundle_token: &'v [u8],
     /// A variadic flag that is still collecting values.
-    collecting: Option<&'t Flag<'t>>,
+    collecting: Option<FlagRef<'t>>,
     /// Where the command in scope began, as an index into `argv`.
     cmd_start: usize,
     /// Where each ancestor's own words began, in step with `ancestors`.
@@ -2069,7 +3047,7 @@ impl<'t: 'v, 'a, 'v, const FEATURES: u32> Parser<'t, 'a, 'v, FEATURES> {
                 // Nothing above the root to inherit from, so the default stands.
                 ::core::option::Option::None => UnknownFlags::Value,
             },
-            dont_delimit_trailing_values: root.dont_delimit_trailing_values,
+            dont_delimit_trailing_values: root.dont_delimit_trailing_values(),
             ancestors: [None; MAX_DEPTH],
             depth: 0,
             bundle: &[],
@@ -2095,7 +3073,7 @@ impl<'t: 'v, 'a, 'v, const FEATURES: u32> Parser<'t, 'a, 'v, FEATURES> {
             help_span: (0, 0),
             pending_clause_boundary: ::core::option::Option::None,
         };
-        if (FEATURES & PARSER_FEATURE_DEFAULT_FLAG_ROUTE) != 0 && root.default_subcommand_flags {
+        if (FEATURES & PARSER_FEATURE_DEFAULT_FLAG_ROUTE) != 0 && root.default_subcommand_flags() {
             parser.default_flag_at = parser.default_flag_route();
         }
         parser
@@ -2123,7 +3101,7 @@ impl<'t: 'v, 'a, 'v, const FEATURES: u32> Parser<'t, 'a, 'v, FEATURES> {
                 // when `pkg` is also a command).
                 if at.is_none()
                     && (self.find_subcommand(token).is_some()
-                        || (token == b"help" && !self.cmd.disable_help_subcommand))
+                        || (token == b"help" && !self.cmd.disable_help_subcommand()))
                 {
                     return None;
                 }
@@ -2136,18 +3114,18 @@ impl<'t: 'v, 'a, 'v, const FEATURES: u32> Parser<'t, 'a, 'v, FEATURES> {
                 let name = slice::before(body, end);
                 let parent = self.find_long(name).or_else(|| self.find_negation(name));
                 if parent.is_none()
-                    && ((name == b"help" && !self.cmd.disable_help_flag)
+                    && ((name == b"help" && !self.cmd.disable_help_flag())
                         || (name == b"version"
-                            && self.cmd.version
-                            && !self.cmd.disable_version_flag))
+                            && self.cmd.version()
+                            && !self.cmd.disable_version_flag()))
                 {
                     i += 1;
                     continue;
                 }
                 let flag = parent.or_else(|| {
-                    default.flags.iter().copied().find(|f| {
-                        f.longs.iter().any(|l| l.as_bytes() == name)
-                            || f.negate.is_some_and(|n| n.as_bytes() == name)
+                    default.flags().find(|f| {
+                        f.longs().contains_bytes(name)
+                            || f.negate().is_some_and(|n| n.as_bytes() == name)
                     })
                 });
                 let Some(flag) = flag else {
@@ -2156,26 +3134,22 @@ impl<'t: 'v, 'a, 'v, const FEATURES: u32> Parser<'t, 'a, 'v, FEATURES> {
                 if parent.is_none() {
                     at.get_or_insert(i);
                 }
-                if flag.takes_value && flag.negate.is_none_or(|n| n.as_bytes() != name) {
+                if flag.takes_value() && flag.negate().is_none_or(|n| n.as_bytes() != name) {
                     value_flag = Some(flag);
                     attached = (end < body.len()).then(|| slice::after(body, end + 1));
                 }
             } else {
                 for (offset, byte) in slice::after(token, 1).iter().enumerate() {
                     let parent = self.find_short(*byte);
-                    let Some(flag) = parent.or_else(|| {
-                        default
-                            .flags
-                            .iter()
-                            .copied()
-                            .find(|f| has_byte(f.shorts, *byte))
-                    }) else {
+                    let Some(flag) =
+                        parent.or_else(|| default.flags().find(|f| has_byte(f.shorts(), *byte)))
+                    else {
                         return at;
                     };
                     if parent.is_none() {
                         at.get_or_insert(i);
                     }
-                    if flag.takes_value {
+                    if flag.takes_value() {
                         value_flag = Some(flag);
                         let rest = slice::after(token, offset + 2);
                         attached =
@@ -2193,49 +3167,49 @@ impl<'t: 'v, 'a, 'v, const FEATURES: u32> Parser<'t, 'a, 'v, FEATURES> {
                 };
                 let first = if let Some(value) = attached {
                     Some(value)
-                } else if !flag.require_equals {
+                } else if !flag.require_equals() {
                     self.argv
                         .get(i)
                         .map(bytes)
                         .filter(|next| {
                             !is_separator(next)
-                                && (flag.allow_hyphen_values
+                                && (flag.allow_hyphen_values()
                                     || !is_flag_like(next)
-                                    || (flag.allow_negative_numbers && is_negative_number(next)))
+                                    || (flag.allow_negative_numbers() && is_negative_number(next)))
                         })
                         .inspect(|_| i += 1)
                 } else {
                     None
                 };
-                if first.is_none() && !flag.value_optional && flag.default_missing.is_none() {
+                if first.is_none() && !flag.value_optional() && flag.default_missing().is_none() {
                     return at;
                 }
-                if flag.variadic {
-                    let mut count = first.map_or(0, |v| values_in(v, flag.delimiter));
-                    while flag.var_max.is_none_or(|max| count < max) {
+                if flag.variadic() {
+                    let mut count = first.map_or(0, |v| values_in(v, flag.delimiter()));
+                    while flag.var_max().is_none_or(|max| count < max) {
                         let Some(next) = self.argv.get(i).map(bytes) else {
                             break;
                         };
                         if is_separator(next) {
                             break;
                         }
-                        if next == b"--" || flag.value_terminator.is_some_and(|end| end == next) {
+                        if next == b"--" || flag.value_terminator().is_some_and(|end| end == next) {
                             if next != b"--" {
                                 i += 1;
                             }
                             break;
                         }
                         if is_flag_like(next)
-                            && !(flag.allow_negative_numbers && is_negative_number(next))
+                            && !(flag.allow_negative_numbers() && is_negative_number(next))
                         {
                             break;
                         }
-                        if self.cmd.subcommand_precedence_over_arg
+                        if self.cmd.subcommand_precedence_over_arg()
                             && self.find_subcommand(next).is_some()
                         {
                             break;
                         }
-                        count += values_in(next, flag.delimiter);
+                        count += values_in(next, flag.delimiter());
                         i += 1;
                     }
                 }
@@ -2317,7 +3291,7 @@ impl<'t: 'v, 'a, 'v, const FEATURES: u32> Parser<'t, 'a, 'v, FEATURES> {
     /// Asked *between* events, because the answer is gone by the end: the call that finds argv
     /// exhausted is the one that clears it. A completion needs it — the next word after
     /// `--tools a ⌶` is another tool, not the positional that follows.
-    pub fn collecting(&self) -> Option<&'t Flag<'t>> {
+    pub fn collecting(&self) -> Option<FlagRef<'t>> {
         self.collecting
     }
 
@@ -2325,7 +3299,7 @@ impl<'t: 'v, 'a, 'v, const FEATURES: u32> Parser<'t, 'a, 'v, FEATURES> {
     ///
     /// A variadic stays here until it reaches its bound, which is what makes it the answer to
     /// "what could go where the cursor is" as many times as it can be filled.
-    pub fn pending_arg(&self) -> Option<&'t Arg<'t>> {
+    pub fn pending_arg(&self) -> Option<ArgRef<'t>> {
         self.next_arg()
     }
 
@@ -2334,7 +3308,7 @@ impl<'t: 'v, 'a, 'v, const FEATURES: u32> Parser<'t, 'a, 'v, FEATURES> {
     /// The same set the parser itself would look in, so what is offered and what is accepted
     /// cannot disagree — including the shadowing rule, where a subcommand redeclaring an
     /// inherited name hides it.
-    pub fn flags_in_scope(&self) -> impl Iterator<Item = &'t Flag<'t>> + '_ {
+    pub fn flags_in_scope(&self) -> impl Iterator<Item = FlagRef<'t>> + '_ {
         let mut all = Vec::new();
         self.find_in_scope(Want::All, &mut all);
         all.into_iter()
@@ -2365,7 +3339,7 @@ impl<'t: 'v, 'a, 'v, const FEATURES: u32> Parser<'t, 'a, 'v, FEATURES> {
         }
         if event.is_none()
             && self.depth == 0
-            && self.cmd.default_subcommand_on_empty
+            && self.cmd.default_subcommand_on_empty()
             && !self.default_taken
             && !self.completing
             && !self.positional_arg_found
@@ -2373,7 +3347,7 @@ impl<'t: 'v, 'a, 'v, const FEATURES: u32> Parser<'t, 'a, 'v, FEATURES> {
             && !self.clause_separator_seen
             && let Some(default) = self.cmd.default_subcommand
         {
-            if self.cmd.args_conflicts_with_subcommands && self.command_arg_found {
+            if self.cmd.args_conflicts_with_subcommands() && self.command_arg_found {
                 self.done = true;
                 return Some(Err(Error::SubcommandConflict {
                     subcommand: default,
@@ -2406,8 +3380,8 @@ impl<'t: 'v, 'a, 'v, const FEATURES: u32> Parser<'t, 'a, 'v, FEATURES> {
             if self.find_short(*byte).is_some() {
                 return true;
             }
-            match default.flags.iter().find(|f| has_byte(f.shorts, *byte)) {
-                Some(flag) if !flag.takes_value => {}
+            match default.flags().find(|f| has_byte(f.shorts(), *byte)) {
+                Some(flag) if !flag.takes_value() => {}
                 _ => break,
             }
         }
@@ -2421,7 +3395,7 @@ impl<'t: 'v, 'a, 'v, const FEATURES: u32> Parser<'t, 'a, 'v, FEATURES> {
         {
             self.default_flag_at = None;
             if let Some(default) = self.cmd.default_subcommand {
-                if self.cmd.args_conflicts_with_subcommands
+                if self.cmd.args_conflicts_with_subcommands()
                     && (self.command_arg_found || self.default_bundle_has_parent_flag(default))
                 {
                     return Some(Err(Error::SubcommandConflict {
@@ -2454,12 +3428,12 @@ impl<'t: 'v, 'a, 'v, const FEATURES: u32> Parser<'t, 'a, 'v, FEATURES> {
             return Some(self.short_flag());
         }
 
-        if self.cmd.subcommand_precedence_over_arg
+        if self.cmd.subcommand_precedence_over_arg()
             && !self.flags_stopped
             && let Some(token) = self.argv.get(self.pos).map(bytes)
             && let Some(sub) = self.find_subcommand(token)
         {
-            if self.cmd.args_conflicts_with_subcommands && self.command_arg_found {
+            if self.cmd.args_conflicts_with_subcommands() && self.command_arg_found {
                 return Some(Err(Error::SubcommandConflict { subcommand: sub }));
             }
             self.pos += 1;
@@ -2472,7 +3446,7 @@ impl<'t: 'v, 'a, 'v, const FEATURES: u32> Parser<'t, 'a, 'v, FEATURES> {
             match self.argv.get(self.pos) {
                 Some(next)
                     if flag
-                        .value_terminator
+                        .value_terminator()
                         .is_some_and(|terminator| bytes(next) == terminator) =>
                 {
                     self.pos += 1;
@@ -2481,24 +3455,18 @@ impl<'t: 'v, 'a, 'v, const FEATURES: u32> Parser<'t, 'a, 'v, FEATURES> {
                 }
                 Some(next)
                     if (!is_flag_like(bytes(next))
-                        || (flag.allow_negative_numbers && is_negative_number(bytes(next))))
+                        || (flag.allow_negative_numbers() && is_negative_number(bytes(next))))
                         && self.clause_separator(bytes(next)).is_none()
                         && bytes(next) != b"--" =>
                 {
                     self.pos += 1;
-                    self.collected += values_in(bytes(next), flag.delimiter);
-                    // Same rule as a positional: a bounded occurrence takes that many and
-                    // leaves the rest to whatever follows.
-                    if flag.var_max.is_some_and(|max| self.collected >= max) {
+                    self.collected += values_in(bytes(next), flag.delimiter());
+                    if flag.var_max().is_some_and(|max| self.collected >= max) {
                         self.collecting = None;
                     }
-                    // Stopping is only the same as staying within the bound while one word
-                    // is one value. A delimited word can carry the occurrence past it in a
-                    // single step, and that word cannot be split between two owners, so the
-                    // overshoot is an error rather than a place to stop.
-                    if let Some(max) = flag.var_max.filter(|max| self.collected > *max) {
+                    if let Some(max) = flag.var_max().filter(|max| self.collected > *max) {
                         return Some(Err(Error::VarTooMany {
-                            name: flag.name,
+                            name: flag.name(),
                             max: max as usize,
                             got: self.collected as usize,
                         }));
@@ -2509,10 +3477,6 @@ impl<'t: 'v, 'a, 'v, const FEATURES: u32> Parser<'t, 'a, 'v, FEATURES> {
                         negated: false,
                     }));
                 }
-                // A token that could be something else ends the run — but the *end of argv*
-                // decides nothing. Clearing there threw away the answer to "would the next
-                // word be claimed?", which is the question a completion asks and no parse
-                // ever does: once argv is exhausted there are no more events either way.
                 Some(_) => self.collecting = None,
                 None => {}
             }
@@ -2521,8 +3485,6 @@ impl<'t: 'v, 'a, 'v, const FEATURES: u32> Parser<'t, 'a, 'v, FEATURES> {
         let token = bytes(self.argv.get(self.pos)?);
         self.pos += 1;
 
-        // A clause separator remains syntax after an automatic positional stopped flags.
-        // Only an explicit `--` protects a literal separator.
         if (FEATURES & PARSER_FEATURE_CLAUSES) != 0
             && let Some(clause) = self.clause_separator(token)
         {
@@ -2537,34 +3499,24 @@ impl<'t: 'v, 'a, 'v, const FEATURES: u32> Parser<'t, 'a, 'v, FEATURES> {
             return Some(Ok(Event::ClauseSeparator { clause }));
         }
 
-        // An automatic trailing argument stops flag interpretation without consuming an
-        // explicit separator. A later `--` must still unlock a required trailing argument
-        // (clap's `last`), while a separator already consumed makes every later `--` data.
         if self.flags_stopped && (token != b"--" || self.separator_seen) {
             return Some(self.word(token));
         }
 
         if token == b"--" {
-            // `preserve` wants the separator itself as a value, so ask the
-            // argument that would receive it before treating it as syntax.
             if self
                 .next_arg()
-                .is_some_and(|a| a.double_dash == DoubleDash::Preserve)
+                .is_some_and(|a| a.double_dash() == DoubleDash::Preserve)
             {
                 return Some(self.word(token));
             }
             self.flags_stopped = true;
             self.separator_seen = true;
-            // An explicit separator unlocks any argument that required one, even
-            // if earlier arguments are still unfilled.
-            if let Some(idx) = slice::after(self.current_args(), self.arg_pos)
-                .iter()
-                .position(|a| a.double_dash == DoubleDash::Required)
+            if let Some(idx) = self
+                .current_args()
+                .skip(self.arg_pos)
+                .position(|a| a.double_dash() == DoubleDash::Required)
             {
-                // The count belongs to the argument at `arg_pos`, so jumping past it has
-                // to leave the count behind: a bounded variadic before the separator would
-                // otherwise lend its total to the argument after it, which then stops
-                // early or at once.
                 self.arg_pos += idx;
                 self.arg_taken = 0;
             }
@@ -2573,7 +3525,7 @@ impl<'t: 'v, 'a, 'v, const FEATURES: u32> Parser<'t, 'a, 'v, FEATURES> {
 
         if self.arg_taken > 0
             && self.next_arg().is_some_and(|arg| {
-                arg.value_terminator
+                arg.value_terminator()
                     .is_some_and(|terminator| token == terminator)
             })
         {
@@ -2581,9 +3533,6 @@ impl<'t: 'v, 'a, 'v, const FEATURES: u32> Parser<'t, 'a, 'v, FEATURES> {
             return self.step();
         }
 
-        // An exact declared short outranks the numeric shape. This keeps ordinary negative
-        // numbers available as values while allowing clap-compatible spellings such as fd's
-        // `-0` / `--print0` switch.
         let declared_numeric_short = matches!(token, [b'-', short]
             if short.is_ascii_digit() && self.find_short(*short).is_some());
 
@@ -2591,14 +3540,14 @@ impl<'t: 'v, 'a, 'v, const FEATURES: u32> Parser<'t, 'a, 'v, FEATURES> {
             && is_negative_number(token)
             && self
                 .next_arg()
-                .is_some_and(|arg| arg.allow_negative_numbers)
+                .is_some_and(|arg| arg.allow_negative_numbers())
         {
             return Some(self.word(token));
         }
 
         if !declared_numeric_short
             && is_negative_number(token)
-            && self.cmd.external_subcommand
+            && self.cmd.external_subcommand()
             && !self.arg_filled
         {
             return Some(self.word(token));
@@ -2636,17 +3585,17 @@ impl<'t: 'v, 'a, 'v, const FEATURES: u32> Parser<'t, 'a, 'v, FEATURES> {
         };
 
         if let Some(flag) = self.find_long(name) {
-            let value = if flag.takes_value {
+            let value = if flag.takes_value() {
                 match attached {
                     Some(v) => Some(v),
                     None => self.take_detached_value(flag)?,
                 }
-            } else if flag.bool_value {
+            } else if flag.bool_value() {
                 validate_bool_value(flag, attached)?
             } else {
                 None
             };
-            if flag.variadic
+            if flag.variadic()
                 && let Some(value) = value
             {
                 self.start_collecting(flag, value)?;
@@ -2664,7 +3613,7 @@ impl<'t: 'v, 'a, 'v, const FEATURES: u32> Parser<'t, 'a, 'v, FEATURES> {
         if let Some(flag) = self.find_negation(name) {
             return Ok(Event::Flag {
                 flag,
-                value: if flag.bool_value {
+                value: if flag.bool_value() {
                     validate_bool_value(flag, attached)?
                 } else {
                     None
@@ -2673,22 +3622,21 @@ impl<'t: 'v, 'a, 'v, const FEATURES: u32> Parser<'t, 'a, 'v, FEATURES> {
             });
         }
 
-        // Where the CLI declared a version, `--version` answers with it — asked after the
-        // command's own flags, so a CLI declaring its own keeps it.
         let version_command = self.version_command();
-        if name == b"version" && version_command.version && !version_command.disable_version_flag {
+        if name == b"version"
+            && version_command.version()
+            && !version_command.disable_version_flag()
+        {
             return Ok(Event::Flag {
-                flag: &VERSION_LONG,
+                flag: VERSION_LONG,
                 value: None,
                 negated: false,
             });
         }
 
-        // Every CLI answers to `--help`, and none of them declares it. Asked *after* the
-        // command's own flags, so a CLI that declares its own `--help` keeps it.
-        if name == b"help" && !self.cmd.disable_help_flag {
+        if name == b"help" && !self.cmd.disable_help_flag() {
             return Ok(Event::Flag {
-                flag: &HELP_LONG,
+                flag: HELP_LONG,
                 value: None,
                 negated: false,
             });
@@ -2697,21 +3645,15 @@ impl<'t: 'v, 'a, 'v, const FEATURES: u32> Parser<'t, 'a, 'v, FEATURES> {
         if self.unknown_flags == UnknownFlags::Error {
             return Err(Error::UnknownFlag { token });
         }
-        // Not a flag here, so it is a word like any other.
         self.word(token)
     }
 
-    /// Walk a short-flag token without binding anything, to find out whether all
-    /// of it is recognized.
-    ///
-    /// Scanning stops at the first letter whose flag takes a value, because
-    /// everything after it is that value rather than more letters.
     fn check_bundle(&self, token: &'v [u8]) -> Result<(), Error<'t, 'v>> {
         let mut rest = slice::after(token, 1);
         while let Some((&byte, tail)) = rest.split_first() {
             match self.find_short(byte) {
                 None => return Err(Error::UnknownFlag { token }),
-                Some(flag) if flag.takes_value => return Ok(()),
+                Some(flag) if flag.takes_value() => return Ok(()),
                 Some(_) => rest = tail,
             }
         }
@@ -2725,16 +3667,13 @@ impl<'t: 'v, 'a, 'v, const FEATURES: u32> Parser<'t, 'a, 'v, FEATURES> {
         };
 
         let Some(flag) = self.find_short(byte) else {
-            // check_bundle already rejected any token containing an unrecognized
-            // letter, so this is unreachable — but a parser should report rather
-            // than panic if that ever stops being true.
             self.bundle = &[];
             return Err(Error::UnknownFlag {
                 token: self.bundle_token,
             });
         };
 
-        if !flag.takes_value {
+        if !flag.takes_value() {
             self.bundle = rest;
             if let Some(error) = self.flag_action(flag, false) {
                 self.bundle = &[];
@@ -2747,15 +3686,13 @@ impl<'t: 'v, 'a, 'v, const FEATURES: u32> Parser<'t, 'a, 'v, FEATURES> {
             });
         }
 
-        // A value-taking short ends the token: everything after it is the value,
-        // less one separating `=`.
         self.bundle = &[];
         let value = match rest.split_first() {
             None => self.take_detached_value(flag)?,
             Some((b'=', value)) => Some(value),
             Some(_) => Some(rest),
         };
-        if flag.variadic
+        if flag.variadic()
             && let Some(value) = value
         {
             self.start_collecting(flag, value)?;
@@ -2771,15 +3708,15 @@ impl<'t: 'v, 'a, 'v, const FEATURES: u32> Parser<'t, 'a, 'v, FEATURES> {
     }
 
     #[inline(never)]
-    fn flag_action(&self, flag: &'t Flag<'t>, long_spelling: bool) -> Option<Error<'t, 'v>> {
+    fn flag_action(&self, flag: FlagRef<'t>, long_spelling: bool) -> Option<Error<'t, 'v>> {
         if matches!(
-            flag.key,
+            flag.key(),
             HELP_LONG_KEY | HELP_SHORT_KEY | VERSION_LONG_KEY | VERSION_SHORT_KEY
         ) || !self.action_errors
         {
             return None;
         }
-        match flag.action {
+        match flag.action() {
             ArgAction::Set => None,
             ArgAction::Help => Some(Error::Help {
                 cmd: self.cmd,
@@ -2800,25 +3737,19 @@ impl<'t: 'v, 'a, 'v, const FEATURES: u32> Parser<'t, 'a, 'v, FEATURES> {
         }
     }
 
-    /// Take the following token as a flag's value.
-    ///
-    /// Refuses a flag-like token unless [`Flag::allow_hyphen_values`] is set:
-    /// `--jobs --force` is far more likely a forgotten value than a deliberate
-    /// one, and the attached form is available for the deliberate case. Declared,
-    /// the next token is taken whatever it looks like, including `--`.
     fn take_detached_value(
         &mut self,
-        flag: &'t Flag<'t>,
+        flag: FlagRef<'t>,
     ) -> Result<Option<&'v [u8]>, Error<'t, 'v>> {
-        if flag.require_equals {
+        if flag.require_equals() {
             return self.missing_or_default(flag);
         }
         match self.argv.get(self.pos) {
             Some(next)
                 if self.clause_separator(bytes(next)).is_none()
-                    && (flag.allow_hyphen_values
+                    && (flag.allow_hyphen_values()
                         || !is_flag_like(bytes(next))
-                        || (flag.allow_negative_numbers && is_negative_number(bytes(next)))) =>
+                        || (flag.allow_negative_numbers() && is_negative_number(bytes(next)))) =>
             {
                 self.pos += 1;
                 Ok(Some(bytes(next)))
@@ -2827,10 +3758,10 @@ impl<'t: 'v, 'a, 'v, const FEATURES: u32> Parser<'t, 'a, 'v, FEATURES> {
         }
     }
 
-    fn missing_or_default(&self, flag: &'t Flag<'t>) -> Result<Option<&'v [u8]>, Error<'t, 'v>> {
-        match flag.default_missing {
+    fn missing_or_default(&self, flag: FlagRef<'t>) -> Result<Option<&'v [u8]>, Error<'t, 'v>> {
+        match flag.default_missing() {
             Some(value) => Ok(Some(value)),
-            None if flag.value_optional => Ok(None),
+            None if flag.value_optional() => Ok(None),
             None => Err(Error::MissingFlagValue { flag }),
         }
     }
@@ -2851,7 +3782,7 @@ impl<'t: 'v, 'a, 'v, const FEATURES: u32> Parser<'t, 'a, 'v, FEATURES> {
         // to equal a subcommand name is just a value.
         if !self.arg_filled && !self.flags_stopped {
             if let Some(sub) = self.find_subcommand(token) {
-                if self.cmd.args_conflicts_with_subcommands && self.command_arg_found {
+                if self.cmd.args_conflicts_with_subcommands() && self.command_arg_found {
                     return Err(Error::SubcommandConflict { subcommand: sub });
                 }
                 self.descend(sub)?;
@@ -2870,7 +3801,7 @@ impl<'t: 'v, 'a, 'v, const FEATURES: u32> Parser<'t, 'a, 'v, FEATURES> {
             // The words after it name a command, resolved here rather than descended into:
             // descending would bind them, and they are a question rather than an invocation.
             if token == b"help"
-                && !self.cmd.disable_help_subcommand
+                && !self.cmd.disable_help_subcommand()
                 && !self.cmd.subcommands.is_empty()
             {
                 let mut cmd = self.cmd;
@@ -2912,9 +3843,9 @@ impl<'t: 'v, 'a, 'v, const FEATURES: u32> Parser<'t, 'a, 'v, FEATURES> {
                 // usage-lib and clap both bind it to the root's own `[TASK]` instead.
                 let default_accepts_negative = is_negative_number(token)
                     && default
-                        .args
-                        .first()
-                        .is_some_and(|arg| arg.allow_negative_numbers);
+                        .args()
+                        .next()
+                        .is_some_and(|arg| arg.allow_negative_numbers());
                 if !self.default_taken
                     && (!is_flag_like(token) || default_accepts_negative)
                     && token != b"--"
@@ -2948,7 +3879,7 @@ impl<'t: 'v, 'a, 'v, const FEATURES: u32> Parser<'t, 'a, 'v, FEATURES> {
             // An unmatched word that names no subcommand is forwarded as an external
             // command: this word, then every token after it, including flags. Known
             // subcommands already won above, and a default_subcommand already caught.
-            if self.cmd.external_subcommand
+            if self.cmd.external_subcommand()
                 && (!is_flag_like(token) || is_negative_number(token))
                 && token != b"--"
                 && token != b"-"
@@ -2981,34 +3912,26 @@ impl<'t: 'v, 'a, 'v, const FEATURES: u32> Parser<'t, 'a, 'v, FEATURES> {
             return Err(Error::UnexpectedArg { token });
         };
 
-        if arg.double_dash == DoubleDash::Required && !self.separator_seen {
+        if arg.double_dash() == DoubleDash::Required && !self.separator_seen {
             return Err(Error::ArgRequiresDoubleDash { arg });
         }
 
         self.arg_filled = true;
-        // An `automatic` argument stops flag interpretation from here on, as
-        // though the caller had typed the separator themselves.
-        let trailing_value = self.separator_seen || arg.double_dash == DoubleDash::Automatic;
+        let trailing_value = self.separator_seen || arg.double_dash() == DoubleDash::Automatic;
         let delimit = !(self.dont_delimit_trailing_values && trailing_value);
-        if arg.double_dash == DoubleDash::Automatic {
+        if arg.double_dash() == DoubleDash::Automatic {
             self.flags_stopped = true;
         }
-        // A variadic keeps taking values, so the cursor stays put — until it reaches its
-        // bound, at which point the words after it belong to whatever comes next. That is
-        // what makes `[a]… [b]` expressible at all.
-        if arg.var {
-            self.arg_taken += values_in(token, delimit.then_some(arg.delimiter).flatten());
-            // Before advancing, which resets the count: as with a variadic flag, reaching
-            // the bound and passing it are the same event once a word can carry several
-            // values, and only the second is a mistake.
-            if let Some(max) = arg.var_max.filter(|max| self.arg_taken > *max) {
+        if arg.var() {
+            self.arg_taken += values_in(token, delimit.then_some(arg.delimiter()).flatten());
+            if let Some(max) = arg.var_max().filter(|max| self.arg_taken > *max) {
                 return Err(Error::VarTooMany {
-                    name: arg.name,
+                    name: arg.name(),
                     max: max as usize,
                     got: self.arg_taken as usize,
                 });
             }
-            if arg.var_max.is_some_and(|max| self.arg_taken >= max) {
+            if arg.var_max().is_some_and(|max| self.arg_taken >= max) {
                 self.advance_arg();
             }
         } else {
@@ -3042,7 +3965,7 @@ impl<'t: 'v, 'a, 'v, const FEATURES: u32> Parser<'t, 'a, 'v, FEATURES> {
         if let ::core::option::Option::Some(mode) = sub.unknown_flags {
             self.unknown_flags = mode;
         }
-        self.dont_delimit_trailing_values |= sub.dont_delimit_trailing_values;
+        self.dont_delimit_trailing_values |= sub.dont_delimit_trailing_values();
         // Where this command's own words start, which is what lets a completion hand a callback
         // the half-parsed struct of the command it was declared on rather than of the root.
         self.cmd_start = self.pos;
@@ -3068,16 +3991,16 @@ impl<'t: 'v, 'a, 'v, const FEATURES: u32> Parser<'t, 'a, 'v, FEATURES> {
     /// that value holds: `--include a b` with `var_max=2` takes `a` and `b`, not three
     /// words — and `--include a,b` has already taken both on the one token.
     #[inline(never)]
-    fn start_collecting(&mut self, flag: &'t Flag<'t>, first: &[u8]) -> Result<(), Error<'t, 'v>> {
-        self.collected = values_in(first, flag.delimiter);
-        if let Some(max) = flag.var_max.filter(|max| self.collected > *max) {
+    fn start_collecting(&mut self, flag: FlagRef<'t>, first: &[u8]) -> Result<(), Error<'t, 'v>> {
+        self.collected = values_in(first, flag.delimiter());
+        if let Some(max) = flag.var_max().filter(|max| self.collected > *max) {
             return Err(Error::VarTooMany {
-                name: flag.name,
+                name: flag.name(),
                 max: max as usize,
                 got: self.collected as usize,
             });
         }
-        self.collecting = if flag.var_max.is_some_and(|max| self.collected >= max) {
+        self.collecting = if flag.var_max().is_some_and(|max| self.collected >= max) {
             None
         } else {
             Some(flag)
@@ -3086,14 +4009,13 @@ impl<'t: 'v, 'a, 'v, const FEATURES: u32> Parser<'t, 'a, 'v, FEATURES> {
     }
 
     #[inline(never)]
-    fn next_arg(&self) -> Option<&'t Arg<'t>> {
+    fn next_arg(&self) -> Option<ArgRef<'t>> {
         if (FEATURES & PARSER_FEATURE_SIGIL_ARGS) == 0 {
-            return self.current_args().get(self.arg_pos).copied();
+            return self.current_arg_at(self.arg_pos);
         }
-        slice::after(self.current_args(), self.arg_pos)
-            .iter()
-            .find(|arg| arg.sigil.is_none())
-            .copied()
+        self.current_args()
+            .skip(self.arg_pos)
+            .find(|arg| arg.sigil().is_none())
     }
 
     #[inline]
@@ -3102,26 +4024,22 @@ impl<'t: 'v, 'a, 'v, const FEATURES: u32> Parser<'t, 'a, 'v, FEATURES> {
             return;
         }
         while self
-            .current_args()
-            .get(self.arg_pos)
-            .is_some_and(|arg| arg.sigil.is_some())
+            .current_arg_at(self.arg_pos)
+            .is_some_and(|arg| arg.sigil().is_some())
         {
             self.arg_pos += 1;
         }
     }
 
     #[inline]
-    fn match_sigil_arg(&self, token: &[u8]) -> Option<(&'t Arg<'t>, &'t [u8])> {
+    fn match_sigil_arg(&self, token: &[u8]) -> Option<(ArgRef<'t>, &'t [u8])> {
         if (FEATURES & PARSER_FEATURE_SIGIL_ARGS) == 0 || self.flags_stopped {
             return None;
         }
-        // The longest sigil that fits, the later declaration winning a tie, as `max_by_key`
-        // would say — written as loops, which are smaller than the adapter chain and are
-        // walked for every positional word.
-        let mut best: Option<(&'t Arg<'t>, &'t [u8])> = None;
-        let mut consider = |args: &'t [&'t Arg<'t>]| {
-            for &arg in args {
-                if let Some(sigil) = arg.sigil
+        let mut best: Option<(ArgRef<'t>, &'t [u8])> = None;
+        let mut consider = |args: ArgIter<'t>| {
+            for arg in args {
+                if let Some(sigil) = arg.sigil()
                     && token.starts_with(sigil)
                     && best.is_none_or(|(_, longest)| sigil.len() >= longest.len())
                 {
@@ -3135,28 +4053,42 @@ impl<'t: 'v, 'a, 'v, const FEATURES: u32> Parser<'t, 'a, 'v, FEATURES> {
             .rev()
             .flatten()
         {
-            consider(cmd.args);
+            consider(cmd.args());
         }
         best
     }
 
     #[inline]
-    fn current_args(&self) -> &'t [&'t Arg<'t>] {
+    fn current_arg_tables(&self) -> &'t [&'t ArgTable<'t>] {
         if (FEATURES & PARSER_FEATURE_CLAUSES) == 0 {
-            return self.cmd.args;
+            return self.cmd.arg_tables;
         }
         self.cmd
             .clause
-            .map(|clause| clause.args)
-            .unwrap_or(self.cmd.args)
+            .map(|clause| clause.arg_tables)
+            .unwrap_or(self.cmd.arg_tables)
     }
 
-    /// Skip empty optional positionals when every remaining value is needed by a later
-    /// required positional. This is clap's opt-in `allow_missing_positional` policy.
+    #[inline]
+    fn current_args(&self) -> ArgIter<'t> {
+        ArgIter::new(self.current_arg_tables())
+    }
+
+    #[inline]
+    fn current_arg_at(&self, mut index: usize) -> Option<ArgRef<'t>> {
+        for &table in self.current_arg_tables() {
+            if index < table.args.len() {
+                return Some(ArgRef::new(table, index));
+            }
+            index -= table.args.len();
+        }
+        None
+    }
+
     #[inline]
     fn reserve_for_required_positionals(&mut self) {
         if (FEATURES & PARSER_FEATURE_ALLOW_MISSING_POSITIONAL) == 0
-            || !self.cmd.allow_missing_positional
+            || !self.cmd.allow_missing_positional()
             || self.arg_taken != 0
         {
             return;
@@ -3165,14 +4097,15 @@ impl<'t: 'v, 'a, 'v, const FEATURES: u32> Parser<'t, 'a, 'v, FEATURES> {
             let Some(current) = self.next_arg() else {
                 return;
             };
-            if current.required {
+            if current.required() {
                 return;
             }
-            let required_after = slice::after(self.current_args(), self.arg_pos + 1)
-                .iter()
+            let required_after = self
+                .current_args()
+                .skip(self.arg_pos + 1)
                 .filter(|arg| {
-                    arg.required
-                        && ((FEATURES & PARSER_FEATURE_SIGIL_ARGS) == 0 || arg.sigil.is_none())
+                    arg.required()
+                        && ((FEATURES & PARSER_FEATURE_SIGIL_ARGS) == 0 || arg.sigil().is_none())
                 })
                 .count();
             if required_after == 0 {
@@ -3193,12 +4126,9 @@ impl<'t: 'v, 'a, 'v, const FEATURES: u32> Parser<'t, 'a, 'v, FEATURES> {
     }
 
     #[cfg(feature = "spec")]
-    fn view_allows_own_flag(&self, flag: &Flag<'_>) -> bool {
+    fn view_allows_own_flag(&self, flag: FlagRef<'_>) -> bool {
         match self.view {
             None => true,
-            // The promoted command keeps its own surface. While the injected path is
-            // still at the host root, however, only explicitly carried globals belong
-            // to the view; root-local flags are not part of the projected executable.
             Some(view) => {
                 !core::ptr::eq(self.cmd, self.root) || is_version_flag(flag) || view.carries(flag)
             }
@@ -3206,55 +4136,39 @@ impl<'t: 'v, 'a, 'v, const FEATURES: u32> Parser<'t, 'a, 'v, FEATURES> {
     }
 
     #[cfg(not(feature = "spec"))]
-    fn view_allows_own_flag(&self, _flag: &Flag<'_>) -> bool {
+    fn view_allows_own_flag(&self, _flag: FlagRef<'_>) -> bool {
         true
     }
 
     #[cfg(feature = "spec")]
-    fn view_allows_inherited_flag(&self, flag: &Flag<'_>) -> bool {
+    fn view_allows_inherited_flag(&self, flag: FlagRef<'_>) -> bool {
         match self.view {
             None => true,
-            // A portable view carries selected host globals, not globals declared
-            // by intermediate commands on a multi-segment promoted path.
             Some(view) => {
-                self.root
-                    .flags
-                    .iter()
-                    .any(|root| core::ptr::eq(*root, flag))
+                self.root.flags().any(|root| root.ptr_eq(flag))
                     && (is_version_flag(flag) || view.carries(flag))
             }
         }
     }
 
     #[cfg(not(feature = "spec"))]
-    fn view_allows_inherited_flag(&self, _flag: &Flag<'_>) -> bool {
+    fn view_allows_inherited_flag(&self, _flag: FlagRef<'_>) -> bool {
         true
     }
 
     #[cfg(feature = "spec")]
-    fn inherited_flag_is_in_scope(&self, flag: &Flag<'_>) -> bool {
-        flag.global || (self.view.is_some() && is_version_flag(flag))
+    fn inherited_flag_is_in_scope(&self, flag: FlagRef<'_>) -> bool {
+        flag.global() || (self.view.is_some() && is_version_flag(flag))
     }
 
     #[cfg(not(feature = "spec"))]
-    fn inherited_flag_is_in_scope(&self, flag: &Flag<'_>) -> bool {
-        flag.global
+    fn inherited_flag_is_in_scope(&self, flag: FlagRef<'_>) -> bool {
+        flag.global()
     }
 
-    /// Walk the flags in scope: this command's own, then any ancestor's globals.
-    ///
-    /// Own flags come first so that a subcommand redeclaring an inherited name
-    /// shadows it, which is what mise relies on when it redeclares root globals
-    /// on `run` with different shorts.
-    ///
-    /// The first flag that answers to `want`, or none; with [`Want::All`] every flag in scope
-    /// is appended to `all` instead. One loop for the three ways a flag is looked up and for
-    /// listing them, rather than an iterator chain compiled once per use: a chain of filters
-    /// and a flat map inlined at each lookup was the larger part of what a lookup cost in code.
-    /// What is matched is a branch on a value the loop does not change.
     #[inline(never)]
-    fn find_in_scope(&self, want: Want<'_>, all: &mut Vec<&'t Flag<'t>>) -> Option<&'t Flag<'t>> {
-        for &flag in self.cmd.flags {
+    fn find_in_scope(&self, want: Want<'_>, all: &mut Vec<FlagRef<'t>>) -> Option<FlagRef<'t>> {
+        for flag in self.cmd.flags() {
             if self.view_allows_own_flag(flag) && visit(want, all, flag) {
                 return Some(flag);
             }
@@ -3264,7 +4178,7 @@ impl<'t: 'v, 'a, 'v, const FEATURES: u32> Parser<'t, 'a, 'v, FEATURES> {
             .rev()
             .flatten()
         {
-            for &flag in ancestor.flags {
+            for flag in ancestor.flags() {
                 if self.inherited_flag_is_in_scope(flag)
                     && self.view_allows_inherited_flag(flag)
                     && visit(want, all, flag)
@@ -3276,42 +4190,35 @@ impl<'t: 'v, 'a, 'v, const FEATURES: u32> Parser<'t, 'a, 'v, FEATURES> {
         None
     }
 
-    fn find_long(&self, name: &[u8]) -> Option<&'t Flag<'t>> {
+    fn find_long(&self, name: &[u8]) -> Option<FlagRef<'t>> {
         self.find_in_scope(Want::Long(name), &mut Vec::new())
     }
 
-    fn find_negation(&self, name: &[u8]) -> Option<&'t Flag<'t>> {
+    fn find_negation(&self, name: &[u8]) -> Option<FlagRef<'t>> {
         self.find_in_scope(Want::Negation(name), &mut Vec::new())
     }
 
-    fn find_short(&self, byte: u8) -> Option<&'t Flag<'t>> {
-        // Only the boundary token is shared. Later tokens use ordinary child/global scope.
+    fn find_short(&self, byte: u8) -> Option<FlagRef<'t>> {
         if (FEATURES & PARSER_FEATURE_DEFAULT_FLAG_ROUTE) != 0
             && self.default_taken
             && self.pos == self.default_bundle_end
-            && let Some(flag) = self.ancestors[0].and_then(|parent| {
-                parent
-                    .flags
-                    .iter()
-                    .copied()
-                    .find(|f| has_byte(f.shorts, byte))
-            })
+            && let Some(flag) = self.ancestors[0]
+                .and_then(|parent| parent.flags().find(|f| has_byte(f.shorts(), byte)))
         {
             return Some(flag);
         }
-        self.find_in_scope(Want::Short(byte), &mut Vec::new())
-            // As for `--help`: supplied by the parser, and only where the command has not
-            // declared a `-h` of its own.
-            .or(if byte == b'h' && !self.cmd.disable_help_flag {
-                Some(&HELP_SHORT)
+        self.find_in_scope(Want::Short(byte), &mut Vec::new()).or(
+            if byte == b'h' && !self.cmd.disable_help_flag() {
+                Some(HELP_SHORT)
             } else if byte == b'V'
-                && self.version_command().version
-                && !self.version_command().disable_version_flag
+                && self.version_command().version()
+                && !self.version_command().disable_version_flag()
             {
-                Some(&VERSION_SHORT)
+                Some(VERSION_SHORT)
             } else {
                 None
-            })
+            },
+        )
     }
 
     #[cfg(feature = "spec")]
@@ -3339,11 +4246,11 @@ impl<'t: 'v, 'a, 'v, const FEATURES: u32> Parser<'t, 'a, 'v, FEATURES> {
 /// [`Want::All`], noted in `all`. Always inlined, so that the walk's loop carries the test itself
 /// and not a call to it for every flag.
 #[inline(always)]
-fn visit<'t>(want: Want<'_>, all: &mut Vec<&'t Flag<'t>>, f: &'t Flag<'t>) -> bool {
+fn visit<'t>(want: Want<'_>, all: &mut Vec<FlagRef<'t>>, f: FlagRef<'t>) -> bool {
     match want {
-        Want::Long(name) => f.longs.iter().any(|l| l.as_bytes() == name),
-        Want::Negation(name) => f.negate.is_some_and(|n| n.as_bytes() == name),
-        Want::Short(byte) => has_byte(f.shorts, byte),
+        Want::Long(name) => f.longs().contains_bytes(name),
+        Want::Negation(name) => f.negate().is_some_and(|n| n.as_bytes() == name),
+        Want::Short(byte) => has_byte(f.shorts(), byte),
         Want::All => {
             all.push(f);
             false
@@ -3486,13 +4393,13 @@ fn is_number(rest: &[u8]) -> bool {
 }
 
 fn validate_bool_value<'t, 'v>(
-    flag: &'t Flag<'t>,
+    flag: FlagRef<'t>,
     value: Option<&'v [u8]>,
 ) -> Result<Option<&'v [u8]>, Error<'t, 'v>> {
     match value {
         None | Some(b"true" | b"false") => Ok(value),
         Some(_) => Err(Error::InvalidChoice {
-            name: flag.name,
+            name: flag.name(),
             choices: &["true", "false"],
         }),
     }
@@ -3504,25 +4411,28 @@ mod tests {
 
     #[test]
     fn clause_separator_resets_inner_args_and_survives_automatic_mode() {
-        static TASK: Arg = Arg {
-            key: 91,
-            name: "task",
-            ..Arg::REQUIRED
-        };
-        static REST: Arg = Arg {
-            key: 92,
-            name: "args",
-            double_dash: DoubleDash::Automatic,
-            ..Arg::VAR
-        };
+        static CLAUSE_ARGS: FlagTable<'static> = FlagTable::EMPTY;
+        static ARGS: ArgTable<'static> = arg_table![
+            ArgDef {
+                key: 91,
+                name: "task",
+                ..ArgDef::REQUIRED
+            },
+            ArgDef {
+                key: 92,
+                name: "args",
+                double_dash: DoubleDash::Automatic,
+                ..ArgDef::VAR
+            },
+        ];
         static ROOT: Command = Command {
             name: "ex",
             clause: Some(&Clause {
                 key: 90,
                 name: "tasks",
                 separator: Some(b":::"),
-                flags: &[],
-                args: &[&TASK, &REST],
+                flag_tables: &[&CLAUSE_ARGS],
+                arg_tables: &[&ARGS],
             }),
             ..Command::EMPTY
         };
@@ -3537,7 +4447,7 @@ mod tests {
         while let Some(event) = parser.next_event() {
             match event.expect("valid clause") {
                 Event::Arg { arg, value, .. } => {
-                    seen.push((arg.name, String::from_utf8_lossy(value).into_owned()))
+                    seen.push((arg.name(), String::from_utf8_lossy(value).into_owned()))
                 }
                 Event::ClauseSeparator { clause } => seen.push((clause.name, ":::".into())),
                 _ => {}
@@ -3556,28 +4466,28 @@ mod tests {
 
     #[test]
     fn clause_separator_is_not_a_scoped_flag_value() {
-        static POSTINSTALL: Flag = Flag {
+        static POSTINSTALL_TABLE: FlagTable<'static> = flag_table![FlagDef {
             key: 93,
             name: "postinstall",
             longs: &["postinstall"],
             takes_value: true,
             variadic: true,
-            ..Flag::BOOL
-        };
-        static TOOL: Arg = Arg {
+            ..FlagDef::BOOL
+        }];
+        static TOOL_TABLE: ArgTable<'static> = arg_table![ArgDef {
             key: 94,
             name: "tool",
-            ..Arg::REQUIRED
-        };
+            ..ArgDef::REQUIRED
+        }];
         static ROOT: Command = Command {
             name: "ex",
-            flags: &[&POSTINSTALL],
+            flag_tables: &[&POSTINSTALL_TABLE],
             clause: Some(&Clause {
                 key: 95,
                 name: "tools",
                 separator: Some(b":::"),
-                flags: &[&POSTINSTALL],
-                args: &[&TOOL],
+                flag_tables: &[&POSTINSTALL_TABLE],
+                arg_tables: &[&TOOL_TABLE],
             }),
             ..Command::EMPTY
         };
@@ -3585,7 +4495,7 @@ mod tests {
         let mut parser = Parser::new(&ROOT, &argv);
         assert!(matches!(
             parser.next_event(),
-            Some(Err(Error::MissingFlagValue { flag })) if flag.key == POSTINSTALL.key
+            Some(Err(Error::MissingFlagValue { flag })) if flag.key() == 93
         ));
 
         let argv = [
@@ -3612,60 +4522,75 @@ mod tests {
         ));
     }
 
-    static FORCE: Flag = Flag {
+    static FORCE_TABLE: FlagTable<'static> = flag_table![FlagDef {
         key: 1,
         longs: &["force"],
         shorts: b"f",
-        ..Flag::BOOL
-    };
-    static EXPLICIT_BOOL: Flag = Flag {
+        ..FlagDef::BOOL
+    }];
+    static FORCE: FlagRef<'static> = FlagRef::new(&FORCE_TABLE, 0);
+
+    static EXPLICIT_BOOL_TABLE: FlagTable<'static> = flag_table![FlagDef {
         key: 20,
         name: "color",
         longs: &["color"],
         negate: Some("no-color"),
         bool_value: true,
-        ..Flag::BOOL
-    };
+        ..FlagDef::BOOL
+    }];
+    static EXPLICIT_BOOL: FlagRef<'static> = FlagRef::new(&EXPLICIT_BOOL_TABLE, 0);
     static EXPLICIT_BOOL_ROOT: Command = Command {
         name: "ex",
-        flags: &[&EXPLICIT_BOOL],
+        flag_tables: &[&EXPLICIT_BOOL_TABLE],
         ..Command::EMPTY
     };
-    static JOBS: Flag = Flag {
-        key: 2,
-        longs: &["jobs"],
-        shorts: b"j",
-        allow_negative_numbers: true,
-        ..Flag::VALUE
-    };
-    static COLOR: Flag = Flag {
-        key: 3,
-        longs: &["color"],
-        negate: Some("no-color"),
-        ..Flag::BOOL
-    };
-    static VERBOSE: Flag = Flag {
+
+    static ROOT_OTHER_FLAGS: FlagTable<'static> = flag_table![
+        FlagDef {
+            key: 2,
+            longs: &["jobs"],
+            shorts: b"j",
+            allow_negative_numbers: true,
+            ..FlagDef::VALUE
+        },
+        FlagDef {
+            key: 3,
+            longs: &["color"],
+            negate: Some("no-color"),
+            ..FlagDef::BOOL
+        },
+    ];
+    static JOBS: FlagRef<'static> = FlagRef::new(&ROOT_OTHER_FLAGS, 0);
+    static COLOR: FlagRef<'static> = FlagRef::new(&ROOT_OTHER_FLAGS, 1);
+
+    static VERBOSE_TABLE: FlagTable<'static> = flag_table![FlagDef {
         key: 4,
         longs: &["verbose"],
         shorts: b"v",
         global: true,
-        ..Flag::BOOL
-    };
-    static FILE: Arg = Arg {
+        ..FlagDef::BOOL
+    }];
+    static VERBOSE: FlagRef<'static> = FlagRef::new(&VERBOSE_TABLE, 0);
+
+    static FILE_TABLE: ArgTable<'static> = arg_table![ArgDef {
         key: 10,
         name: "file",
         allow_negative_numbers: true,
-        ..Arg::REQUIRED
-    };
-    static REST: Arg = Arg {
+        ..ArgDef::REQUIRED
+    }];
+    static FILE: ArgRef<'static> = ArgRef::new(&FILE_TABLE, 0);
+
+    static REST_TABLE: ArgTable<'static> = arg_table![ArgDef {
         key: 11,
         name: "rest",
-        ..Arg::VAR
-    };
+        ..ArgDef::VAR
+    }];
+    static REST: ArgRef<'static> = ArgRef::new(&REST_TABLE, 0);
+
     static INSTALL: Command = Command {
         name: "install",
         aliases: &["i"],
-        flags: &[&FORCE],
+        flag_tables: &[&FORCE_TABLE],
         key: 100,
         ..Command::EMPTY
     };
@@ -3674,49 +4599,53 @@ mod tests {
     static STRICT_INSTALL: Command = Command {
         name: "install",
         aliases: &["i"],
-        flags: &[&FORCE],
+        flag_tables: &[&FORCE_TABLE],
         key: 100,
         ..Command::EMPTY
     };
     static STRICT: Command = Command {
         name: "ex",
-        flags: &[&FORCE, &JOBS, &COLOR, &VERBOSE],
-        args: &[&FILE, &REST],
+        flag_tables: &[&FORCE_TABLE, &ROOT_OTHER_FLAGS, &VERBOSE_TABLE],
+        arg_tables: &[&FILE_TABLE, &REST_TABLE],
         subcommands: &[&STRICT_INSTALL],
         unknown_flags: Some(UnknownFlags::Error),
         ..Command::EMPTY
     };
     static ROOT: Command = Command {
         name: "ex",
-        flags: &[&FORCE, &JOBS, &COLOR, &VERBOSE],
-        args: &[&FILE, &REST],
+        flag_tables: &[&FORCE_TABLE, &ROOT_OTHER_FLAGS, &VERBOSE_TABLE],
+        arg_tables: &[&FILE_TABLE, &REST_TABLE],
         subcommands: &[&INSTALL],
         ..Command::EMPTY
     };
     static ARGUMENT_CONFLICT: Command = Command {
         name: "ex",
-        flags: &[&FORCE],
+        flag_tables: &[&FORCE_TABLE],
         subcommands: &[&INSTALL],
-        args_conflicts_with_subcommands: true,
+        bits: CMD_ARGS_CONFLICTS_WITH_SUBCOMMANDS,
         ..Command::EMPTY
     };
 
     // A CLI shaped exactly like mise's root: a default subcommand, a positional of its own,
     // and a subcommand under the default — which is the arrangement that tells routing from
     // a plain positional.
-    static TASK: Arg = Arg {
+    static TASK_TABLE: ArgTable<'static> = arg_table![ArgDef {
         key: 20,
         name: "task",
-        ..Arg::REQUIRED
-    };
-    static RUN_TASK: Arg = Arg {
+        ..ArgDef::REQUIRED
+    }];
+    static TASK: ArgRef<'static> = ArgRef::new(&TASK_TABLE, 0);
+
+    static RUN_TASK_TABLE: ArgTable<'static> = arg_table![ArgDef {
         key: 21,
         name: "run_task",
-        ..Arg::REQUIRED
-    };
+        ..ArgDef::REQUIRED
+    }];
+    static RUN_TASK: ArgRef<'static> = ArgRef::new(&RUN_TASK_TABLE, 0);
+
     static DEEP: Command = Command {
         name: "deep",
-        args: &[&RUN_TASK],
+        arg_tables: &[&RUN_TASK_TABLE],
         key: 203,
         ..Command::EMPTY
     };
@@ -3731,15 +4660,15 @@ mod tests {
     };
     static RUN: Command = Command {
         name: "run",
-        args: &[&RUN_TASK],
+        arg_tables: &[&RUN_TASK_TABLE],
         subcommands: &[&LINT],
         key: 200,
         ..Command::EMPTY
     };
     static DEFAULTING: Command = Command {
         name: "mise",
-        flags: &[&VERBOSE],
-        args: &[&TASK],
+        flag_tables: &[&VERBOSE_TABLE],
+        arg_tables: &[&TASK_TABLE],
         subcommands: &[&RUN, &INSTALL],
         default_subcommand: Some(find_subcommand(&[&RUN, &INSTALL], "run")),
         ..Command::EMPTY
@@ -3768,7 +4697,7 @@ mod tests {
         assert_eq!(
             parse(&ROOT, &a).unwrap(),
             vec![Event::Flag {
-                flag: &FORCE,
+                flag: FORCE,
                 value: None,
                 negated: false
             }]
@@ -3786,7 +4715,7 @@ mod tests {
             assert_eq!(
                 parse(&EXPLICIT_BOOL_ROOT, &a).unwrap(),
                 vec![Event::Flag {
-                    flag: &EXPLICIT_BOOL,
+                    flag: EXPLICIT_BOOL,
                     value: Some(value),
                     negated,
                 }]
@@ -3803,7 +4732,7 @@ mod tests {
         assert_eq!(
             parse(&ROOT, &a).unwrap(),
             vec![Event::Flag {
-                flag: &FORCE,
+                flag: FORCE,
                 value: None,
                 negated: false,
             }]
@@ -3817,7 +4746,7 @@ mod tests {
             assert_eq!(
                 parse(&ROOT, &a).unwrap(),
                 vec![Event::Flag {
-                    flag: &JOBS,
+                    flag: JOBS,
                     value: Some(b"8"),
                     negated: false
                 }],
@@ -3849,7 +4778,7 @@ mod tests {
         let a = argv(["--jobs", "--force"]);
         assert_eq!(
             parse(&ROOT, &a),
-            Err(Error::MissingFlagValue { flag: &JOBS })
+            Err(Error::MissingFlagValue { flag: JOBS })
         );
     }
 
@@ -3864,21 +4793,23 @@ mod tests {
 
     #[test]
     fn missing_optional_positional_reserves_the_last_word() {
-        static OPTIONAL: Arg = Arg {
-            key: 90,
-            name: "optional",
-            required: false,
-            ..Arg::REQUIRED
-        };
-        static REQUIRED: Arg = Arg {
-            key: 91,
-            name: "required",
-            ..Arg::REQUIRED
-        };
+        static ARGS: ArgTable<'static> = arg_table![
+            ArgDef {
+                key: 90,
+                name: "optional",
+                required: false,
+                ..ArgDef::REQUIRED
+            },
+            ArgDef {
+                key: 91,
+                name: "required",
+                ..ArgDef::REQUIRED
+            },
+        ];
         static CMD: Command = Command {
             name: "ex",
-            args: &[&OPTIONAL, &REQUIRED],
-            allow_missing_positional: true,
+            arg_tables: &[&ARGS],
+            bits: CMD_ALLOW_MISSING_POSITIONAL,
             ..Command::EMPTY
         };
 
@@ -3886,7 +4817,7 @@ mod tests {
         assert_eq!(
             parse(&CMD, &one).unwrap(),
             vec![Event::Arg {
-                arg: &REQUIRED,
+                arg: ArgRef::new(&ARGS, 1),
                 value: b"value",
                 delimit: true
             }]
@@ -3896,12 +4827,12 @@ mod tests {
             parse(&CMD, &two).unwrap(),
             vec![
                 Event::Arg {
-                    arg: &OPTIONAL,
+                    arg: ArgRef::new(&ARGS, 0),
                     value: b"optional",
                     delimit: true
                 },
                 Event::Arg {
-                    arg: &REQUIRED,
+                    arg: ArgRef::new(&ARGS, 1),
                     value: b"required",
                     delimit: true
                 },
@@ -3911,21 +4842,21 @@ mod tests {
 
     #[test]
     fn negative_numbers_are_narrowly_opted_in() {
-        static PLAIN: Flag = Flag {
+        static FLAGS: FlagTable<'static> = flag_table![FlagDef {
             key: 90,
             name: "plain",
             longs: &["plain"],
-            ..Flag::VALUE
-        };
-        static VALUE: Arg = Arg {
+            ..FlagDef::VALUE
+        }];
+        static ARGS: ArgTable<'static> = arg_table![ArgDef {
             key: 91,
             name: "value",
-            ..Arg::REQUIRED
-        };
+            ..ArgDef::REQUIRED
+        }];
         static CMD: Command = Command {
             name: "ex",
-            flags: &[&PLAIN],
-            args: &[&VALUE],
+            flag_tables: &[&FLAGS],
+            arg_tables: &[&ARGS],
             unknown_flags: Some(UnknownFlags::Error),
             ..Command::EMPTY
         };
@@ -3933,7 +4864,9 @@ mod tests {
         let flag = argv(["--plain", "-1"]);
         assert_eq!(
             parse(&CMD, &flag),
-            Err(Error::MissingFlagValue { flag: &PLAIN })
+            Err(Error::MissingFlagValue {
+                flag: FlagRef::new(&FLAGS, 0),
+            })
         );
         let positional = argv(["-1"]);
         assert_eq!(
@@ -3944,23 +4877,23 @@ mod tests {
 
     #[test]
     fn an_exact_declared_digit_short_outranks_a_negative_number() {
-        static PRINT0: Flag = Flag {
+        static FLAGS: FlagTable<'static> = flag_table![FlagDef {
             key: 92,
             name: "print0",
             shorts: b"0",
-            ..Flag::BOOL
-        };
-        static VALUE: Arg = Arg {
+            ..FlagDef::BOOL
+        }];
+        static ARGS: ArgTable<'static> = arg_table![ArgDef {
             key: 93,
             name: "value",
             required: false,
             allow_negative_numbers: true,
-            ..Arg::REQUIRED
-        };
+            ..ArgDef::REQUIRED
+        }];
         static CMD: Command = Command {
             name: "fd",
-            flags: &[&PRINT0],
-            args: &[&VALUE],
+            flag_tables: &[&FLAGS],
+            arg_tables: &[&ARGS],
             unknown_flags: Some(UnknownFlags::Error),
             ..Command::EMPTY
         };
@@ -3968,7 +4901,7 @@ mod tests {
         assert_eq!(
             parse(&CMD, &argv(["-0"])),
             Ok(vec![Event::Flag {
-                flag: &PRINT0,
+                flag: FlagRef::new(&FLAGS, 0),
                 value: None,
                 negated: false,
             }])
@@ -3981,17 +4914,17 @@ mod tests {
 
     #[test]
     fn negation_of_value_flag_does_not_consume_a_value() {
-        static MODE: Flag = Flag {
+        static MODE_TABLE: FlagTable<'static> = flag_table![FlagDef {
             key: 9,
             name: "mode",
             longs: &["mode"],
             negate: Some("no-mode"),
-            ..Flag::VALUE
-        };
+            ..FlagDef::VALUE
+        }];
         static NEGATED_VALUE: Command = Command {
             name: "ex",
-            flags: &[&MODE],
-            args: &[&FILE],
+            flag_tables: &[&MODE_TABLE],
+            arg_tables: &[&FILE_TABLE],
             ..Command::EMPTY
         };
 
@@ -4000,12 +4933,12 @@ mod tests {
             parse(&NEGATED_VALUE, &a).unwrap(),
             vec![
                 Event::Flag {
-                    flag: &MODE,
+                    flag: FlagRef::new(&MODE_TABLE, 0),
                     value: None,
                     negated: true
                 },
                 Event::Arg {
-                    arg: &FILE,
+                    arg: FILE,
                     value: b"input",
                     delimit: true,
                 }
@@ -4020,7 +4953,7 @@ mod tests {
         assert_eq!(
             parse(&ROOT, &a).unwrap(),
             vec![Event::Arg {
-                arg: &FILE,
+                arg: FILE,
                 value: b"--forc",
                 delimit: true,
             }]
@@ -4043,12 +4976,12 @@ mod tests {
             parse(&ROOT, &a).unwrap(),
             vec![
                 Event::Arg {
-                    arg: &FILE,
+                    arg: FILE,
                     value: b"--wat",
                     delimit: true,
                 },
                 Event::Arg {
-                    arg: &REST,
+                    arg: REST,
                     value: b"keep",
                     delimit: true,
                 },
@@ -4059,7 +4992,7 @@ mod tests {
         // extra word gets, rather than a special one about flags.
         static ONE: Command = Command {
             name: "ex",
-            args: &[&FILE],
+            arg_tables: &[&FILE_TABLE],
             ..Command::EMPTY
         };
         let a = argv(["a", "--wat"]);
@@ -4075,7 +5008,7 @@ mod tests {
         assert_eq!(
             parse(&ROOT, &a).unwrap(),
             vec![Event::Flag {
-                flag: &COLOR,
+                flag: COLOR,
                 value: None,
                 negated: true
             }]
@@ -4089,12 +5022,12 @@ mod tests {
             parse(&ROOT, &a).unwrap(),
             vec![
                 Event::Flag {
-                    flag: &FORCE,
+                    flag: FORCE,
                     value: None,
                     negated: false
                 },
                 Event::Flag {
-                    flag: &JOBS,
+                    flag: JOBS,
                     value: Some(b"8"),
                     negated: false
                 },
@@ -4119,7 +5052,7 @@ mod tests {
         assert_eq!(
             parse(&ROOT, &a).unwrap(),
             vec![Event::Arg {
-                arg: &FILE,
+                arg: FILE,
                 value: b"-",
                 delimit: true,
             }]
@@ -4133,17 +5066,17 @@ mod tests {
             parse(&ROOT, &a).unwrap(),
             vec![
                 Event::Arg {
-                    arg: &FILE,
+                    arg: FILE,
                     value: b"one",
                     delimit: true,
                 },
                 Event::Arg {
-                    arg: &REST,
+                    arg: REST,
                     value: b"two",
                     delimit: true,
                 },
                 Event::Arg {
-                    arg: &REST,
+                    arg: REST,
                     value: b"three",
                     delimit: true,
                 },
@@ -4179,12 +5112,12 @@ mod tests {
             parse(&ROOT, &a).unwrap(),
             vec![
                 Event::Arg {
-                    arg: &FILE,
+                    arg: FILE,
                     value: b"other",
                     delimit: true,
                 },
                 Event::Arg {
-                    arg: &REST,
+                    arg: REST,
                     value: b"install",
                     delimit: true,
                 },
@@ -4203,7 +5136,7 @@ mod tests {
             vec![
                 Event::Command(&RUN),
                 Event::Arg {
-                    arg: &RUN_TASK,
+                    arg: RUN_TASK,
                     value: b"build",
                     delimit: true,
                 },
@@ -4213,41 +5146,47 @@ mod tests {
 
     // A shared table, as a flattened struct's would be. Declared outside the tests so both
     // can splice it, which is the arrangement it exists to model.
-    static SHARED_QUIET: Flag = Flag {
+    static SHARED_FLAG_TABLE: FlagTable<'static> = flag_table![FlagDef {
         key: 300,
         name: "quiet",
         longs: &["quiet"],
-        ..Flag::BOOL
-    };
-    static SHARED_FLAGS: &[&Flag] = &[&SHARED_QUIET];
-    static SHARED_WHAT: Arg = Arg {
+        ..FlagDef::BOOL
+    }];
+    static SHARED_QUIET: FlagRef<'static> = FlagRef::new(&SHARED_FLAG_TABLE, 0);
+    static SHARED_FLAGS: &[&FlagTable<'static>] = &[&SHARED_FLAG_TABLE];
+
+    static SHARED_ARG_TABLE: ArgTable<'static> = arg_table![ArgDef {
         key: 301,
         name: "what",
-        ..Arg::REQUIRED
-    };
-    static SHARED_ARGS: &[&Arg] = &[&SHARED_WHAT];
+        ..ArgDef::REQUIRED
+    }];
+    static SHARED_WHAT: ArgRef<'static> = ArgRef::new(&SHARED_ARG_TABLE, 0);
+    static SHARED_ARGS: &[&ArgTable<'static>] = &[&SHARED_ARG_TABLE];
 
     #[test]
     fn concatenating_tables_keeps_the_order_they_were_given_in() {
         // The property positional arguments depend on: a flattened group lands where the
-        // field was written, not at the end. `[&FILE], SHARED, [&REST]` has to stay in that
-        // order or `ex a b c` binds the wrong words.
-        const ARGS: &[&[&Arg]] = &[&[&FILE], SHARED_ARGS, &[&REST]];
-        static TABLE: [&Arg; table_len(ARGS)] = concat_args(ARGS);
+        // field was written, not at the end. `[&FILE_TABLE], SHARED, [&REST_TABLE]` has to stay
+        // in that order or `ex a b c` binds the wrong words.
+        const ARGS: &[&[&ArgTable<'static>]] = &[&[&FILE_TABLE], SHARED_ARGS, &[&REST_TABLE]];
+        static TABLE: [&ArgTable<'static>; table_len(ARGS)] = concat_arg_tables(ARGS);
         assert_eq!(
-            TABLE.iter().map(|a| a.name).collect::<Vec<_>>(),
+            ArgIter::new(&TABLE).map(|a| a.name()).collect::<Vec<_>>(),
             ["file", "what", "rest"]
         );
 
         // Empty groups contribute nothing and disturb nothing, which is what lets the derive
         // emit a group per field without checking whether it is empty first.
-        const WITH_GAPS: &[&[&Flag]] = &[&[], &[&FORCE], &[], SHARED_FLAGS, &[]];
-        static FLAGS: [&Flag; table_len(WITH_GAPS)] = concat_flags(WITH_GAPS);
+        const WITH_GAPS: &[&[&FlagTable<'static>]] =
+            &[&[], &[&FORCE_TABLE], &[], SHARED_FLAGS, &[]];
+        static FLAGS: [&FlagTable<'static>; table_len(WITH_GAPS)] = concat_flag_tables(WITH_GAPS);
         // By long form: these fixtures do not all set `name`, and the placeholder's is also
         // empty — so comparing names could not tell a real entry from a leftover slot.
         assert_eq!(
-            FLAGS.iter().map(|f| f.longs).collect::<Vec<_>>(),
-            [&["force"], &["quiet"]]
+            FlagIter::new(&FLAGS)
+                .map(|f| f.longs().to_vec())
+                .collect::<Vec<_>>(),
+            [vec!["force"], vec!["quiet"]]
         );
     }
 
@@ -4255,14 +5194,15 @@ mod tests {
     fn a_concatenated_table_parses_like_a_declared_one() {
         // The point of doing this at compile time: what the parser walks is one flat slice,
         // indistinguishable from a command that declared everything itself.
-        const FLAG_GROUPS: &[&[&Flag]] = &[&[&FORCE], SHARED_FLAGS];
-        const ARG_GROUPS: &[&[&Arg]] = &[SHARED_ARGS, &[&REST]];
-        static FLAGS: [&Flag; table_len(FLAG_GROUPS)] = concat_flags(FLAG_GROUPS);
-        static ARGS: [&Arg; table_len(ARG_GROUPS)] = concat_args(ARG_GROUPS);
+        const FLAG_GROUPS: &[&[&FlagTable<'static>]] = &[&[&FORCE_TABLE], SHARED_FLAGS];
+        const ARG_GROUPS: &[&[&ArgTable<'static>]] = &[SHARED_ARGS, &[&REST_TABLE]];
+        static FLAGS: [&FlagTable<'static>; table_len(FLAG_GROUPS)] =
+            concat_flag_tables(FLAG_GROUPS);
+        static ARGS: [&ArgTable<'static>; table_len(ARG_GROUPS)] = concat_arg_tables(ARG_GROUPS);
         static JOINED: Command = Command {
             name: "joined",
-            flags: &FLAGS,
-            args: &ARGS,
+            flag_tables: &FLAGS,
+            arg_tables: &ARGS,
             ..Command::EMPTY
         };
 
@@ -4271,22 +5211,22 @@ mod tests {
             parse(&JOINED, &a).unwrap(),
             vec![
                 Event::Flag {
-                    flag: &SHARED_QUIET,
+                    flag: SHARED_QUIET,
                     value: None,
                     negated: false
                 },
                 Event::Arg {
-                    arg: &SHARED_WHAT,
+                    arg: SHARED_WHAT,
                     value: b"one",
                     delimit: true,
                 },
                 Event::Arg {
-                    arg: &REST,
+                    arg: REST,
                     value: b"two",
                     delimit: true,
                 },
                 Event::Flag {
-                    flag: &FORCE,
+                    flag: FORCE,
                     value: None,
                     negated: false
                 },
@@ -4306,7 +5246,7 @@ mod tests {
             assert_eq!(
                 parse(&DEFAULTING, &a).unwrap(),
                 vec![Event::Arg {
-                    arg: &TASK,
+                    arg: TASK,
                     value: token.as_bytes(),
                     delimit: true,
                 }],
@@ -4330,9 +5270,9 @@ mod tests {
     fn an_unmatched_word_is_forwarded_when_external_subcommand_is_set() {
         static CATCH: Command = Command {
             name: "ex",
-            flags: &[&VERBOSE],
+            flag_tables: &[&VERBOSE_TABLE],
             subcommands: &[&INSTALL],
-            external_subcommand: true,
+            bits: CMD_EXTERNAL_SUBCOMMAND,
             unknown_flags: Some(UnknownFlags::Error),
             ..Command::EMPTY
         };
@@ -4350,7 +5290,7 @@ mod tests {
             parse(&CATCH, &a).unwrap(),
             vec![
                 Event::Flag {
-                    flag: &VERBOSE,
+                    flag: VERBOSE,
                     value: None,
                     negated: false
                 },
@@ -4378,7 +5318,7 @@ mod tests {
             name: "ex",
             subcommands: &[&RUN],
             default_subcommand: Some(&RUN),
-            external_subcommand: true,
+            bits: CMD_EXTERNAL_SUBCOMMAND,
             ..Command::EMPTY
         };
         let a = argv(["build"]);
@@ -4387,7 +5327,7 @@ mod tests {
             vec![
                 Event::Command(&RUN),
                 Event::Arg {
-                    arg: &RUN_TASK,
+                    arg: RUN_TASK,
                     value: b"build",
                     delimit: true,
                 }
@@ -4404,7 +5344,7 @@ mod tests {
         assert_eq!(
             parser.next_event(),
             Some(Ok(Event::Arg {
-                arg: &RUN_TASK,
+                arg: RUN_TASK,
                 value: b"build",
                 delimit: true,
             }))
@@ -4423,12 +5363,12 @@ mod tests {
                 key: 400,
                 name: "items",
                 separator: Some(b":::"),
-                flags: &[],
-                args: &[],
+                flag_tables: &[],
+                arg_tables: &[],
             }),
             subcommands: &[&CHILD],
             default_subcommand: Some(&CHILD),
-            default_subcommand_on_empty: true,
+            bits: CMD_DEFAULT_SUBCOMMAND_ON_EMPTY,
             ..Command::EMPTY
         };
         let a = argv([":::"]);
@@ -4446,7 +5386,7 @@ mod tests {
         // alike, so a spec may point `default_subcommand` at any of them.
         static BY_ALIAS: Command = Command {
             name: "mise",
-            args: &[&TASK],
+            arg_tables: &[&TASK_TABLE],
             subcommands: &[&INSTALL],
             // `INSTALL` answers to "i" as well as to its name.
             default_subcommand: Some(find_subcommand(&[&INSTALL], "i")),
@@ -4554,7 +5494,7 @@ mod tests {
                 Event::Command(&LINT),
                 Event::Command(&DEEP),
                 Event::Arg {
-                    arg: &RUN_TASK,
+                    arg: RUN_TASK,
                     value: b"zzz",
                     delimit: true,
                 },
@@ -4571,13 +5511,13 @@ mod tests {
             parse(&DEFAULTING, &a).unwrap(),
             vec![
                 Event::Flag {
-                    flag: &VERBOSE,
+                    flag: VERBOSE,
                     value: None,
                     negated: false
                 },
                 Event::Command(&RUN),
                 Event::Arg {
-                    arg: &RUN_TASK,
+                    arg: RUN_TASK,
                     value: b"build",
                     delimit: true,
                 },
@@ -4593,7 +5533,7 @@ mod tests {
         assert_eq!(
             parse(&DEFAULTING, &a).unwrap(),
             vec![Event::Arg {
-                arg: &TASK,
+                arg: TASK,
                 value: b"build",
                 delimit: true,
             }]
@@ -4608,7 +5548,7 @@ mod tests {
             vec![
                 Event::Command(&INSTALL),
                 Event::Flag {
-                    flag: &VERBOSE,
+                    flag: VERBOSE,
                     value: None,
                     negated: false
                 }
@@ -4634,12 +5574,12 @@ mod tests {
             parse(&ROOT, &a).unwrap(),
             vec![
                 Event::Arg {
-                    arg: &FILE,
+                    arg: FILE,
                     value: b"--force",
                     delimit: true,
                 },
                 Event::Arg {
-                    arg: &REST,
+                    arg: REST,
                     value: b"-x",
                     delimit: true,
                 },
@@ -4663,26 +5603,28 @@ mod tests {
 
     #[test]
     fn allow_hyphen_values_takes_a_flaglike_detached_value() {
-        static ARGS: Flag = Flag {
-            key: 6,
-            name: "args",
-            longs: &["args"],
-            shorts: b"a",
-            takes_value: true,
-            allow_hyphen_values: true,
-            ..Flag::BOOL
-        };
-        static DIR: Flag = Flag {
-            key: 7,
-            name: "working-dir",
-            longs: &["working-dir"],
-            shorts: b"d",
-            ..Flag::VALUE
-        };
+        static FLAGS: FlagTable<'static> = flag_table![
+            FlagDef {
+                key: 6,
+                name: "args",
+                longs: &["args"],
+                shorts: b"a",
+                takes_value: true,
+                allow_hyphen_values: true,
+                ..FlagDef::BOOL
+            },
+            FlagDef {
+                key: 7,
+                name: "working-dir",
+                longs: &["working-dir"],
+                shorts: b"d",
+                ..FlagDef::VALUE
+            },
+        ];
         static HYPHEN: Command = Command {
             name: "ex",
-            flags: &[&ARGS, &DIR],
-            args: &[&REST],
+            flag_tables: &[&FLAGS],
+            arg_tables: &[&REST_TABLE],
             ..Command::EMPTY
         };
 
@@ -4690,7 +5632,7 @@ mod tests {
         assert_eq!(
             parse(&HYPHEN, &a).unwrap(),
             vec![Event::Flag {
-                flag: &ARGS,
+                flag: FlagRef::new(&FLAGS, 0),
                 value: Some(b"-destroy"),
                 negated: false
             }]
@@ -4701,12 +5643,12 @@ mod tests {
             parse(&HYPHEN, &a).unwrap(),
             vec![
                 Event::Flag {
-                    flag: &ARGS,
+                    flag: FlagRef::new(&FLAGS, 0),
                     value: Some(b"--"),
                     negated: false
                 },
                 Event::Arg {
-                    arg: &REST,
+                    arg: REST,
                     value: b"-x",
                     delimit: true,
                 },
@@ -4716,18 +5658,18 @@ mod tests {
 
     #[test]
     fn require_equals_refuses_a_detached_value() {
-        static INSPECT: Flag = Flag {
+        static INSPECT_TABLE: FlagTable<'static> = flag_table![FlagDef {
             key: 8,
             name: "inspect",
             longs: &["inspect"],
             shorts: b"i",
             takes_value: true,
             require_equals: true,
-            ..Flag::BOOL
-        };
+            ..FlagDef::BOOL
+        }];
         static EQ: Command = Command {
             name: "ex",
-            flags: &[&INSPECT],
+            flag_tables: &[&INSPECT_TABLE],
             ..Command::EMPTY
         };
 
@@ -4735,7 +5677,7 @@ mod tests {
         assert_eq!(
             parse(&EQ, &a).unwrap(),
             vec![Event::Flag {
-                flag: &INSPECT,
+                flag: FlagRef::new(&INSPECT_TABLE, 0),
                 value: Some(b"9229"),
                 negated: false
             }]
@@ -4751,22 +5693,22 @@ mod tests {
         assert_eq!(
             parse(&EQ, &a).unwrap(),
             vec![Event::Flag {
-                flag: &INSPECT,
+                flag: FlagRef::new(&INSPECT_TABLE, 0),
                 value: Some(b"9229"),
                 negated: false
             }]
         );
 
-        static ALL: Flag = Flag {
+        static ALL_TABLE: FlagTable<'static> = flag_table![FlagDef {
             key: 9,
             name: "all",
             longs: &["all"],
             shorts: b"a",
-            ..Flag::BOOL
-        };
+            ..FlagDef::BOOL
+        }];
         static BUNDLE: Command = Command {
             name: "ex",
-            flags: &[&ALL, &INSPECT],
+            flag_tables: &[&ALL_TABLE, &INSPECT_TABLE],
             ..Command::EMPTY
         };
         let a = argv(["-ai", "9229"]);
@@ -4778,31 +5720,35 @@ mod tests {
 
     #[test]
     fn default_missing_binds_when_the_value_is_left_off() {
-        static COLOR: Flag = Flag {
-            key: 9,
-            name: "color",
-            longs: &["color"],
-            takes_value: true,
-            default_missing: Some(b"always"),
-            ..Flag::BOOL
-        };
-        static VERBOSE: Flag = Flag {
-            key: 10,
-            name: "verbose",
-            longs: &["verbose"],
-            ..Flag::BOOL
-        };
+        static FLAGS: FlagTable<'static> = flag_table![
+            FlagDef {
+                key: 9,
+                name: "color",
+                longs: &["color"],
+                takes_value: true,
+                default_missing: Some(b"always"),
+                ..FlagDef::BOOL
+            },
+            FlagDef {
+                key: 10,
+                name: "verbose",
+                longs: &["verbose"],
+                ..FlagDef::BOOL
+            },
+        ];
         static MISSING: Command = Command {
             name: "ex",
-            flags: &[&COLOR, &VERBOSE],
+            flag_tables: &[&FLAGS],
             ..Command::EMPTY
         };
+        let color = FlagRef::new(&FLAGS, 0);
+        let verbose = FlagRef::new(&FLAGS, 1);
 
         let a = argv(["--color"]);
         assert_eq!(
             parse(&MISSING, &a).unwrap(),
             vec![Event::Flag {
-                flag: &COLOR,
+                flag: color,
                 value: Some(b"always"),
                 negated: false
             }]
@@ -4812,7 +5758,7 @@ mod tests {
         assert_eq!(
             parse(&MISSING, &a).unwrap(),
             vec![Event::Flag {
-                flag: &COLOR,
+                flag: color,
                 value: Some(b"never"),
                 negated: false
             }]
@@ -4823,12 +5769,12 @@ mod tests {
             parse(&MISSING, &a).unwrap(),
             vec![
                 Event::Flag {
-                    flag: &COLOR,
+                    flag: color,
                     value: Some(b"always"),
                     negated: false
                 },
                 Event::Flag {
-                    flag: &VERBOSE,
+                    flag: verbose,
                     value: None,
                     negated: false
                 },
@@ -4839,7 +5785,7 @@ mod tests {
         assert_eq!(
             parse(&MISSING, &a).unwrap(),
             vec![Event::Flag {
-                flag: &COLOR,
+                flag: color,
                 value: Some(b""),
                 negated: false
             }]
@@ -4848,25 +5794,26 @@ mod tests {
 
     #[test]
     fn optional_flag_value_distinguishes_bare_and_explicit_forms() {
-        static BUMP: Flag = Flag {
+        static BUMP_TABLE: FlagTable<'static> = flag_table![FlagDef {
             key: 11,
             name: "bump",
             longs: &["bump"],
             takes_value: true,
             value_optional: true,
-            ..Flag::BOOL
-        };
+            ..FlagDef::BOOL
+        }];
         static OPTIONAL: Command = Command {
             name: "ex",
-            flags: &[&BUMP],
+            flag_tables: &[&BUMP_TABLE],
             ..Command::EMPTY
         };
+        let bump = FlagRef::new(&BUMP_TABLE, 0);
 
         assert_eq!(parse(&OPTIONAL, &argv([])).unwrap(), vec![]);
         assert_eq!(
             parse(&OPTIONAL, &argv(["--bump"])).unwrap(),
             vec![Event::Flag {
-                flag: &BUMP,
+                flag: bump,
                 value: None,
                 negated: false,
             }]
@@ -4874,48 +5821,50 @@ mod tests {
         assert_eq!(
             parse(&OPTIONAL, &argv(["--bump=5"])).unwrap(),
             vec![Event::Flag {
-                flag: &BUMP,
+                flag: bump,
                 value: Some(b"5"),
                 negated: false,
             }]
         );
 
-        static INCLUDE: Flag = Flag {
-            key: 12,
-            name: "include",
-            longs: &["include"],
-            takes_value: true,
-            variadic: true,
-            value_optional: true,
-            ..Flag::BOOL
-        };
-        static VERBOSE: Flag = Flag {
-            key: 13,
-            name: "verbose",
-            longs: &["verbose"],
-            ..Flag::BOOL
-        };
+        static VAR_FLAGS: FlagTable<'static> = flag_table![
+            FlagDef {
+                key: 12,
+                name: "include",
+                longs: &["include"],
+                takes_value: true,
+                variadic: true,
+                value_optional: true,
+                ..FlagDef::BOOL
+            },
+            FlagDef {
+                key: 13,
+                name: "verbose",
+                longs: &["verbose"],
+                ..FlagDef::BOOL
+            },
+        ];
         static VARIADIC: Command = Command {
             name: "ex",
-            flags: &[&INCLUDE, &VERBOSE],
-            args: &[&REST],
+            flag_tables: &[&VAR_FLAGS],
+            arg_tables: &[&REST_TABLE],
             ..Command::EMPTY
         };
         assert_eq!(
             parse(&VARIADIC, &argv(["--include", "--verbose", "file"])).unwrap(),
             vec![
                 Event::Flag {
-                    flag: &INCLUDE,
+                    flag: FlagRef::new(&VAR_FLAGS, 0),
                     value: None,
                     negated: false,
                 },
                 Event::Flag {
-                    flag: &VERBOSE,
+                    flag: FlagRef::new(&VAR_FLAGS, 1),
                     value: None,
                     negated: false,
                 },
                 Event::Arg {
-                    arg: &REST,
+                    arg: REST,
                     value: b"file",
                     delimit: true,
                 },
@@ -4925,27 +5874,28 @@ mod tests {
 
     #[test]
     fn default_missing_with_require_equals_leaves_the_following_word() {
-        static INSPECT: Flag = Flag {
+        static INSPECT_TABLE: FlagTable<'static> = flag_table![FlagDef {
             key: 11,
             name: "inspect",
             longs: &["inspect"],
             takes_value: true,
             require_equals: true,
             default_missing: Some(b"9229"),
-            ..Flag::BOOL
-        };
+            ..FlagDef::BOOL
+        }];
         static BOTH: Command = Command {
             name: "ex",
-            flags: &[&INSPECT],
-            args: &[&REST],
+            flag_tables: &[&INSPECT_TABLE],
+            arg_tables: &[&REST_TABLE],
             ..Command::EMPTY
         };
+        let inspect = FlagRef::new(&INSPECT_TABLE, 0);
 
         let a = argv(["--inspect"]);
         assert_eq!(
             parse(&BOTH, &a).unwrap(),
             vec![Event::Flag {
-                flag: &INSPECT,
+                flag: inspect,
                 value: Some(b"9229"),
                 negated: false
             }]
@@ -4956,12 +5906,12 @@ mod tests {
             parse(&BOTH, &a).unwrap(),
             vec![
                 Event::Flag {
-                    flag: &INSPECT,
+                    flag: inspect,
                     value: Some(b"9229"),
                     negated: false
                 },
                 Event::Arg {
-                    arg: &REST,
+                    arg: REST,
                     value: b"80",
                     delimit: true,
                 },
@@ -4972,7 +5922,7 @@ mod tests {
         assert_eq!(
             parse(&BOTH, &a).unwrap(),
             vec![Event::Flag {
-                flag: &INSPECT,
+                flag: inspect,
                 value: Some(b""),
                 negated: false
             }]
@@ -4981,38 +5931,39 @@ mod tests {
 
     #[test]
     fn variadic_flag_collects_until_a_flaglike_token() {
-        static INCLUDE: Flag = Flag {
+        static INCLUDE_TABLE: FlagTable<'static> = flag_table![FlagDef {
             key: 5,
             name: "include",
             longs: &["include"],
             shorts: b"i",
             takes_value: true,
             variadic: true,
-            ..Flag::BOOL
-        };
+            ..FlagDef::BOOL
+        }];
         static GREEDY: Command = Command {
             name: "ex",
-            flags: &[&INCLUDE, &FORCE],
-            args: &[&FILE],
+            flag_tables: &[&INCLUDE_TABLE, &FORCE_TABLE],
+            arg_tables: &[&FILE_TABLE],
             ..Command::EMPTY
         };
+        let include = FlagRef::new(&INCLUDE_TABLE, 0);
 
         let a = argv(["--include", "x", "y", "--force"]);
         assert_eq!(
             parse(&GREEDY, &a).unwrap(),
             vec![
                 Event::Flag {
-                    flag: &INCLUDE,
+                    flag: include,
                     value: Some(b"x"),
                     negated: false
                 },
                 Event::Flag {
-                    flag: &INCLUDE,
+                    flag: include,
                     value: Some(b"y"),
                     negated: false
                 },
                 Event::Flag {
-                    flag: &FORCE,
+                    flag: FORCE,
                     value: None,
                     negated: false
                 },
@@ -5022,50 +5973,53 @@ mod tests {
 
     #[test]
     fn value_terminators_end_variadic_owners_without_binding() {
-        static INCLUDE: Flag = Flag {
+        static INCLUDE_TABLE: FlagTable<'static> = flag_table![FlagDef {
             key: 92,
             name: "include",
             longs: &["include"],
             takes_value: true,
             variadic: true,
             value_terminator: Some(b";"),
-            ..Flag::BOOL
-        };
-        static ITEMS: Arg = Arg {
+            ..FlagDef::BOOL
+        }];
+        static ITEMS_TABLE: ArgTable<'static> = arg_table![ArgDef {
             key: 93,
             name: "items",
             var: true,
             value_terminator: Some(b";"),
-            ..Arg::REQUIRED
-        };
-        static AFTER: Arg = Arg {
+            ..ArgDef::REQUIRED
+        }];
+        static AFTER_TABLE: ArgTable<'static> = arg_table![ArgDef {
             key: 94,
             name: "after",
-            ..Arg::REQUIRED
-        };
+            ..ArgDef::REQUIRED
+        }];
         static FLAG_CMD: Command = Command {
             name: "ex",
-            flags: &[&INCLUDE],
-            args: &[&AFTER],
+            flag_tables: &[&INCLUDE_TABLE],
+            arg_tables: &[&AFTER_TABLE],
             ..Command::EMPTY
         };
         static ARG_CMD: Command = Command {
             name: "ex",
-            args: &[&ITEMS, &AFTER],
+            arg_tables: &[&ITEMS_TABLE, &AFTER_TABLE],
             ..Command::EMPTY
         };
+        let include = FlagRef::new(&INCLUDE_TABLE, 0);
+        let items = ArgRef::new(&ITEMS_TABLE, 0);
+        let after = ArgRef::new(&AFTER_TABLE, 0);
 
         let flag = argv(["--include", "a", ";", "tail"]);
         assert_eq!(
             parse(&FLAG_CMD, &flag).unwrap(),
             vec![
                 Event::Flag {
-                    flag: &INCLUDE,
+                    flag: include,
                     value: Some(b"a"),
                     negated: false,
                 },
                 Event::Arg {
-                    arg: &AFTER,
+                    arg: after,
                     value: b"tail",
                     delimit: true,
                 },
@@ -5077,12 +6031,12 @@ mod tests {
             parse(&ARG_CMD, &positional).unwrap(),
             vec![
                 Event::Arg {
-                    arg: &ITEMS,
+                    arg: items,
                     value: b"a",
                     delimit: true,
                 },
                 Event::Arg {
-                    arg: &AFTER,
+                    arg: after,
                     value: b"tail",
                     delimit: true,
                 },
@@ -5099,12 +6053,12 @@ mod tests {
             parse(&ROOT, &a).unwrap(),
             vec![
                 Event::Flag {
-                    flag: &JOBS,
+                    flag: JOBS,
                     value: Some(b"8"),
                     negated: false
                 },
                 Event::Arg {
-                    arg: &FILE,
+                    arg: FILE,
                     value: b"keep-me",
                     delimit: true,
                 },
@@ -5114,16 +6068,16 @@ mod tests {
 
     #[test]
     fn double_dash_seen_means_a_separator_was_typed() {
-        static FILES: Arg = Arg {
+        static FILES_TABLE: ArgTable<'static> = arg_table![ArgDef {
             key: 23,
             name: "files",
             double_dash: DoubleDash::Automatic,
-            ..Arg::VAR
-        };
+            ..ArgDef::VAR
+        }];
         static AUTO: Command = Command {
             name: "ex",
-            flags: &[&FORCE],
-            args: &[&FILES],
+            flag_tables: &[&FORCE_TABLE],
+            arg_tables: &[&FILES_TABLE],
             ..Command::EMPTY
         };
 
@@ -5147,16 +6101,17 @@ mod tests {
     fn a_wrapper_still_forwards_a_help_flag() {
         // Supplying `--help` must not take the two forwarding mechanisms away from a wrapper,
         // which is the one place a CLI means to hand the token on rather than answer it.
-        static ARGS: Arg = Arg {
+        static ARGS_TABLE: ArgTable<'static> = arg_table![ArgDef {
             key: 24,
             name: "args",
-            ..Arg::VAR
-        };
+            ..ArgDef::VAR
+        }];
         static WRAP: Command = Command {
             name: "wrap",
-            args: &[&ARGS],
+            arg_tables: &[&ARGS_TABLE],
             ..Command::EMPTY
         };
+        let args = ArgRef::new(&ARGS_TABLE, 0);
 
         // A typed separator: everything after it is a value, `--help` included.
         let a = argv(["--", "--help", "-h"]);
@@ -5164,12 +6119,12 @@ mod tests {
             parse(&WRAP, &a).unwrap(),
             vec![
                 Event::Arg {
-                    arg: &ARGS,
+                    arg: args,
                     value: b"--help",
                     delimit: true,
                 },
                 Event::Arg {
-                    arg: &ARGS,
+                    arg: args,
                     value: b"-h",
                     delimit: true,
                 },
@@ -5178,29 +6133,30 @@ mod tests {
 
         // And `automatic`, for the wrapper whose caller should not have to type one: the
         // first value stops flag interpretation, so the flags after it forward.
-        static AUTO_ARGS: Arg = Arg {
+        static AUTO_ARGS_TABLE: ArgTable<'static> = arg_table![ArgDef {
             key: 25,
             name: "args",
             double_dash: DoubleDash::Automatic,
-            ..Arg::VAR
-        };
+            ..ArgDef::VAR
+        }];
         static AUTO_WRAP: Command = Command {
             name: "wrap",
-            args: &[&AUTO_ARGS],
+            arg_tables: &[&AUTO_ARGS_TABLE],
             ..Command::EMPTY
         };
+        let auto_args = ArgRef::new(&AUTO_ARGS_TABLE, 0);
 
         let a = argv(["node", "--help"]);
         assert_eq!(
             parse(&AUTO_WRAP, &a).unwrap(),
             vec![
                 Event::Arg {
-                    arg: &AUTO_ARGS,
+                    arg: auto_args,
                     value: b"node",
                     delimit: true,
                 },
                 Event::Arg {
-                    arg: &AUTO_ARGS,
+                    arg: auto_args,
                     value: b"--help",
                     delimit: true,
                 },
@@ -5213,7 +6169,7 @@ mod tests {
         assert_eq!(
             parse(&AUTO_WRAP, &a).unwrap(),
             vec![Event::Flag {
-                flag: &HELP_LONG,
+                flag: HELP_LONG,
                 value: None,
                 negated: false
             }]
@@ -5222,23 +6178,24 @@ mod tests {
 
     #[test]
     fn double_dash_required_arg() {
-        static CMD: Arg = Arg {
+        static CMD_TABLE: ArgTable<'static> = arg_table![ArgDef {
             key: 20,
             name: "cmd",
             double_dash: DoubleDash::Required,
-            ..Arg::REQUIRED
-        };
+            ..ArgDef::REQUIRED
+        }];
         static EXEC: Command = Command {
             name: "ex",
-            args: &[&CMD],
+            arg_tables: &[&CMD_TABLE],
             ..Command::EMPTY
         };
+        let cmd = ArgRef::new(&CMD_TABLE, 0);
 
         let a = argv(["--", "ls"]);
         assert_eq!(
             parse(&EXEC, &a).unwrap(),
             vec![Event::Arg {
-                arg: &CMD,
+                arg: cmd,
                 value: b"ls",
                 delimit: true,
             }]
@@ -5247,21 +6204,21 @@ mod tests {
         let a = argv(["ls"]);
         assert_eq!(
             parse(&EXEC, &a),
-            Err(Error::ArgRequiresDoubleDash { arg: &CMD })
+            Err(Error::ArgRequiresDoubleDash { arg: cmd })
         );
     }
 
     #[test]
     fn double_dash_preserve_keeps_the_separator() {
-        static ARGS: Arg = Arg {
+        static ARGS_TABLE: ArgTable<'static> = arg_table![ArgDef {
             key: 21,
             name: "args",
             double_dash: DoubleDash::Preserve,
-            ..Arg::VAR
-        };
+            ..ArgDef::VAR
+        }];
         static WRAP: Command = Command {
             name: "ex",
-            args: &[&ARGS],
+            arg_tables: &[&ARGS_TABLE],
             ..Command::EMPTY
         };
 
@@ -5279,18 +6236,19 @@ mod tests {
 
     #[test]
     fn double_dash_automatic_stops_flag_interpretation() {
-        static FILES: Arg = Arg {
+        static FILES_TABLE: ArgTable<'static> = arg_table![ArgDef {
             key: 22,
             name: "files",
             double_dash: DoubleDash::Automatic,
-            ..Arg::VAR
-        };
+            ..ArgDef::VAR
+        }];
         static AUTO: Command = Command {
             name: "ex",
-            flags: &[&FORCE],
-            args: &[&FILES],
+            flag_tables: &[&FORCE_TABLE],
+            arg_tables: &[&FILES_TABLE],
             ..Command::EMPTY
         };
+        let files = ArgRef::new(&FILES_TABLE, 0);
 
         // The flag before the first value is still a flag; the one after it is a
         // value.
@@ -5299,17 +6257,17 @@ mod tests {
             parse(&AUTO, &a).unwrap(),
             vec![
                 Event::Flag {
-                    flag: &FORCE,
+                    flag: FORCE,
                     value: None,
                     negated: false
                 },
                 Event::Arg {
-                    arg: &FILES,
+                    arg: files,
                     value: b"one",
                     delimit: true,
                 },
                 Event::Arg {
-                    arg: &FILES,
+                    arg: files,
                     value: b"--force",
                     delimit: true,
                 },
@@ -5321,7 +6279,7 @@ mod tests {
     fn too_many_words() {
         static ONE: Command = Command {
             name: "ex",
-            args: &[&FILE],
+            arg_tables: &[&FILE_TABLE],
             ..Command::EMPTY
         };
         let a = argv(["a", "b"]);
@@ -5348,7 +6306,7 @@ mod tests {
         assert_eq!(
             parse(&ROOT, &a).unwrap(),
             vec![Event::Arg {
-                arg: &FILE,
+                arg: FILE,
                 value: b"-fz",
                 delimit: true,
             }]
@@ -5458,55 +6416,55 @@ mod tests {
 
     #[test]
     fn parser_with_features_zero_parses_ordinary_flags_and_args() {
-        static FORCE: Flag = Flag {
+        static FLAGS: FlagTable<'static> = flag_table![FlagDef {
             key: 1,
             name: "force",
             longs: &["force"],
             shorts: b"f",
-            ..Flag::BOOL
-        };
-        static FILE: Arg = Arg {
+            ..FlagDef::BOOL
+        }];
+        static ARGS: ArgTable<'static> = arg_table![ArgDef {
             key: 2,
             name: "file",
-            ..Arg::REQUIRED
-        };
+            ..ArgDef::REQUIRED
+        }];
         static CMD: Command = Command {
             name: "ex",
-            flags: &[&FORCE],
-            args: &[&FILE],
+            flag_tables: &[&FLAGS],
+            arg_tables: &[&ARGS],
             ..Command::EMPTY
         };
         let argv = ["-f", "a.txt"].map(OsStr::new);
         let mut parser = Parser::<0>::with_features(&CMD, &argv);
         assert!(matches!(
             parser.next_event(),
-            Some(Ok(Event::Flag { flag, .. })) if flag.key == 1
+            Some(Ok(Event::Flag { flag, .. })) if flag.key() == 1
         ));
         assert!(matches!(
             parser.next_event(),
-            Some(Ok(Event::Arg { arg, value, .. })) if arg.key == 2 && value == b"a.txt"
+            Some(Ok(Event::Arg { arg, value, .. })) if arg.key() == 2 && value == b"a.txt"
         ));
         assert!(parser.next_event().is_none());
     }
 
     #[test]
     fn parser_without_clauses_feature_accepts_separator_token_as_flag_value() {
-        static VALUE: Flag = Flag {
+        static FLAGS: FlagTable<'static> = crate::flag_table![FlagDef {
             key: 1,
             name: "value",
             longs: &["value"],
-            ..Flag::VALUE
-        };
+            ..FlagDef::VALUE
+        }];
         static CLAUSE: Clause = Clause {
             key: 2,
             name: "tasks",
             separator: Some(b":::"),
-            flags: &[],
-            args: &[],
+            flag_tables: &[],
+            arg_tables: &[],
         };
         static CMD: Command = Command {
             name: "ex",
-            flags: &[&VALUE],
+            flag_tables: &[&FLAGS],
             clause: Some(&CLAUSE),
             ..Command::EMPTY
         };
@@ -5514,8 +6472,49 @@ mod tests {
         let mut parser = Parser::<0>::with_features(&CMD, &argv);
         assert!(matches!(
             parser.next_event(),
-            Some(Ok(Event::Flag { flag, value: Some(b":::"), .. })) if flag.key == 1
+            Some(Ok(Event::Flag { flag, value: Some(b":::"), .. })) if flag.key() == 1
         ));
         assert!(parser.next_event().is_none());
+    }
+
+    #[test]
+    fn table_macros_preserve_non_utf8_byte_fields_and_table_identity() {
+        static RAW_FLAGS: FlagTable<'static> = crate::flag_table![FlagDef {
+            key: 1,
+            name: "raw",
+            longs: &["raw"],
+            default_missing: Some(b"\xff"),
+            value_terminator: Some(b"\xfe"),
+            ..FlagDef::VALUE
+        }];
+        static RAW_ARGS: ArgTable<'static> = crate::arg_table![ArgDef {
+            key: 2,
+            name: "ITEM",
+            sigil: Some(b"\xff"),
+            value_terminator: Some(b"\xfe"),
+            ..ArgDef::VAR
+        }];
+        let flag = RAW_FLAGS.get(0).expect("flag");
+        assert_eq!(flag.default_missing(), Some(&b"\xff"[..]));
+        assert_eq!(flag.value_terminator(), Some(&b"\xfe"[..]));
+        let arg = RAW_ARGS.get(0).expect("arg");
+        assert_eq!(arg.sigil(), Some(&b"\xff"[..]));
+        assert_eq!(arg.value_terminator(), Some(&b"\xfe"[..]));
+
+        // Two flag tables with byte-identical Flag rows (`aaa` vs `bbb`) must remain distinct.
+        static AAA: FlagTable<'static> = crate::flag_table![FlagDef {
+            name: "aaa",
+            longs: &["aaa"],
+            ..FlagDef::BOOL
+        }];
+        static BBB: FlagTable<'static> = crate::flag_table![FlagDef {
+            name: "bbb",
+            longs: &["bbb"],
+            ..FlagDef::BOOL
+        }];
+        let a = AAA.get(0).expect("a");
+        let b = BBB.get(0).expect("b");
+        assert!(!a.ptr_eq(b), "distinct tables must not alias under ptr_eq");
+        assert_ne!(a, b, "distinct flags must not compare equal");
     }
 }

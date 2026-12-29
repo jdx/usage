@@ -425,8 +425,8 @@ fn a_defaulted_argument_reads_as_optional_in_both_renderers() {
     // diverges.
     let kdl = Defaulted::to_kdl();
     let derived = Defaulted::spec();
-    assert!(!derived.root.args[0].required, "{kdl}");
-    assert!(!derived.root.flags[0].required, "{kdl}");
+    assert!(!derived.root.arg_at(0).unwrap().required(), "{kdl}");
+    assert!(!derived.root.flag_at(0).unwrap().required(), "{kdl}");
     assert!(kdl.contains(r#"arg "[DIR]""#), "{kdl}");
     assert!(
         !kdl.contains(r#"flag "--out <out>" required=#true"#),

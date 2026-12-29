@@ -364,7 +364,7 @@ pub fn help_tree(spec: &Spec<'_>, want: Page) -> String {
         }
         out.push_str("=== ");
         out.push_str(&path.join(" "));
-        if meta.hide {
+        if meta.hide() {
             out.push_str(" (hidden)");
         }
         out.push_str(" ===\n");

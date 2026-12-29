@@ -212,15 +212,15 @@ fn keys_are_unique_across_independently_expanded_types() {
     let mut keys = vec![Ex::command().key];
     for cmd in Ex::command().subcommands {
         keys.push(cmd.key);
-        for flag in cmd.flags {
-            keys.push(flag.key);
+        for flag in cmd.flags() {
+            keys.push(flag.key());
         }
-        for arg in cmd.args {
-            keys.push(arg.key);
+        for arg in cmd.args() {
+            keys.push(arg.key());
         }
     }
-    for flag in Ex::command().flags {
-        keys.push(flag.key);
+    for flag in Ex::command().flags() {
+        keys.push(flag.key());
     }
 
     let mut sorted = keys.clone();

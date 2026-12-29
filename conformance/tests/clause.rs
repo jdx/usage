@@ -634,11 +634,10 @@ fn command_flags_can_name_clause_arguments() {
     let spec = RelatedClause::spec();
     let force = spec
         .root
-        .flags
-        .iter()
-        .find(|flag| flag.flag.name == "force")
+        .flags()
+        .find(|flag| flag.flag().name() == "force")
         .expect("force metadata");
-    assert_eq!(force.extra.requires, ["tool"]);
+    assert_eq!(force.requires(), ["tool"]);
 
     RelatedClause::parse_from(&[
         std::ffi::OsStr::new("--force"),
@@ -727,7 +726,10 @@ fn non_root_derive_emits_and_parses_implicit_clauses() {
     let spec = NestedClause::spec();
     let use_meta = spec.root.cmd.subcommands[0];
     assert!(use_meta.clause.is_some());
-    assert_eq!(use_meta.clause.unwrap().args[0].name, "TOOL");
+    assert_eq!(
+        use_meta.clause.unwrap().args().next().unwrap().name(),
+        "TOOL"
+    );
 
     let parsed = NestedClause::parse_from(&[
         std::ffi::OsStr::new("use"),

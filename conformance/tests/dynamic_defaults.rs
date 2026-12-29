@@ -62,14 +62,14 @@ fn a_typed_computed_default_is_not_revalidated_as_cli_text() {
 
 #[test]
 fn portable_metadata_describes_but_does_not_invent_the_runtime_value() {
-    let typed = Serve::spec().root.flags[0];
-    assert!(!typed.required);
-    assert!(typed.default.is_empty());
+    let typed = Serve::spec().root.flag_at(0).unwrap();
+    assert!(!typed.required());
+    assert!(typed.default().is_empty());
     assert_eq!(
-        typed.help,
+        typed.help(),
         Some("Port to listen on (default: selected at runtime)")
     );
-    assert!(typed.long_help.is_none());
+    assert!(typed.long_help().is_none());
     let long = usage_argv::help::render(Serve::spec(), Serve::command(), true)
         .expect("the root help page");
     assert!(
