@@ -389,8 +389,8 @@ pub struct TokenBinding {
 
 #[non_exhaustive]
 pub struct ParseOutput {
-    pub cmd: SpecCommand,
-    pub cmds: Vec<SpecCommand>,
+    pub cmd: Arc<SpecCommand>,
+    pub cmds: Vec<Arc<SpecCommand>>,
     pub args: IndexMap<Arc<SpecArg>, ParseValue>,
     /// Separator-delimited positional instances, keyed by clause name.
     pub clauses: IndexMap<String, Vec<IndexMap<Arc<SpecArg>, ParseValue>>>,
@@ -1450,7 +1450,11 @@ fn parse_partial_with_env(
 
 /// Locate the first default-only flag, while preserving an explicit sibling selector.
 /// This only reads declarations: it neither binds values nor executes mount commands.
-fn default_flag_route(spec: &Spec, root: &SpecCommand, input: &VecDeque<Token>) -> Option<usize> {
+fn default_flag_route(
+    spec: &Spec,
+    root: &Arc<SpecCommand>,
+    input: &VecDeque<Token>,
+) -> Option<usize> {
     let default = root.find_subcommand(spec.default_subcommand.as_deref()?)?;
     let parent = gather_flags(root);
     let child = gather_flags(default);
@@ -1458,7 +1462,7 @@ fn default_flag_route(spec: &Spec, root: &SpecCommand, input: &VecDeque<Token>) 
     let mut at = None;
     let mut i = 0;
     while let Some(token) = input.get(i).map(|t| t.word.as_str()) {
-        let scope = if at.is_some() { default } else { root };
+        let scope: &SpecCommand = if at.is_some() { default } else { root };
         if token == "--"
             || token == "-"
             || scope
@@ -1635,9 +1639,10 @@ fn parse_partial_traced(
     // whether the root actually consumed a positional token before empty-default routing.
     let mut root_positional_arg_found = false;
 
+    let root = Arc::new(spec.cmd.clone());
     let mut out = ParseOutput {
-        cmd: spec.cmd.clone(),
-        cmds: vec![spec.cmd.clone()],
+        cmd: Arc::clone(&root),
+        cmds: vec![root],
         args: IndexMap::new(),
         clauses: IndexMap::new(),
         clause_flags: IndexMap::new(),
@@ -1714,11 +1719,12 @@ fn parse_partial_traced(
     if mount_timing == MountTiming::Eager && !default_outranks_mounts && !out.cmd.mounts.is_empty()
     {
         mounts_resolved = true;
-        let mut mounted = out.cmd.clone();
+        let mut mounted = (*out.cmd).clone();
         mounted.mount(&[], mount_outputs)?;
         out.merge_command_flags(&mounted, false);
+        let mounted = Arc::new(mounted);
         if let Some(last) = out.cmds.last_mut() {
-            *last = mounted.clone();
+            *last = Arc::clone(&mounted);
         }
         out.cmd = mounted;
     }
@@ -1750,11 +1756,12 @@ fn parse_partial_traced(
             && out.cmd.find_subcommand(&input[idx].word).is_none()
         {
             mounts_resolved = true;
-            let mut mounted = out.cmd.clone();
+            let mut mounted = (*out.cmd).clone();
             mounted.mount(&mount_prefix_words(&prefix_flags), mount_outputs)?;
             out.merge_command_flags(&mounted, false);
+            let mounted = Arc::new(mounted);
             if let Some(last) = out.cmds.last_mut() {
-                *last = mounted.clone();
+                *last = Arc::clone(&mounted);
             }
             out.cmd = mounted;
         }
@@ -1838,8 +1845,9 @@ fn parse_partial_traced(
                 );
             }
             command_has_argv = idx < input.len();
-            out.cmds.push(subcommand.clone());
-            out.cmd = subcommand.clone();
+            let subcommand = Arc::new(subcommand);
+            out.cmds.push(Arc::clone(&subcommand));
+            out.cmd = subcommand;
             // A descent already ran the new command's mounts, above.
             mounts_resolved = true;
             prefix_flags.clear();
@@ -1968,8 +1976,9 @@ fn parse_partial_traced(
                 subcommand.mount(&mount_prefix_words(&prefix_flags), mount_outputs)?;
                 let crossing_mount = subcommand.mounted && !out.cmd.mounted;
                 out.merge_command_flags(&subcommand, crossing_mount);
-                out.cmds.push(subcommand.clone());
-                out.cmd = subcommand.clone();
+                let subcommand = Arc::new(subcommand);
+                out.cmds.push(Arc::clone(&subcommand));
+                out.cmd = subcommand;
                 command_has_argv = true;
                 prefix_flags.clear();
                 command_arg_found = false;
@@ -3034,7 +3043,8 @@ fn parse_partial_traced(
             subcommand.mount(&mount_prefix_words(&prefix_flags), mount_outputs)?;
             let crossing_mount = subcommand.mounted && !out.cmd.mounted;
             out.merge_command_flags(&subcommand, crossing_mount);
-            out.cmds.push(subcommand.clone());
+            let subcommand = Arc::new(subcommand);
+            out.cmds.push(Arc::clone(&subcommand));
             out.cmd = subcommand;
             command_has_argv = false;
             prefix_flags.clear();
@@ -4605,12 +4615,12 @@ fn selector_flags(out: &ParseOutput, selector: &str) -> Vec<Arc<SpecFlag>> {
     }
     // A parsed flag that a later command declares again was shadowed by it.
     let shadowed = |flag: &Arc<SpecFlag>| {
-        let declares = |cmd: &&SpecCommand| cmd.flags.iter().any(|f| f.name == flag.name);
+        let declares = |cmd: &Arc<SpecCommand>| cmd.flags.iter().any(|f| f.name == flag.name);
         out.cmds
             .iter()
             .skip_while(|cmd| !declares(cmd))
             .skip(1)
-            .any(|cmd| declares(&cmd))
+            .any(declares)
     };
     unique_flags(out.flags.keys())
         .filter(|flag| matches(flag) && !shadowed(flag))
@@ -4626,7 +4636,7 @@ fn selector_arg<'a>(selector: &str, out: &'a ParseOutput) -> Option<&'a SpecArg>
     }
     out.cmds
         .iter()
-        .flat_map(active_args)
+        .flat_map(|cmd| active_args(cmd))
         .find(|arg| arg.name == selector)
 }
 
@@ -4804,7 +4814,7 @@ impl<'a> ChoiceTarget<'a> {
 /// after it is that value rather than more letters.
 fn short_bundle_is_known(
     spec: &Spec,
-    cmds: &[SpecCommand],
+    cmds: &[Arc<SpecCommand>],
     available: &BTreeMap<String, Arc<SpecFlag>>,
     token: &str,
 ) -> bool {
@@ -4834,7 +4844,7 @@ fn short_bundle_is_known(
 /// here — it is a whole-token spelling of `-h` rather than a letter anyone bundles.
 fn supplied_short(
     spec: &Spec,
-    cmds: &[SpecCommand],
+    cmds: &[Arc<SpecCommand>],
     letter: char,
     env: Env<'_>,
 ) -> Option<UsageErr> {
@@ -4848,7 +4858,7 @@ fn supplied_short(
 
 /// Whether [`supplied_short`] would answer for `letter`, without drawing the page it would
 /// answer with — which can mean running `choices run=` commands.
-fn supplies_short(spec: &Spec, cmds: &[SpecCommand], letter: char) -> bool {
+fn supplies_short(spec: &Spec, cmds: &[Arc<SpecCommand>], letter: char) -> bool {
     cmds.last().is_some_and(|cmd| match letter {
         'h' => is_help_arg(spec, cmd, "-h"),
         'V' => is_version_arg(spec, cmds, "-V"),
@@ -4863,7 +4873,7 @@ fn supplies_short(spec: &Spec, cmds: &[SpecCommand], letter: char) -> bool {
 /// than after setting `-a`.
 fn reject_unknown_flag_if_asked(
     spec: &Spec,
-    path: &[SpecCommand],
+    path: &[Arc<SpecCommand>],
     token: &str,
 ) -> Result<(), UsageErr> {
     // A lone `-` is a value by convention. A negative number reaches this only
@@ -4887,7 +4897,7 @@ fn reject_unknown_flag_if_asked(
 /// The nearest enclosing command that stated a preference wins, then the spec,
 /// then the default. Inherited, unlike `effect`: it describes how a command line
 /// is read, and a CLI that forwards options tends to forward them at every level.
-fn effective_unknown_flags(spec: &Spec, path: &[SpecCommand]) -> UnknownFlags {
+fn effective_unknown_flags(spec: &Spec, path: &[Arc<SpecCommand>]) -> UnknownFlags {
     path.iter()
         .rev()
         .find_map(|cmd| cmd.unknown_flags)
@@ -4929,7 +4939,7 @@ fn accepts_detached_flag_value(flag: &SpecFlag, token: &str) -> bool {
 }
 
 fn record_scalar_flag_occurrence(
-    cmds: &[SpecCommand],
+    cmds: &[Arc<SpecCommand>],
     flag: &Arc<SpecFlag>,
     command_level: usize,
     bool_value: Option<bool>,
@@ -5607,7 +5617,7 @@ fn match_sigil_arg<'a>(
 }
 
 fn match_sigil_arg_chain<'a>(
-    cmds: &'a [SpecCommand],
+    cmds: &'a [Arc<SpecCommand>],
     word: &'a str,
 ) -> Option<(&'a SpecArg, &'a str, &'a str)> {
     cmds.iter()
@@ -5645,7 +5655,7 @@ fn report_double_dash_violation(
 /// made. A declared flag wins by arriving first — every scan consults this only after
 /// nothing declared matched — so a CLI that spends `-V` on something else keeps it, and
 /// keeps `--version` supplied beside it.
-fn is_version_arg(spec: &Spec, cmds: &[SpecCommand], w: &str) -> bool {
+fn is_version_arg(spec: &Spec, cmds: &[Arc<SpecCommand>], w: &str) -> bool {
     (spec.version.is_some() || spec.long_version.is_some())
         && cmds.len() == 1
         && !spec.cmd.disable_version_flag
@@ -5684,7 +5694,7 @@ impl ParseOutput {
         // script reading `$usage_cmd` for its own `<cmd>` must never get the path instead,
         // even when the arg was left out.
         let path = self.cmds.iter().skip(1).map(|c| c.name.as_str()).join(" ");
-        let declared = |c: &SpecCommand| {
+        let declared = |c: &Arc<SpecCommand>| {
             let clause = c.clause.as_ref();
             c.args
                 .iter()
