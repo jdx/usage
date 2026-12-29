@@ -1,5 +1,25 @@
 # Changelog
 
+## [8.0.0](https://github.com/jdx/usage/compare/v7.8.0..v8.0.0) - 2026-12-29
+
+### 🚀 Features
+
+- **(config)** **breaking** add Format::Kdl and remove FileLayer::as_kdl by [@jdx](https://github.com/jdx) in [#1751](https://github.com/jdx/usage/pull/1751)
+- **(go)** **breaking** return Result from go::generate by [@jdx](https://github.com/jdx) in [#1753](https://github.com/jdx/usage/pull/1753)
+- **(usage-rs)** **breaking** send Completion::run install report to stderr by [@jdx](https://github.com/jdx) in [#1752](https://github.com/jdx/usage/pull/1752)
+
+### 🚜 Refactor
+
+- **(argv)** **breaking** remove BindingType and Flag::binding_type by [@jdx](https://github.com/jdx) in [#1756](https://github.com/jdx/usage/pull/1756)
+- **(argv)** **breaking** compact flag and arg tables with string-table spans by [@jdx](https://github.com/jdx) in [#1759](https://github.com/jdx/usage/pull/1759)
+- **(lib)** **breaking** replace optional miette feature with jdx-err by [@jdx](https://github.com/jdx) in [#1750](https://github.com/jdx/usage/pull/1750)
+
+### ⚡ Performance
+
+- **(argv)** **breaking** borrow Clause in Event::ClauseSeparator and &'static Palette in help::Style by [@jdx](https://github.com/jdx) in [#1755](https://github.com/jdx/usage/pull/1755)
+- **(argv)** **breaking** specialize Parser at compile time with const feature flags by [@jdx](https://github.com/jdx) in [#1757](https://github.com/jdx/usage/pull/1757)
+- **(lib)** **breaking** share Arc<SpecCommand> in ParseOutput by [@jdx](https://github.com/jdx) in [#1754](https://github.com/jdx/usage/pull/1754)
+
 ## [7.8.0](https://github.com/jdx/usage/compare/v7.7.0..v7.8.0) - 2026-12-26
 
 ### 🚀 Features

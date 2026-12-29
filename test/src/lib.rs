@@ -36,7 +36,7 @@
 //!
 //! ```toml
 //! [dev-dependencies]
-//! usage = { package = "usage-rs", version = "7", features = ["test"] }
+//! usage = { package = "usage-rs", version = "8", features = ["test"] }
 //! ```
 
 #![forbid(unsafe_code)]
