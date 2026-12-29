@@ -99,9 +99,27 @@ run = "hk check --all --step cargo-clippy"
 # The baselines are built from crates.io with fresh dependency resolution, so without the
 # fallback a published crate picks up whatever its dependencies released since — kdl 6.7.1
 # needing rustc 1.95 broke this on CI's 1.94. The fallback resolves for the running rustc.
+# When commits since the last release tag or the PR title declare a breaking change
+# (`!:` or `BREAKING CHANGE:`), pass `--release-type major` so intentional major-version
+# work passes while non-breaking PRs stay strictly checked against the last release.
 [tasks."lint:semver"]
 env = { CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS = "fallback" }
-run = "cargo semver-checks check-release --workspace"
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+cur=$(sed -n 's/^version = "\([^"]*\)"/\1/p' lib/Cargo.toml | head -1)
+breaking_re='^[a-z]+(\([^)]+\))?!:|^[a-z]+!\([^)]+\):'
+args=()
+if [[ "${GITHUB_PR_TITLE:-}" =~ $breaking_re ]]; then
+  args+=(--release-type major)
+elif git rev-parse --verify "v${cur}^{commit}" >/dev/null 2>&1; then
+  commits=$(git log --format='%s%n%b' "v${cur}..HEAD")
+  if grep -Eq "${breaking_re}|^BREAKING[ -]CHANGE:" <<<"$commits"; then
+    args+=(--release-type major)
+  fi
+fi
+cargo semver-checks check-release --workspace ${args[@]+"${args[@]}"}
+'''
 [tasks."lint:rust-docs-version"]
 run = '''
 major=$(sed -n 's/^version = "\([0-9]*\)\..*/\1/p' lib/Cargo.toml | head -1)

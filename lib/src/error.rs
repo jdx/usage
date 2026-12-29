@@ -13,8 +13,8 @@ pub struct EnumParseError(pub String);
 /// arrived with groups, `ArgRequiresDoubleDash` with `double_dash` — and without this
 /// each one is a major release for everyone downstream.
 ///
-/// With the `miette` feature enabled, this implements `miette::Diagnostic` so applications can
-/// pass it directly to their existing miette reporter. The feature is disabled by default.
+/// With the `jdx-err` feature enabled, this implements `jdx_err::Diagnostic` so applications can
+/// pass it directly to their jdx-err reporter. Disabled by default.
 #[derive(Error, Debug)]
 #[non_exhaustive]
 pub enum UsageErr {
@@ -205,41 +205,65 @@ impl UsageErr {
     }
 }
 
-#[cfg(feature = "miette")]
-impl ::miette::Diagnostic for UsageErr {
-    fn code<'a>(&'a self) -> Option<Box<dyn std::fmt::Display + 'a>> {
-        self.code_name()
-            .map(|code| Box::new(code) as Box<dyn std::fmt::Display>)
+#[cfg(feature = "jdx-err")]
+impl ::jdx_err::Diagnostic for UsageErr {
+    fn code(&self) -> Option<std::borrow::Cow<'_, str>> {
+        self.code_name().map(std::borrow::Cow::Borrowed)
     }
 
-    fn source_code(&self) -> Option<&dyn ::miette::SourceCode> {
+    fn severity(&self) -> ::jdx_err::Severity {
         match self {
-            Self::InvalidInput(_, _, source) => Some(source),
-            Self::InvalidFlag { input, .. } => Some(input),
+            Self::KdlError(error) => error.severity(),
+            _ => ::jdx_err::Severity::Error,
+        }
+    }
+
+    fn help(&self) -> Option<std::borrow::Cow<'_, str>> {
+        match self {
+            Self::KdlError(error) => error.help(),
             _ => None,
         }
     }
 
-    fn labels(&self) -> Option<Box<dyn Iterator<Item = ::miette::LabeledSpan> + '_>> {
-        let (span, label) = match self {
-            Self::InvalidInput(message, span, _) => (*span, message.as_str()),
-            Self::InvalidFlag { reason, span, .. } => (*span, reason.as_str()),
-            _ => return None,
-        };
-        let label = ::miette::LabeledSpan::at(span.offset()..span.offset() + span.len(), label);
-        Some(Box::new(std::iter::once(label)))
+    fn labels(&self) -> Vec<::jdx_err::Label> {
+        match self {
+            Self::InvalidInput(message, span, source) => vec![
+                ::jdx_err::Label::primary(
+                    ::jdx_err::Span::new(span.offset(), span.len()),
+                    message.as_str(),
+                )
+                .with_source(::jdx_err::Source::new(
+                    source.name(),
+                    source.inner().as_str(),
+                )),
+            ],
+            Self::InvalidFlag {
+                reason,
+                span,
+                input,
+                ..
+            } => vec![
+                ::jdx_err::Label::primary(
+                    ::jdx_err::Span::new(span.offset(), span.len()),
+                    reason.as_str(),
+                )
+                .with_source(::jdx_err::Source::new("", input.as_str())),
+            ],
+            Self::KdlError(error) => error.labels(),
+            _ => Vec::new(),
+        }
     }
 
-    fn related<'a>(
-        &'a self,
-    ) -> Option<Box<dyn Iterator<Item = &'a dyn ::miette::Diagnostic> + 'a>> {
+    fn related(&self) -> Vec<&dyn ::jdx_err::Diagnostic> {
         match self {
-            Self::KdlError(error) => Some(Box::new(
-                error
-                    .diagnostics
-                    .iter()
-                    .map(|diagnostic| diagnostic as &dyn ::miette::Diagnostic),
-            )),
+            Self::KdlError(error) => error.related(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn diagnostic_source(&self) -> Option<&dyn ::jdx_err::Diagnostic> {
+        match self {
+            Self::KdlError(error) => Some(error),
             _ => None,
         }
     }
@@ -279,12 +303,167 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "miette")]
+    #[cfg(feature = "jdx-err")]
     #[test]
-    fn miette_interop_preserves_diagnostic_codes() {
-        use miette::Diagnostic;
+    fn jdx_err_interop_preserves_diagnostic_metadata() {
+        use ::jdx_err::{Diagnostic, DiagnosticExt};
 
-        let error = UsageErr::ShellError("failed".into());
-        assert_eq!(error.code().unwrap().to_string(), "usage::shell");
+        let shell_err = UsageErr::ShellError("failed".into());
+        assert_eq!(shell_err.code().as_deref(), Some("usage::shell"));
+        let report = shell_err.into_report();
+        assert_eq!(report.get_code(), Some("usage::shell"));
+
+        let file_err = UsageErr::FileError(
+            std::io::Error::new(std::io::ErrorKind::NotFound, "missing"),
+            "missing.kdl".into(),
+        );
+        assert_eq!(file_err.code().as_deref(), Some("usage::file"));
+
+        let invalid_input = UsageErr::InvalidInput(
+            "expected string".into(),
+            crate::miette::SourceSpan::from(5..10),
+            crate::miette::NamedSource::new("spec.kdl", "name 12345".into()),
+        );
+        let labels = invalid_input.labels();
+        assert_eq!(labels.len(), 1);
+        assert_eq!(labels[0].span, ::jdx_err::Span::new(5, 5));
+        assert_eq!(labels[0].message.as_deref(), Some("expected string"));
+        let src = labels[0].source.as_ref().expect("source attached");
+        assert_eq!(src.name(), "spec.kdl");
+        assert_eq!(src.text(), "name 12345");
+
+        let invalid_flag = UsageErr::InvalidFlag {
+            token: "--bad".into(),
+            reason: "unknown flag".into(),
+            span: crate::miette::SourceSpan::from(0..5),
+            input: "--bad".into(),
+        };
+        let labels = invalid_flag.labels();
+        assert_eq!(labels.len(), 1);
+        assert_eq!(labels[0].span, ::jdx_err::Span::new(0, 5));
+        assert_eq!(labels[0].message.as_deref(), Some("unknown flag"));
+        assert_eq!(
+            labels[0].source.as_ref().expect("source attached").text(),
+            "--bad"
+        );
+    }
+
+    #[cfg(feature = "jdx-err")]
+    #[test]
+    fn jdx_err_interop_preserves_kdl_syntax_diagnostics() {
+        use ::jdx_err::{Diagnostic, DiagnosticExt};
+
+        let source = "name broken\nflag --output {\n  arg \"unterminated\n}\n";
+        let error = source.parse::<crate::Spec>().unwrap_err();
+
+        assert_eq!(error.severity(), ::jdx_err::Severity::Error);
+        assert!(
+            error
+                .help()
+                .as_deref()
+                .is_some_and(|h| h.contains("You can make a string multi-line"))
+        );
+        let labels = error.labels();
+        assert_eq!(labels.len(), 1);
+        assert_eq!(labels[0].message.as_deref(), Some("not quoted string"));
+        let src = labels[0].source.as_ref().expect("source attached");
+        assert_eq!(src.text(), source);
+        let loc = src.line_col(labels[0].span.offset);
+        assert_eq!(loc.line, 3);
+        assert_eq!(loc.column, 7);
+
+        let report = error.into_report();
+        assert_eq!(report.labels().len(), 1);
+    }
+
+    #[cfg(feature = "jdx-err")]
+    #[test]
+    fn jdx_err_interop_preserves_kdl_file_source_name() {
+        use ::jdx_err::{Diagnostic, DiagnosticExt};
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("broken.usage.kdl");
+        std::fs::write(&path, "name \"ok\"\narg \"unterminated\n").unwrap();
+
+        let error = crate::Spec::parse_file(&path).unwrap_err();
+        let labels = error.labels();
+        assert_eq!(labels.len(), 1);
+        let src = labels[0].source.as_ref().expect("source attached");
+        assert_eq!(src.name(), path.to_string_lossy());
+        let loc = src.line_col(labels[0].span.offset);
+        assert_eq!(loc.line, 2);
+        assert_eq!(loc.column, 5);
+
+        let report = error.into_report();
+        let report_src = report.labels()[0].source.as_ref().expect("source attached");
+        assert_eq!(report_src.name(), path.to_string_lossy());
+    }
+
+    #[cfg(feature = "jdx-err")]
+    #[test]
+    fn jdx_err_interop_preserves_multiple_kdl_diagnostics() {
+        use ::jdx_err::{Diagnostic, DiagnosticExt};
+        use std::sync::Arc;
+
+        let input = Arc::new("first\nsecond\n".to_string());
+        let kdl_err = crate::kdl::KdlError {
+            input: input.clone(),
+            source_name: String::new(),
+            diagnostics: vec![
+                crate::kdl::KdlDiagnostic {
+                    input: input.clone(),
+                    source_name: String::new(),
+                    span: crate::miette::SourceSpan::from(0..5),
+                    message: Some("first error".into()),
+                    label: Some("bad first".into()),
+                    help: Some("fix first".into()),
+                    severity: crate::kdl::Severity::Error,
+                },
+                crate::kdl::KdlDiagnostic {
+                    input,
+                    source_name: String::new(),
+                    span: crate::miette::SourceSpan::from(6..12),
+                    message: Some("second error".into()),
+                    label: None,
+                    help: Some("fix second".into()),
+                    severity: crate::kdl::Severity::Warning,
+                },
+            ],
+        }
+        .with_source_name("multi.usage.kdl");
+        let err = UsageErr::KdlError(kdl_err);
+
+        assert_eq!(err.severity(), ::jdx_err::Severity::Error);
+        assert_eq!(err.help().as_deref(), Some("fix first"));
+        let labels = err.labels();
+        assert_eq!(labels.len(), 1);
+        assert_eq!(labels[0].message.as_deref(), Some("bad first"));
+        assert_eq!(
+            labels[0].source.as_ref().expect("source attached").name(),
+            "multi.usage.kdl"
+        );
+
+        let related = err.related();
+        assert_eq!(related.len(), 1);
+        assert_eq!(related[0].to_string(), "second error");
+        assert_eq!(related[0].severity(), ::jdx_err::Severity::Warning);
+        assert_eq!(related[0].help().as_deref(), Some("fix second"));
+        assert_eq!(
+            related[0].labels()[0].message.as_deref(),
+            Some("second error")
+        );
+        assert_eq!(
+            related[0].labels()[0]
+                .source
+                .as_ref()
+                .expect("related source attached")
+                .name(),
+            "multi.usage.kdl"
+        );
+
+        let report = err.into_report();
+        assert_eq!(report.labels().len(), 1);
+        assert_eq!(report.related_diagnostics().len(), 1);
+        assert_eq!(report.related_diagnostics()[0].to_string(), "second error");
     }
 }

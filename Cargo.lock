@@ -944,6 +944,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
+name = "jdx-err"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cdf6150648e230cd41f5b18062c9043c4d2ac3eb7e773f83d448a268665c3459"
+
+[[package]]
 name = "jiff"
 version = "0.2.46"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1100,16 +1106,6 @@ name = "memchr"
 version = "2.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
-
-[[package]]
-name = "miette"
-version = "7.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5f98efec8807c63c752b5bd61f862c165c115b0a35685bdcfd9238c7aeb592b7"
-dependencies = [
- "cfg-if",
- "unicode-width 0.1.14",
-]
 
 [[package]]
 name = "mio"
@@ -2199,12 +2195,6 @@ dependencies = [
 
 [[package]]
 name = "unicode-width"
-version = "0.1.14"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7dd6e30e90baa6f72411720665d41d89b9a3d039dc45b8faea1ddd07f617f6af"
-
-[[package]]
-name = "unicode-width"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557"
@@ -2299,8 +2289,8 @@ dependencies = [
  "indexmap 2.15.0",
  "insta",
  "itertools 0.16.0",
+ "jdx-err",
  "log",
- "miette",
  "num-traits",
  "pretty_assertions",
  "pulldown-cmark",
@@ -2312,7 +2302,7 @@ dependencies = [
  "tempfile",
  "tera",
  "thiserror",
- "unicode-width 0.2.3",
+ "unicode-width",
  "usage-argv",
  "usage-validation",
  "winnow",

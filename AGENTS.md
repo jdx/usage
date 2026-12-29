@@ -231,7 +231,7 @@ allowance — stop and ask instead of doing it.
 
 - `kdl`: KDL parser for spec files
 - `clap`: CLI parsing for the usage tool itself
-- `miette`: Error reporting with diagnostics
+- `jdx-err`: Optional diagnostic error reporting integration (`jdx-err` feature on `usage-lib`)
 - `tera`: Template engine for markdown docs
 - `insta`: Snapshot testing
 

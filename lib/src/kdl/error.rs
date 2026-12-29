@@ -12,6 +12,9 @@ pub struct KdlError {
 impl KdlError {
     pub(crate) fn with_source_name(mut self, source_name: impl Into<String>) -> Self {
         self.source_name = source_name.into();
+        for diagnostic in &mut self.diagnostics {
+            diagnostic.source_name = self.source_name.clone();
+        }
         self
     }
 
@@ -49,16 +52,48 @@ impl Display for KdlError {
 
 impl Error for KdlError {}
 
-#[cfg(feature = "miette")]
-impl ::miette::Diagnostic for KdlError {
-    fn related<'a>(
-        &'a self,
-    ) -> Option<Box<dyn Iterator<Item = &'a dyn ::miette::Diagnostic> + 'a>> {
-        Some(Box::new(
-            self.diagnostics
-                .iter()
-                .map(|diagnostic| diagnostic as &dyn ::miette::Diagnostic),
-        ))
+#[cfg(feature = "jdx-err")]
+impl ::jdx_err::Diagnostic for KdlError {
+    fn severity(&self) -> ::jdx_err::Severity {
+        self.diagnostics
+            .first()
+            .map_or(::jdx_err::Severity::Error, ::jdx_err::Diagnostic::severity)
+    }
+
+    fn help(&self) -> Option<std::borrow::Cow<'_, str>> {
+        self.diagnostics
+            .first()
+            .and_then(::jdx_err::Diagnostic::help)
+    }
+
+    fn labels(&self) -> Vec<::jdx_err::Label> {
+        self.diagnostics
+            .first()
+            .map(|diagnostic| {
+                let message = diagnostic
+                    .label
+                    .as_deref()
+                    .or(diagnostic.message.as_deref())
+                    .unwrap_or("here");
+                ::jdx_err::Label::primary(
+                    ::jdx_err::Span::new(diagnostic.span.offset(), diagnostic.span.len()),
+                    message,
+                )
+                .with_source(::jdx_err::Source::new(
+                    self.source_name.as_str(),
+                    diagnostic.input.as_str(),
+                ))
+            })
+            .into_iter()
+            .collect()
+    }
+
+    fn related(&self) -> Vec<&dyn ::jdx_err::Diagnostic> {
+        self.diagnostics
+            .iter()
+            .skip(1)
+            .map(|diagnostic| diagnostic as &dyn ::jdx_err::Diagnostic)
+            .collect()
     }
 }
 
@@ -73,6 +108,7 @@ pub enum Severity {
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct KdlDiagnostic {
     pub input: Arc<String>,
+    pub source_name: String,
     pub span: SourceSpan,
     pub message: Option<String>,
     pub label: Option<String>,
@@ -88,31 +124,35 @@ impl Display for KdlDiagnostic {
 
 impl Error for KdlDiagnostic {}
 
-#[cfg(feature = "miette")]
-impl ::miette::Diagnostic for KdlDiagnostic {
-    fn severity(&self) -> Option<::miette::Severity> {
-        Some(match self.severity {
-            Severity::Error => ::miette::Severity::Error,
-            Severity::Warning => ::miette::Severity::Warning,
-            Severity::Advice => ::miette::Severity::Advice,
-        })
+#[cfg(feature = "jdx-err")]
+impl ::jdx_err::Diagnostic for KdlDiagnostic {
+    fn severity(&self) -> ::jdx_err::Severity {
+        match self.severity {
+            Severity::Error => ::jdx_err::Severity::Error,
+            Severity::Warning => ::jdx_err::Severity::Warning,
+            Severity::Advice => ::jdx_err::Severity::Advice,
+        }
     }
 
-    fn help<'a>(&'a self) -> Option<Box<dyn Display + 'a>> {
-        self.help
-            .as_ref()
-            .map(|help| Box::new(help) as Box<dyn Display>)
+    fn help(&self) -> Option<std::borrow::Cow<'_, str>> {
+        self.help.as_deref().map(std::borrow::Cow::Borrowed)
     }
 
-    fn source_code(&self) -> Option<&dyn ::miette::SourceCode> {
-        Some(&self.input)
-    }
-
-    fn labels(&self) -> Option<Box<dyn Iterator<Item = ::miette::LabeledSpan> + '_>> {
-        let label = ::miette::LabeledSpan::at(
-            self.span.offset()..self.span.offset() + self.span.len(),
-            self.label.as_deref().unwrap_or("here"),
-        );
-        Some(Box::new(std::iter::once(label)))
+    fn labels(&self) -> Vec<::jdx_err::Label> {
+        let message = self
+            .label
+            .as_deref()
+            .or(self.message.as_deref())
+            .unwrap_or("here");
+        vec![
+            ::jdx_err::Label::primary(
+                ::jdx_err::Span::new(self.span.offset(), self.span.len()),
+                message,
+            )
+            .with_source(::jdx_err::Source::new(
+                self.source_name.as_str(),
+                self.input.as_str(),
+            )),
+        ]
     }
 }
