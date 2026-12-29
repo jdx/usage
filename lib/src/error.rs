@@ -402,6 +402,27 @@ mod tests {
         assert!(!report.related_diagnostics().is_empty());
     }
 
+    #[cfg(feature = "jdx-err")]
+    #[test]
+    fn jdx_err_interop_preserves_kdl_file_source_name() {
+        use ::jdx_err::Diagnostic;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("broken.usage.kdl");
+        std::fs::write(&path, "name \"ok\"\narg \"unterminated\n").unwrap();
+
+        let error = crate::Spec::parse_file(&path).unwrap_err();
+        let related = error.related();
+        assert!(!related.is_empty());
+        let labels = related[0].labels();
+        assert_eq!(labels.len(), 1);
+        let src = labels[0].source.as_ref().expect("source attached");
+        assert_eq!(src.name(), path.to_string_lossy());
+        let loc = src.line_col(labels[0].span.offset);
+        assert_eq!(loc.line, 2);
+        assert_eq!(loc.column, 5);
+    }
+
     #[cfg(feature = "miette")]
     #[test]
     fn miette_interop_preserves_diagnostic_codes() {

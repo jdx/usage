@@ -11,7 +11,11 @@ pub struct KdlError {
 
 impl KdlError {
     pub(crate) fn with_source_name(mut self, source_name: impl Into<String>) -> Self {
-        self.source_name = source_name.into();
+        let source_name = source_name.into();
+        for diagnostic in &mut self.diagnostics {
+            diagnostic.source_name = source_name.clone();
+        }
+        self.source_name = source_name;
         self
     }
 
@@ -83,6 +87,7 @@ pub enum Severity {
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct KdlDiagnostic {
     pub input: Arc<String>,
+    pub(crate) source_name: String,
     pub span: SourceSpan,
     pub message: Option<String>,
     pub label: Option<String>,
@@ -118,7 +123,10 @@ impl ::jdx_err::Diagnostic for KdlDiagnostic {
                 ::jdx_err::Span::new(self.span.offset(), self.span.len()),
                 self.label.as_deref().unwrap_or("here"),
             )
-            .with_source(::jdx_err::Source::new("", self.input.as_str())),
+            .with_source(::jdx_err::Source::new(
+                self.source_name.as_str(),
+                self.input.as_str(),
+            )),
         ]
     }
 }
