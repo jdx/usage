@@ -90,11 +90,19 @@ pub struct Position<'t> {
 /// out here", which is exactly the position being asked about. The walk stops at the first one
 /// and reports the state it reached, rather than discarding it the way a real parse must.
 pub fn walk<'t>(root: &'t Command<'t>, words: &[String]) -> Position<'t> {
-    walk_inner(root, words, None)
+    walk_inner::<{ crate::PARSER_FEATURES_ALL }>(root, words, None)
 }
 
 /// Walk a command line through an executable view's selected globals.
 pub fn walk_view<'t>(
+    root: &'t Command<'t>,
+    words: &[String],
+    view: &'t crate::spec::ViewMeta<'t>,
+) -> Position<'t> {
+    walk_view_with_features::<{ crate::PARSER_FEATURES_ALL }>(root, words, view)
+}
+
+fn walk_view_with_features<'t, const FEATURES: u32>(
     root: &'t Command<'t>,
     words: &[String],
     view: &'t crate::spec::ViewMeta<'t>,
@@ -110,7 +118,7 @@ pub fn walk_view<'t>(
         .collect();
     let count = route.len();
     projected.splice(0..0, route);
-    let mut position = walk_inner(root, &projected, Some(view));
+    let mut position = walk_inner::<FEATURES>(root, &projected, Some(view));
     let original_index = |index: usize| index.saturating_sub(count);
     position.command_start = original_index(position.command_start);
     position.external = position.external.map(original_index);
@@ -121,18 +129,18 @@ pub fn walk_view<'t>(
 }
 
 /// [`walk`] or [`walk_view`], by whether a view was selected.
-fn walk_for<'t>(
+fn walk_for<'t, const FEATURES: u32>(
     root: &'t Command<'t>,
     words: &[String],
     view: Option<&'t crate::spec::ViewMeta<'t>>,
 ) -> Position<'t> {
     match view {
-        Some(view) => walk_view(root, words, view),
-        None => walk(root, words),
+        Some(view) => walk_view_with_features::<FEATURES>(root, words, view),
+        None => walk_inner::<FEATURES>(root, words, None),
     }
 }
 
-fn walk_inner<'t>(
+fn walk_inner<'t, const FEATURES: u32>(
     root: &'t Command<'t>,
     words: &[String],
     view: Option<&'t crate::spec::ViewMeta<'t>>,
@@ -141,7 +149,7 @@ fn walk_inner<'t>(
     for word in words {
         argv.push(std::ffi::OsStr::new(word));
     }
-    let mut parser = Parser::for_completion(root, &argv);
+    let mut parser = Parser::<FEATURES>::for_completion_with_features(root, &argv);
     if let Some(view) = view {
         parser = parser.with_view(view);
     }
@@ -374,7 +382,7 @@ fn for_name_at<'a>(
 /// loses the view branches along with the call.
 #[doc(hidden)]
 #[inline]
-pub fn __usage_answer_request<'a>(
+pub fn __usage_answer_request<'a, const FEATURES: u32>(
     spec: &Spec<'a>,
     request: &CompletionRequest,
     view: Option<&'a crate::spec::ViewMeta<'a>>,
@@ -385,7 +393,7 @@ pub fn __usage_answer_request<'a>(
             // Walked here as well, because a `--candidates` request names a completer and says
             // nothing about where the cursor is — and the completer still wants the words its
             // own command was given.
-            let position = walk_for(spec.root.cmd, split.argv(), view);
+            let position = walk_for::<FEATURES>(spec.root.cmd, split.argv(), view);
             let words = split.argv();
             let path: Vec<(&Command<'_>, &[String])> = position
                 .path
@@ -407,7 +415,7 @@ pub fn __usage_answer_request<'a>(
                 files: None,
             }
         }
-        None => complete_inner(spec, split, view),
+        None => complete_inner::<FEATURES>(spec, split, view),
     };
     render_request(&answer, request)
 }
@@ -1559,7 +1567,7 @@ fn declared_files_at_cursor(
 /// Hidden things are never offered, in any branch. What is *not* here yet: the file fallback
 /// for a word nothing is known about, and the `run=` completions a spec can declare.
 pub fn complete<'a>(spec: &Spec<'a>, split: &Split) -> Completions<'a> {
-    complete_inner(spec, split, None)
+    complete_inner::<{ crate::PARSER_FEATURES_ALL }>(spec, split, None)
 }
 
 /// Complete through an executable view, omitting root globals it does not carry.
@@ -1568,15 +1576,15 @@ pub fn complete_view<'a>(
     split: &Split,
     view: &'a crate::spec::ViewMeta<'a>,
 ) -> Completions<'a> {
-    complete_inner(spec, split, Some(view))
+    complete_inner::<{ crate::PARSER_FEATURES_ALL }>(spec, split, Some(view))
 }
 
-fn complete_inner<'a>(
+fn complete_inner<'a, const FEATURES: u32>(
     spec: &Spec<'a>,
     split: &Split,
     view: Option<&'a crate::spec::ViewMeta<'a>>,
 ) -> Completions<'a> {
-    let position = walk_for(spec.root.cmd, split.argv(), view);
+    let position = walk_for::<FEATURES>(spec.root.cmd, split.argv(), view);
     // Past an external catch-all the cursor is inside another program's line, and these tables
     // describe none of it. The command that declared the catch-all still has subcommands, flags
     // and an unfilled positional to report, and every one of them would be an answer about the

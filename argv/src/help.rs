@@ -4008,7 +4008,28 @@ pub fn route_to<'t>(
     argv: &[&std::ffi::OsStr],
     cmd: &Command<'_>,
 ) -> Option<Vec<&'t Command<'t>>> {
-    let mut parser = crate::Parser::new(root, argv);
+    route_to_with_features::<{ crate::PARSER_FEATURES_ALL }>(root, argv, cmd)
+}
+
+#[doc(hidden)]
+pub fn route_to_with_features<'t, const FEATURES: u32>(
+    root: &'t Command<'t>,
+    argv: &[&std::ffi::OsStr],
+    cmd: &Command<'_>,
+) -> Option<Vec<&'t Command<'t>>> {
+    route_to_inner::<FEATURES>(root, argv, cmd, None)
+}
+
+fn route_to_inner<'t, const FEATURES: u32>(
+    root: &'t Command<'t>,
+    argv: &[&std::ffi::OsStr],
+    cmd: &Command<'_>,
+    view: Option<&ViewMeta<'_>>,
+) -> Option<Vec<&'t Command<'t>>> {
+    let mut parser = crate::Parser::<FEATURES>::with_features(root, argv);
+    if let Some(view) = view {
+        parser = parser.with_view(view);
+    }
     while let Some(event) = parser.next_event() {
         if event.is_err() {
             break;
@@ -4058,12 +4079,22 @@ pub fn route_to_view<'t>(
     cmd: &Command<'_>,
     view: &ViewMeta<'_>,
 ) -> Option<Vec<&'t Command<'t>>> {
+    route_to_view_with_features::<{ crate::PARSER_FEATURES_ALL }>(root, argv, cmd, view)
+}
+
+#[doc(hidden)]
+pub fn route_to_view_with_features<'t, const FEATURES: u32>(
+    root: &'t Command<'t>,
+    argv: &[&std::ffi::OsStr],
+    cmd: &Command<'_>,
+    view: &ViewMeta<'_>,
+) -> Option<Vec<&'t Command<'t>>> {
     let words = argv.get(1..).unwrap_or_default();
     let mut rewritten =
         Vec::with_capacity(words.len() + view.root.split_ascii_whitespace().count());
     rewritten.extend(view.root.split_ascii_whitespace().map(std::ffi::OsStr::new));
     rewritten.extend_from_slice(words);
-    route_to(root, &rewritten, cmd)
+    route_to_inner::<FEATURES>(root, &rewritten, cmd, Some(view))
 }
 
 /// The same page, for a command reached by a known route.
@@ -4271,8 +4302,20 @@ pub fn page(
     page: Page,
     style: Style,
 ) -> Option<String> {
+    page_with_features::<{ crate::PARSER_FEATURES_ALL }>(spec, root, argv, cmd, page, style)
+}
+
+#[doc(hidden)]
+pub fn page_with_features<const FEATURES: u32>(
+    spec: &Spec<'_>,
+    root: &Command<'_>,
+    argv: &[&std::ffi::OsStr],
+    cmd: &Command<'_>,
+    page: Page,
+    style: Style,
+) -> Option<String> {
     // The same page either way; only how the command is located differs.
-    let (path, chain) = match route_to(root, argv, cmd) {
+    let (path, chain) = match route_to_with_features::<FEATURES>(root, argv, cmd) {
         Some(route) => route_context(spec, &route)?,
         None => find(spec, cmd)?,
     };
@@ -4304,7 +4347,58 @@ pub fn page_view(
     page: Page,
     style: Style,
 ) -> Option<String> {
-    match route_to_view(root, argv, cmd, view) {
+    page_view_with_features::<{ crate::PARSER_FEATURES_ALL }>(
+        spec, root, argv, cmd, view, page, style,
+    )
+}
+
+fn find_cmd_under<'t>(
+    here: &'t Command<'t>,
+    target: &Command<'_>,
+    route: &mut Vec<&'t Command<'t>>,
+) -> bool {
+    if core::ptr::eq(here, target) {
+        return true;
+    }
+    for &sub in here.subcommands {
+        route.push(sub);
+        if find_cmd_under(sub, target, route) {
+            return true;
+        }
+        route.pop();
+    }
+    false
+}
+
+/// Fallback route for a command inside `view`'s promoted subtree when `argv` could not be
+/// re-routed through the parser (for example when an omitted root global stopped the walk).
+fn fallback_view_route<'t>(
+    root: &'t Command<'t>,
+    cmd: &Command<'_>,
+    view: &ViewMeta<'_>,
+) -> Option<Vec<&'t Command<'t>>> {
+    let mut route = vec![root];
+    let mut here = root;
+    for segment in view.root.split_ascii_whitespace() {
+        here = crate::find_named(here, segment.as_bytes())?;
+        route.push(here);
+    }
+    find_cmd_under(here, cmd, &mut route).then_some(route)
+}
+
+#[doc(hidden)]
+pub fn page_view_with_features<const FEATURES: u32>(
+    spec: &Spec<'_>,
+    root: &Command<'_>,
+    argv: &[&std::ffi::OsStr],
+    cmd: &Command<'_>,
+    view: &ViewMeta<'_>,
+    page: Page,
+    style: Style,
+) -> Option<String> {
+    let route = route_to_view_with_features::<FEATURES>(root, argv, cmd, view)
+        .or_else(|| fallback_view_route(root, cmd, view));
+    match route {
         Some(route) => match page {
             Page::Short => render_view_at_styled(spec, &route, view, false, style),
             Page::Long => render_view_at_styled(spec, &route, view, true, style),
@@ -5511,6 +5605,98 @@ mod style_tests {
 
         let resolved = default_visible_child(&spec, &root_meta).expect("a default is resolved");
         assert_eq!(resolved.cmd.name, "install");
+    }
+
+    #[test]
+    fn route_to_view_respects_view_global_filter() {
+        let root_config = Flag {
+            key: 1,
+            name: "config",
+            longs: &["config"],
+            global: true,
+            ..Flag::VALUE
+        };
+        let run = Command {
+            name: "run",
+            ..Command::EMPTY
+        };
+        let tool = Command {
+            name: "tool",
+            subcommands: &[&run],
+            ..Command::EMPTY
+        };
+        let root = Command {
+            name: "app",
+            flags: &[&root_config],
+            subcommands: &[&tool],
+            ..Command::EMPTY
+        };
+        let omitted_view = ViewMeta {
+            id: "tool-view",
+            name: "tool-view",
+            bin: "tool-view",
+            root: "tool",
+            all_globals: false,
+            globals: &[],
+        };
+        let carried_view = ViewMeta {
+            globals: &["--config"],
+            ..omitted_view
+        };
+        let argv =
+            ["tool-view", "--config", "file.toml", "run", "--help"].map(std::ffi::OsStr::new);
+        assert!(
+            super::route_to_view(&root, &argv, &run, &omitted_view).is_none(),
+            "omitted root global must stop routing before run"
+        );
+        let carried = super::route_to_view(&root, &argv, &run, &carried_view)
+            .expect("carried root global should route to run");
+        assert_eq!(
+            carried.iter().map(|c| c.name).collect::<Vec<_>>(),
+            ["app", "tool", "run"]
+        );
+
+        let root_config_meta = FlagMeta {
+            flag: &root_config,
+            ..FlagMeta::EMPTY
+        };
+        let run_meta = CommandMeta {
+            cmd: &run,
+            ..CommandMeta::EMPTY
+        };
+        let tool_meta = CommandMeta {
+            cmd: &tool,
+            subcommands: &[&run_meta],
+            ..CommandMeta::EMPTY
+        };
+        let root_meta = CommandMeta {
+            cmd: &root,
+            flags: &[root_config_meta],
+            subcommands: &[&tool_meta],
+            ..CommandMeta::EMPTY
+        };
+        let spec = Spec {
+            root: &root_meta,
+            ..Spec::EMPTY
+        };
+        let page = super::page_view(
+            &spec,
+            &root,
+            &argv,
+            &run,
+            &omitted_view,
+            super::Page::Short,
+            super::Style::PLAIN,
+        )
+        .expect("view fallback page renders");
+        assert!(
+            page.contains("Usage: tool-view run"),
+            "fallback should stay scoped to view: {page}"
+        );
+        assert!(
+            !page.contains("--config"),
+            "fallback must not leak omitted root global: {page}"
+        );
     }
 }
 #[cfg(test)]

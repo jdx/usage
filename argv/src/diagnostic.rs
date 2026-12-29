@@ -594,14 +594,14 @@ fn group_member_shown(meta: Option<&CommandMeta<'_>>, selector: &str) -> String 
 /// the one path this crate promises not to, so [`Error::InvalidChoice`] names the argument and
 /// stops. Recovering it here is what that promise assumes — the diagnostics are a layer that may
 /// do the work, and by the time one is being written the parse has already failed.
-fn value_bound_to(
+fn value_bound_to<const FEATURES: u32>(
     root: &Command<'_>,
     argv: &[&std::ffi::OsStr],
     name: &str,
     refused: &[&str],
     view: Option<&ViewMeta<'_>>,
 ) -> Option<String> {
-    let mut parser = crate::Parser::new(root, argv);
+    let mut parser = crate::Parser::<FEATURES>::with_features(root, argv);
     if let Some(view) = view {
         parser = parser.with_view(view);
     }
@@ -642,13 +642,13 @@ fn value_bound_to(
 /// how `ex beta shared --betaglobl` came back describing `ex alpha shared`, suggesting alpha's
 /// globals and not beta's. The route is the only thing that tells the two apart, so the route is
 /// what gets carried.
-fn path_taken<'t>(
+fn path_taken<'t, const FEATURES: u32>(
     root: &'t Command<'t>,
     argv: &[&std::ffi::OsStr],
     view: Option<&'t ViewMeta<'t>>,
 ) -> Vec<&'t Command<'t>> {
     let mut path = vec![root];
-    let mut parser = crate::Parser::new(root, argv);
+    let mut parser = crate::Parser::<FEATURES>::with_features(root, argv);
     if let Some(view) = view {
         parser = parser.with_view(view);
     }
@@ -897,7 +897,13 @@ pub fn report_view<'a>(
         code: code(error),
         subject: subject(error),
         location,
-        rendered: render_projected(spec, &rewritten, error, Style::PLAIN, view),
+        rendered: render_projected::<{ crate::PARSER_FEATURES_ALL }>(
+            spec,
+            &rewritten,
+            error,
+            Style::PLAIN,
+            view,
+        ),
     }
 }
 
@@ -913,7 +919,17 @@ pub fn render(
     error: &Error<'_, '_>,
     style: Style,
 ) -> String {
-    render_plain(spec, argv, error, style)
+    render_with_features::<{ crate::PARSER_FEATURES_ALL }>(spec, argv, error, style)
+}
+
+#[doc(hidden)]
+pub fn render_with_features<const FEATURES: u32>(
+    spec: &Spec<'_>,
+    argv: &[&std::ffi::OsStr],
+    error: &Error<'_, '_>,
+    style: Style,
+) -> String {
+    render_plain::<FEATURES>(spec, argv, error, style)
 }
 
 /// Render the deprecations a command line used, the way a user should read them.
@@ -958,25 +974,42 @@ pub fn render_view<'a>(
     style: Style,
     view: &'a ViewMeta<'a>,
 ) -> String {
+    render_view_with_features::<{ crate::PARSER_FEATURES_ALL }>(spec, argv, error, style, view)
+}
+
+#[doc(hidden)]
+pub fn render_view_with_features<'a, const FEATURES: u32>(
+    spec: &'a Spec<'a>,
+    argv: &[&std::ffi::OsStr],
+    error: &Error<'_, '_>,
+    style: Style,
+    view: &'a ViewMeta<'a>,
+) -> String {
     let (rewritten, _) = view_argv(argv, view);
-    render_projected(spec, &rewritten, error, style, view)
+    render_projected::<FEATURES>(spec, &rewritten, error, style, view)
 }
 
 /// The route a view-less render takes: resolve the command the words reached, then describe it.
-fn render_plain(
+fn render_plain<const FEATURES: u32>(
     spec: &Spec<'_>,
     argv: &[&std::ffi::OsStr],
     error: &Error<'_, '_>,
     style: Style,
 ) -> String {
-    let taken = path_taken(spec.root.cmd, argv, None);
+    let taken = path_taken::<FEATURES>(spec.root.cmd, argv, None);
     // The root starts the path, so this is never the fallback.
     let cmd = taken.last().copied().unwrap_or(spec.root.cmd);
     let resolved = resolve(spec, &taken);
     let resolved = resolved
         .as_ref()
         .map(|(names, chain)| (&names[..], &chain[..]));
-    describe(spec, spec.root.cmd, argv, error, style, None, cmd, resolved)
+    let invalid_choice = match error {
+        Error::InvalidChoice { name, choices } => {
+            value_bound_to::<FEATURES>(spec.root.cmd, argv, name, choices, None)
+        }
+        _ => None,
+    };
+    describe(spec, argv, error, style, cmd, resolved, invalid_choice)
 }
 
 /// The same through a view, which first projects the promoted command into the root it is shown
@@ -984,7 +1017,7 @@ fn render_plain(
 ///
 /// Kept apart from [`render_plain`] so that a CLI declaring no views, whose generated code only
 /// ever reaches that one, carries none of the projection.
-fn render_projected<'a>(
+fn render_projected<'a, const FEATURES: u32>(
     spec: &'a Spec<'a>,
     argv: &[&std::ffi::OsStr],
     error: &Error<'_, '_>,
@@ -992,7 +1025,7 @@ fn render_projected<'a>(
     view: &'a ViewMeta<'a>,
 ) -> String {
     let canonical_spec = spec;
-    let taken = path_taken(spec.root.cmd, argv, Some(view));
+    let taken = path_taken::<FEATURES>(spec.root.cmd, argv, Some(view));
     // The root starts the path, so this is never the fallback.
     let cmd = taken.last().copied().unwrap_or(spec.root.cmd);
     let mut resolved = resolve(spec, &taken);
@@ -1037,16 +1070,13 @@ fn render_projected<'a>(
     let resolved = resolved
         .as_ref()
         .map(|(names, chain)| (&names[..], &chain[..]));
-    describe(
-        spec,
-        canonical_spec.root.cmd,
-        argv,
-        error,
-        style,
-        Some(view),
-        cmd,
-        resolved,
-    )
+    let invalid_choice = match error {
+        Error::InvalidChoice { name, choices } => {
+            value_bound_to::<FEATURES>(canonical_spec.root.cmd, argv, name, choices, Some(view))
+        }
+        _ => None,
+    };
+    describe(spec, argv, error, style, cmd, resolved, invalid_choice)
 }
 
 /// An `error: …` line written as a template, as [`Style::put_template`] reads one.
@@ -1088,13 +1118,12 @@ fn listed_line(out: &mut String, style: Style, text: &str) {
 #[allow(clippy::too_many_arguments)]
 fn describe(
     spec: &Spec<'_>,
-    canonical_root: &Command<'_>,
     argv: &[&std::ffi::OsStr],
     error: &Error<'_, '_>,
     style: Style,
-    view: Option<&ViewMeta<'_>>,
     cmd: &Command<'_>,
     resolved: Option<(&[&str], &[&CommandMeta<'_>])>,
+    invalid_choice: Option<String>,
 ) -> String {
     use Ink::{Invalid, Literal, Plain};
 
@@ -1245,10 +1274,9 @@ fn describe(
             push_all(&mut wanted, &[dashes, spelled, joint, value, ">"]);
             error_with(&mut out, style, template, &[(Invalid, &wanted)]);
         }
-        Error::InvalidChoice { name, choices } => {
+        Error::InvalidChoice { choices, .. } => {
             with_usage = false;
-            let typed = value_bound_to(canonical_root, argv, name, choices, view);
-            match typed.as_deref() {
+            match invalid_choice.as_deref() {
                 Some(value) => error_with(
                     &mut out,
                     style,
@@ -1270,7 +1298,7 @@ fn describe(
                 style.put(&mut out, Ink::Valid, choice);
             }
             push_all(&mut out, &["]\n"]);
-            if let Some(typed) = typed {
+            if let Some(typed) = invalid_choice {
                 tip(&mut out, style, "value", "", &nearest(&typed, choices));
             }
         }
