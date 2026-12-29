@@ -134,21 +134,10 @@ pub fn emit(cli: &Cli) -> TokenStream {
     let unknown_flags = unknown_flags_tokens(cli);
 
     let default_subcommand = option_str(cli.default_subcommand.as_deref());
-    let default_subcommand_flags = cli.default_subcommand_flags;
-    let default_subcommand_on_empty = cli.default_subcommand_on_empty;
     let default_subcommand_help = cli.default_subcommand_help;
     let multicall = cli.multicall;
     let no_binary_name = cli.no_binary_name;
-    let arg_required_else_help = cli.arg_required_else_help;
-    let dont_delimit_trailing_values = cli.dont_delimit_trailing_values;
     let args_override_self = cli.args_override_self;
-    let subcommand_negates_reqs = cli.subcommand_negates_reqs;
-    let args_conflicts_with_subcommands = cli.args_conflicts_with_subcommands;
-    let subcommand_precedence_over_arg = cli.subcommand_precedence_over_arg;
-    let allow_missing_positional = cli.allow_missing_positional;
-    let disable_help_flag = cli.disable_help_flag;
-    let disable_help_subcommand = cli.disable_help_subcommand;
-    let disable_version_flag = cli.disable_version_flag;
     let subcommand_help_heading = option_str(cli.subcommand_help_heading.as_deref());
     let subcommand_value_name = option_str(cli.subcommand_value_name.as_deref());
     let next_line_help = cli.next_line_help;
@@ -188,16 +177,6 @@ pub fn emit(cli: &Cli) -> TokenStream {
     let headings = headings_table(&cli.headings);
     let root_key = key_ident("COMMAND", None);
     let keys = key_consts(&cli.fingerprint, flags.len(), args.len());
-    let flag_tables = flags.iter().enumerate().map(|(i, f)| flag_table(i, f));
-    let arg_tables = args.iter().enumerate().map(|(i, f)| arg_table(i, f));
-    let flag_metas = flags
-        .iter()
-        .enumerate()
-        .map(|(i, f)| flag_meta(cli, i, f, &cli.ident));
-    let arg_metas = args
-        .iter()
-        .enumerate()
-        .map(|(i, f)| arg_meta(cli, i, f, &cli.ident));
     let clause_field = cli.fields.iter().find_map(|field| {
         let Kind::Clause { ty, separator } = &field.kind else {
             return None;
@@ -218,8 +197,8 @@ pub fn emit(cli: &Cli) -> TokenStream {
                 key: 0,
                 name: #name,
                 separator: #separator,
-                flags: <#ty as usage_argv::spec::CommandArgs>::COMMAND.flags,
-                args: <#ty as usage_argv::spec::CommandArgs>::COMMAND.args,
+                flag_tables: <#ty as usage_argv::spec::CommandArgs>::COMMAND.flag_tables,
+                arg_tables: <#ty as usage_argv::spec::CommandArgs>::COMMAND.arg_tables,
             }))
         })
         .unwrap_or_else(|| quote!(::core::option::Option::None));
@@ -232,8 +211,8 @@ pub fn emit(cli: &Cli) -> TokenStream {
                 separator: #separator,
                 help: ::core::option::Option::None,
                 long_help: ::core::option::Option::None,
-                flags: <#ty as usage_argv::spec::CommandArgs>::META.flags,
-                args: <#ty as usage_argv::spec::CommandArgs>::META.args,
+                flag_meta_tables: <#ty as usage_argv::spec::CommandArgs>::META.flag_meta_tables,
+                arg_meta_tables: <#ty as usage_argv::spec::CommandArgs>::META.arg_meta_tables,
                 canonical_selector: <#ty as usage_argv::spec::CommandArgs>::canonical_selector,
             }))
         })
@@ -242,31 +221,14 @@ pub fn emit(cli: &Cli) -> TokenStream {
         .filter(|(_, _, separator)| separator.is_none())
         .map(|(_, ty, _)| {
             quote! {
-                const _: () = {
-                    const INNER: &usage_argv::Command<'static> =
-                        <#ty as usage_argv::spec::CommandArgs>::COMMAND;
-                    assert!(
-                        INNER.args.len() == 1,
-                        "an implicit clause needs exactly one positional argument",
-                    );
-                    assert!(
-                        INNER.args[0].required && !INNER.args[0].var,
-                        "an implicit clause positional must be required and non-variadic",
-                    );
-                    assert!(
-                        INNER.subcommands.is_empty(),
-                        "an implicit clause cannot contain subcommands",
-                    );
-                    assert!(
-                        INNER.args[0].sigil.is_none(),
-                        "an implicit clause positional cannot use a sigil",
-                    );
-                };
+                const _: () = usage_argv::assert_implicit_clause(
+                    <#ty as usage_argv::spec::CommandArgs>::COMMAND,
+                );
             }
         });
 
-    // Both the plain slices and, when a field is flattened, the joined arrays.
-    let tables = tables(cli);
+    // Both the plain chunk tables and, when a field is flattened, the joined table slices.
+    let tables = tables(cli, &cli.ident);
     let table_decls = &tables.decls;
     let meta_table_decls = &tables.meta_decls;
     let (group_meta_decl, group_meta_table_ref) = group_meta_table(cli);
@@ -313,10 +275,7 @@ pub fn emit(cli: &Cli) -> TokenStream {
         .as_ref()
         .map(|p| p.default.clone())
         .unwrap_or_default();
-    let sub_external = parts
-        .as_ref()
-        .map(|p| p.external.clone())
-        .unwrap_or_default();
+    let sub_external = parts.as_ref().map(|p| p.external.clone());
     let sub_metas = parts.as_ref().map(|p| p.metas.clone()).unwrap_or_default();
     let sub_build = parts.as_ref().map(|p| p.build.clone()).unwrap_or_default();
     let sub_default_view_build = parts
@@ -895,6 +854,8 @@ pub fn emit(cli: &Cli) -> TokenStream {
         })
         .collect();
     let has_version = cli.version.is_some() || cli.long_version.is_some();
+    let root_bits = command_bits_tokens(cli, has_version, sub_external.as_ref());
+    let root_meta_bits = command_meta_bits_tokens(false, cli.args_override_self);
     let runtime_version = cli
         .runtime_version
         .as_ref()
@@ -1085,34 +1046,18 @@ pub fn emit(cli: &Cli) -> TokenStream {
 
             #flatten_checks
             #keys
-            #(#flag_tables)*
-            #(#arg_tables)*
             #table_decls
 
             pub static ROOT: usage_argv::Command = usage_argv::Command {
-                // Only where a version was declared, which is when clap adds the flag: a
-                // `--version` that answers with nothing is worse than one that is not there.
-                version: #has_version,
                 unknown_flags: #unknown_flags,
-                arg_required_else_help: #arg_required_else_help,
-                subcommand_negates_reqs: #subcommand_negates_reqs,
-                args_conflicts_with_subcommands: #args_conflicts_with_subcommands,
-                subcommand_precedence_over_arg: #subcommand_precedence_over_arg,
-                allow_missing_positional: #allow_missing_positional,
-                disable_help_flag: #disable_help_flag,
-                disable_help_subcommand: #disable_help_subcommand,
-                disable_version_flag: #disable_version_flag,
-                dont_delimit_trailing_values: #dont_delimit_trailing_values,
+                bits: #root_bits,
                 name: #name,
                 key: #root_key,
-                flags: #flag_table_ref,
-                args: #arg_table_ref,
+                flag_tables: #flag_table_ref,
+                arg_tables: #arg_table_ref,
                 clause: #clause_table,
                 #sub_commands
                 #sub_default
-                default_subcommand_flags: #default_subcommand_flags,
-                default_subcommand_on_empty: #default_subcommand_on_empty,
-                #sub_external
                 ..usage_argv::Command::EMPTY
             };
 
@@ -1126,8 +1071,6 @@ pub fn emit(cli: &Cli) -> TokenStream {
             #implicit_clause_assertions
             const _: () = usage_argv::assert_clause_flag_spellings(&ROOT);
 
-            #(#flag_metas)*
-            #(#arg_metas)*
             #meta_table_decls
 
             #group_meta_decl
@@ -1138,9 +1081,9 @@ pub fn emit(cli: &Cli) -> TokenStream {
                 cmd: &ROOT,
                 about: #about,
                 long_about: #long_about,
-                args_override_self: #args_override_self,
-                flags: #flag_meta_table_ref,
-                args: #arg_meta_table_ref,
+                bits: #root_meta_bits,
+                flag_meta_tables: #flag_meta_table_ref,
+                arg_meta_tables: #arg_meta_table_ref,
                 groups: #group_meta_table_ref,
                 flatten_groups: #flatten_group_table_ref,
                 // Built as a constant so `shared` can swap an empty one for the single static
@@ -1294,16 +1237,16 @@ pub fn emit(cli: &Cli) -> TokenStream {
                     // scope: `mise config --help` is a question about `config`, and the parser
                     // is what knows how deep the words reached.
                     if let usage_argv::Event::Flag { flag, .. } = &__usage_event {
-                        if usage_argv::is_help_flag(flag) {
-                            if flag.action == usage_argv::ArgAction::HelpAll {
+                        if usage_argv::is_help_flag(*flag) {
+                            if flag.action() == usage_argv::ArgAction::HelpAll {
                                 return ::std::result::Result::Err(usage_argv::Error::HelpAll {
                                     cmd: __usage_parser.command(),
                                 });
                             }
-                            let long = match flag.action {
+                            let long = match flag.action() {
                                 usage_argv::ArgAction::HelpShort => false,
                                 usage_argv::ArgAction::HelpLong => true,
-                                usage_argv::ArgAction::Help => !flag.longs.is_empty(),
+                                usage_argv::ArgAction::Help => !flag.longs().is_empty(),
                                 _ => false,
                             };
                             return ::std::result::Result::Err(usage_argv::Error::Help {
@@ -1313,10 +1256,10 @@ pub fn emit(cli: &Cli) -> TokenStream {
                         }
                         // Same shape, and for the same reason: a question rather than a
                         // failure, answered by whoever knows the version string.
-                        if usage_argv::is_version_flag(flag) {
+                        if usage_argv::is_version_flag(*flag) {
                             return ::std::result::Result::Err(
                                 usage_argv::Error::Version {
-                                    long: !flag.longs.is_empty(),
+                                    long: !flag.longs().is_empty(),
                                 },
                             );
                         }
@@ -1327,7 +1270,7 @@ pub fn emit(cli: &Cli) -> TokenStream {
                     apply(partial, &__usage_event);
                 }
 
-                if __usage_parser.command().arg_required_else_help
+                if __usage_parser.command().arg_required_else_help()
                     && __usage_parser.command_start() == argv.len()
                 {
                     return ::std::result::Result::Err(usage_argv::Error::MissingArgsHelp {
@@ -2229,10 +2172,131 @@ fn completion_fns(cli: &Cli) -> (TokenStream, TokenStream) {
     (functions, intercept)
 }
 
-fn flag_table(i: usize, field: &Field) -> TokenStream {
-    let name = format_ident!("FLAG_{i}");
+/// Compile-time deduplicating string table for compact `StrSpan` emission.
+struct StrTable {
+    buf: String,
+    seen: std::collections::HashMap<String, (u32, u16)>,
+}
+
+impl StrTable {
+    fn new() -> Self {
+        Self {
+            buf: String::from("\0"),
+            seen: std::collections::HashMap::new(),
+        }
+    }
+
+    fn push(&mut self, value: &str) -> TokenStream {
+        if let Some(&(offset, len)) = self.seen.get(value) {
+            return quote!(usage_argv::StrSpan::new(#offset, #len));
+        }
+        let offset = u32::try_from(self.buf.len()).expect("string table exceeds 4 GiB");
+        let len = u16::try_from(value.len()).expect("string entry exceeds 65535 bytes");
+        self.buf.push_str(value);
+        self.seen.insert(value.to_string(), (offset, len));
+        quote!(usage_argv::StrSpan::new(#offset, #len))
+    }
+
+    fn push_opt(&mut self, value: Option<&str>) -> TokenStream {
+        match value {
+            Some(s) => self.push(s),
+            None => quote!(usage_argv::StrSpan::NONE),
+        }
+    }
+
+    fn push_list<S: AsRef<str>>(&mut self, items: &[S]) -> TokenStream {
+        if items.is_empty() {
+            return quote!(usage_argv::StrSpan::NONE);
+        }
+        let mut encoded = String::new();
+        for item in items {
+            let s = item.as_ref();
+            let len = s.len();
+            assert!(
+                len <= u16::MAX as usize,
+                "string list item exceeds 65535 bytes"
+            );
+            let code = if len >= 0xD800 { len + 0x800 } else { len };
+            encoded.push(char::from_u32(code as u32).expect("valid Unicode scalar"));
+            encoded.push_str(s);
+        }
+        self.push(&encoded)
+    }
+
+    fn push_shorts(&mut self, shorts: &[char]) -> TokenStream {
+        if shorts.is_empty() {
+            return quote!(usage_argv::StrSpan::NONE);
+        }
+        let s: String = shorts.iter().map(|c| char::from(*c as u8)).collect();
+        self.push(&s)
+    }
+
+    fn literal(&self) -> &str {
+        &self.buf
+    }
+}
+
+fn command_bits_tokens(
+    cli: &Cli,
+    has_version: bool,
+    sub_external: Option<&TokenStream>,
+) -> TokenStream {
+    let mut bits: u16 = 0;
+    if cli.default_subcommand_flags {
+        bits |= 1 << 0;
+    }
+    if cli.default_subcommand_on_empty {
+        bits |= 1 << 1;
+    }
+    if cli.arg_required_else_help {
+        bits |= 1 << 3;
+    }
+    if cli.subcommand_negates_reqs {
+        bits |= 1 << 4;
+    }
+    if cli.args_conflicts_with_subcommands {
+        bits |= 1 << 5;
+    }
+    if cli.subcommand_precedence_over_arg {
+        bits |= 1 << 6;
+    }
+    if cli.allow_missing_positional {
+        bits |= 1 << 7;
+    }
+    if cli.dont_delimit_trailing_values {
+        bits |= 1 << 8;
+    }
+    if has_version {
+        bits |= 1 << 9;
+    }
+    if cli.disable_help_flag {
+        bits |= 1 << 10;
+    }
+    if cli.disable_help_subcommand {
+        bits |= 1 << 11;
+    }
+    if cli.disable_version_flag {
+        bits |= 1 << 12;
+    }
+    match sub_external {
+        Some(ext) => quote!(#bits | if #ext { usage_argv::CMD_EXTERNAL_SUBCOMMAND } else { 0 }),
+        None => quote!(#bits),
+    }
+}
+
+fn command_meta_bits_tokens(hide: bool, args_override_self: bool) -> u8 {
+    let mut bits: u8 = 0;
+    if hide {
+        bits |= 1 << 0;
+    }
+    if args_override_self {
+        bits |= 1 << 1;
+    }
+    bits
+}
+
+fn flag_entry(i: usize, field: &Field, strtab: &mut StrTable) -> TokenStream {
     let key = key_ident("FLAG", Some(i));
-    let field_name = &field.name;
     let binding_key = binding_hash(field);
     let Kind::Flag {
         longs,
@@ -2245,41 +2309,63 @@ fn flag_table(i: usize, field: &Field) -> TokenStream {
     else {
         unreachable!("filtered by the caller");
     };
-    let shorts: Vec<u8> = shorts.iter().map(|c| *c as u8).collect();
-    let negate = option_str(negate.as_deref());
+    // Omit explicit name when it equals longs[0]: FlagRef::name() falls back to longs[0].
+    let name_span = if longs.first().map(String::as_str) == Some(field.name.as_str())
+        || field.name.is_empty()
+    {
+        quote!(usage_argv::StrSpan::NONE)
+    } else {
+        strtab.push(&field.name)
+    };
+    let longs_span = strtab.push_list(longs);
+    let shorts_span = strtab.push_shorts(shorts);
+    let negate_span = strtab.push_opt(negate.as_deref());
+    let value_terminator_span = strtab.push_opt(field.value_terminator.as_deref());
+    let default_missing_span = strtab.push_opt(field.default_missing.as_deref());
+
     let takes_value = field.takes_value();
-    // The bound on one occurrence's values. A repeatable flag's bound counts occurrences
-    // instead, which no single token can decide, so that one stays a post-binding check.
-    let var_max = match field.value_var_max.filter(|_| *variadic) {
-        Some(max) => {
-            // Saturating, not `as`: on a 64-bit target a bound above `u32::MAX` would
-            // narrow, and `4294967296` narrows to zero — a limit of "none" read as a limit
-            // of "stop immediately". A variadic bounded above four billion is unbounded in
-            // every practical sense, so clamping says the same thing safely.
-            let max = u32::try_from(max).unwrap_or(u32::MAX);
-            quote!(::std::option::Option::Some(#max))
-        }
-        None => quote!(::std::option::Option::None),
+    let value_optional = field.optional_value_type || field.default_missing.is_some();
+    let (has_var_max, var_max) = match field.value_var_max.filter(|_| *variadic) {
+        Some(max) => (true, u32::try_from(max).unwrap_or(u32::MAX)),
+        None => (false, 0u32),
+    };
+    let (has_delimiter, delimiter) = match field.delimiter.filter(char::is_ascii).map(|d| d as u8) {
+        Some(byte) => (true, byte),
+        None => (false, 0u8),
     };
 
-    let table_delimiter = table_delimiter(field);
-    let allow_hyphen_values = field.allow_hyphen_values;
-    let allow_negative_numbers = field.allow_negative_numbers;
-    let value_terminator = match field.value_terminator.as_deref() {
-        Some(value) => quote!(::core::option::Option::Some(#value.as_bytes())),
-        None => quote!(::core::option::Option::None),
-    };
-    let require_equals = field.require_equals;
-    let bool_value = field.bool_value;
-    // `value_optional` can be a presentation-only declaration for clap/spec
-    // compatibility. Only a nested Option can represent a genuinely bare value
-    // in the typed result; `default_missing` turns the bare form into a value
-    // before binding.
-    let value_optional = field.optional_value_type || field.default_missing.is_some();
-    let default_missing = match field.default_missing.as_deref() {
-        Some(value) => quote!(::core::option::Option::Some(#value.as_bytes())),
-        None => quote!(::core::option::Option::None),
-    };
+    let mut bits: u16 = 0;
+    if takes_value {
+        bits |= 1 << 0;
+    }
+    if *variadic {
+        bits |= 1 << 1;
+    }
+    if field.allow_hyphen_values {
+        bits |= 1 << 2;
+    }
+    if field.allow_negative_numbers {
+        bits |= 1 << 3;
+    }
+    if field.require_equals {
+        bits |= 1 << 4;
+    }
+    if value_optional {
+        bits |= 1 << 5;
+    }
+    if field.bool_value {
+        bits |= 1 << 6;
+    }
+    if *global {
+        bits |= 1 << 7;
+    }
+    if has_var_max {
+        bits |= 1 << 8;
+    }
+    if has_delimiter {
+        bits |= 1 << 9;
+    }
+
     let action = match field.action {
         crate::model::ArgAction::Set => quote!(usage_argv::ArgAction::Set),
         crate::model::ArgAction::Help => quote!(usage_argv::ArgAction::Help),
@@ -2292,27 +2378,20 @@ fn flag_table(i: usize, field: &Field) -> TokenStream {
         crate::model::ArgAction::Version => quote!(usage_argv::ArgAction::Version),
     };
     quote! {
-        pub static #name: usage_argv::Flag = usage_argv::Flag {
+        usage_argv::Flag {
             key: #key,
             binding_key: #binding_key,
-            name: #field_name,
-            longs: &[#(#longs),*],
-            shorts: &[#(#shorts),*],
-            negate: #negate,
-            takes_value: #takes_value,
-            variadic: #variadic,
+            name: #name_span,
+            longs: #longs_span,
+            shorts: #shorts_span,
+            negate: #negate_span,
+            value_terminator: #value_terminator_span,
+            default_missing: #default_missing_span,
             var_max: #var_max,
-            delimiter: #table_delimiter,
-            allow_hyphen_values: #allow_hyphen_values,
-            allow_negative_numbers: #allow_negative_numbers,
-            value_terminator: #value_terminator,
-            require_equals: #require_equals,
-            value_optional: #value_optional,
-            bool_value: #bool_value,
-            default_missing: #default_missing,
-            global: #global,
+            bits: #bits,
+            delimiter: #delimiter,
             action: #action,
-        };
+        }
     }
 }
 
@@ -2459,69 +2538,62 @@ fn hash_binding_part(hash: &mut u64, label: &[u8], value: Option<&[u8]>) {
     }
 }
 
-/// The delimiter as the parser tables want it: a byte, or nothing.
-///
-/// Validated to one byte where the attribute is read, so a `char` that does not fit is
-/// already impossible here rather than silently truncated.
-fn table_delimiter(field: &Field) -> TokenStream {
-    // ASCII, matching the rule the attribute enforces: splitting is by byte, and a
-    // separator that is one byte as a scalar but two as UTF-8 would match the continuation
-    // bytes inside unrelated characters.
-    match field.delimiter.filter(char::is_ascii).map(|d| d as u8) {
-        Some(byte) => quote!(::std::option::Option::Some(#byte)),
-        None => quote!(::std::option::Option::None),
-    }
-}
-
-fn arg_table(i: usize, field: &Field) -> TokenStream {
-    let name = format_ident!("ARG_{i}");
+fn arg_entry(i: usize, field: &Field, strtab: &mut StrTable) -> TokenStream {
     let key = key_ident("ARG", Some(i));
-    let field_name = &field.name;
+    let name_span = if field.name.is_empty() {
+        quote!(usage_argv::StrSpan::NONE)
+    } else {
+        strtab.push(&field.name)
+    };
     let var = field.shape == Shape::Many;
     let required =
         (field.shape == Shape::Required || field.required_collection) && !field.has_default();
     let Kind::Arg { double_dash, sigil } = &field.kind else {
         unreachable!("filtered by the caller");
     };
-    let sigil = match sigil.as_deref() {
-        Some(value) => quote!(::core::option::Option::Some(#value.as_bytes())),
-        None => quote!(::core::option::Option::None),
-    };
+    let sigil_span = strtab.push_opt(sigil.as_deref());
+    let value_terminator_span = strtab.push_opt(field.value_terminator.as_deref());
     let double_dash = match double_dash {
         DoubleDash::Optional => quote!(usage_argv::DoubleDash::Optional),
         DoubleDash::Required => quote!(usage_argv::DoubleDash::Required),
         DoubleDash::Preserve => quote!(usage_argv::DoubleDash::Preserve),
         DoubleDash::Automatic => quote!(usage_argv::DoubleDash::Automatic),
     };
-    // A bound stops the variadic while binding, so the argument after it is reachable.
-    let var_max = match field.var_max.filter(|_| var) {
-        Some(max) => {
-            // Saturating, for the reason given on the flag above.
-            let max = u32::try_from(max).unwrap_or(u32::MAX);
-            quote!(::std::option::Option::Some(#max))
-        }
-        None => quote!(::std::option::Option::None),
+    let (has_var_max, var_max) = match field.var_max.filter(|_| var) {
+        Some(max) => (true, u32::try_from(max).unwrap_or(u32::MAX)),
+        None => (false, 0u32),
     };
-
-    let table_delimiter = table_delimiter(field);
-    let allow_negative_numbers = field.allow_negative_numbers;
-    let value_terminator = match field.value_terminator.as_deref() {
-        Some(value) => quote!(::core::option::Option::Some(#value.as_bytes())),
-        None => quote!(::core::option::Option::None),
+    let (has_delimiter, delimiter) = match field.delimiter.filter(char::is_ascii).map(|d| d as u8) {
+        Some(byte) => (true, byte),
+        None => (false, 0u8),
     };
+    let mut bits: u8 = 0;
+    if required {
+        bits |= 1 << 0;
+    }
+    if var {
+        bits |= 1 << 1;
+    }
+    if field.allow_negative_numbers {
+        bits |= 1 << 2;
+    }
+    if has_var_max {
+        bits |= 1 << 3;
+    }
+    if has_delimiter {
+        bits |= 1 << 4;
+    }
     quote! {
-        pub static #name: usage_argv::Arg = usage_argv::Arg {
+        usage_argv::Arg {
             key: #key,
-            sigil: #sigil,
-            required: #required,
-            name: #field_name,
-            var: #var,
+            name: #name_span,
+            sigil: #sigil_span,
+            value_terminator: #value_terminator_span,
             var_max: #var_max,
-            delimiter: #table_delimiter,
-            allow_negative_numbers: #allow_negative_numbers,
-            value_terminator: #value_terminator,
+            bits: #bits,
+            delimiter: #delimiter,
             double_dash: #double_dash,
-        };
+        }
     }
 }
 
@@ -2594,83 +2666,51 @@ fn completer_tokens(
     (decl, quote!(::std::option::Option::Some(#wrapper)))
 }
 
-fn flag_meta(cli: &Cli, i: usize, field: &Field, owner: &syn::Ident) -> TokenStream {
-    let name = format_ident!("FLAG_META_{i}");
-    let table = format_ident!("FLAG_{i}");
-    let help = option_str(field.help.as_deref());
-    let long_help = option_str(field.long_help.as_deref());
+fn flag_meta_entry(
+    cli: &Cli,
+    i: usize,
+    field: &Field,
+    owner: &syn::Ident,
+    strtab: &mut StrTable,
+) -> (TokenStream, TokenStream) {
+    let help = strtab.push_opt(field.help.as_deref());
+    let long_help = strtab.push_opt(field.long_help.as_deref());
+    let value_name = strtab.push_opt(field.value_name.as_deref());
+    let env = strtab.push_opt(field.env.as_deref());
+    let default = strtab.push_list(&field.default);
+    let help_heading = strtab.push_opt(field.help_heading.as_deref());
+
     let admonitions = admonitions(field);
-    let env = option_str(field.env.as_deref());
     let env_fallback = &field.env_fallback;
     let deprecated_env = &field.deprecated_env;
-    let help_heading = option_str(field.help_heading.as_deref());
     let surface = option_str(field.surface.as_deref());
     let available_if = &field.available_if;
     let display_order = option_u32(field.display_order);
     let deprecated = option_str(field.deprecated.as_deref());
     let deprecated_warn_at = option_str(field.deprecated_warn_at.as_deref());
     let deprecated_remove_at = option_str(field.deprecated_remove_at.as_deref());
-    let value_name = option_str(field.value_name.as_deref());
     let value_names = &field.value_names;
     let complete_type = option_str(field.complete_type.as_deref());
-    let defaults = &field.default;
-    let default = quote!(&[#(#defaults),*]);
-    let hide = field.hide;
-    let hide_default_value = field.hide_default_value;
-    let hide_env = field.hide_env;
     let hide_env_values = field.hide_env_values;
-    let hide_possible_values = field.hide_possible_values;
-    let hide_short_help = field.hide_short_help;
-    let hide_long_help = field.hide_long_help;
-    let count = field.shape == Shape::Count;
-    let repeatable = field.repeatable;
     let hidden_longs = match &field.kind {
         Kind::Flag { hidden_longs, .. } => hidden_longs,
         _ => unreachable!("flag metadata is generated only for flags"),
     };
-    // Same rule as an argument: a `String` has nowhere to put "absent". The runtime
-    // check already enforced it; the spec has to say it too, or docs and completions
-    // describe a different CLI from the one that runs.
-    // A collecting field's type cannot say whether one value is needed, so `required` may
-    // declare it. Every other shape gets its answer from the type.
     let required =
         (field.shape == Shape::Required || field.required_collection) && !field.has_default();
-    // Declared, not inferred: `Option<String>` already says the *flag* is optional and says
-    // nothing about whether its value is.
-    let value_optional = field.value_optional;
     let (choices, accepted_choices, choice_aliases, choice_details, ignore_case) =
         choices_tokens(cli, field);
-    let allow_unknown_choices = field.allow_unknown_choices;
     let validate = option_str(field.validate.as_deref());
     let validate_error = option_str(field.validate_error.as_deref());
     let (var_min, var_max) = bounds_tokens(field);
     let (value_var_min, value_var_max) = value_bounds_tokens(field);
-    // clap relationship attributes name Rust argument IDs. The portable spec names
-    // flags by their dashed selector, so normalize IDs after the whole command is
-    // available (the target may be declared later in the struct).
-    let overrides: Vec<String> = field
-        .overrides
-        .iter()
-        .map(|selector| {
-            cli.field_for_selector(selector)
-                .and_then(Cli::selector_for_field)
-                .unwrap_or_else(|| selector.clone())
-        })
-        .collect();
-    let conflicts: Vec<String> = field
-        .conflicts
-        .iter()
-        .map(|selector| {
-            cli.field_for_selector(selector)
-                .and_then(Cli::selector_for_field)
-                .unwrap_or_else(|| selector.clone())
-        })
-        .collect();
     let canonical = |selector: &String| {
         cli.field_for_selector(selector)
             .and_then(Cli::selector_for_field)
             .unwrap_or_else(|| selector.clone())
     };
+    let overrides: Vec<String> = field.overrides.iter().map(canonical).collect();
+    let conflicts: Vec<String> = field.conflicts.iter().map(canonical).collect();
     let requires: Vec<String> = field.requires.iter().map(canonical).collect();
     let requires_if = field.requires_if.iter().map(|condition| {
         let value = &condition.value;
@@ -2691,28 +2731,14 @@ fn flag_meta(cli: &Cli, i: usize, field: &Field, owner: &syn::Ident) -> TokenStr
         Some(c) => quote!(::std::option::Option::Some(#c)),
         None => quote!(::std::option::Option::None),
     };
-    let required_if: Vec<String> = field
-        .required_if
-        .iter()
-        .map(|selector| {
-            cli.field_for_selector(selector)
-                .and_then(Cli::selector_for_field)
-                .unwrap_or_else(|| selector.clone())
-        })
-        .collect();
+    let required_if: Vec<String> = field.required_if.iter().map(canonical).collect();
     let required_if_eq = field.required_if_eq.iter().map(|condition| {
-        let selector = cli
-            .field_for_selector(&condition.selector)
-            .and_then(Cli::selector_for_field)
-            .unwrap_or_else(|| condition.selector.clone());
+        let selector = canonical(&condition.selector);
         let value = &condition.value;
         quote!(usage_argv::spec::RequiredIfEq { selector: #selector, value: #value })
     });
     let required_if_eq_all = field.required_if_eq_all.iter().map(|condition| {
-        let selector = cli
-            .field_for_selector(&condition.selector)
-            .and_then(Cli::selector_for_field)
-            .unwrap_or_else(|| condition.selector.clone());
+        let selector = canonical(&condition.selector);
         let value = &condition.value;
         quote!(usage_argv::spec::RequiredIfEq { selector: #selector, value: #value })
     });
@@ -2721,125 +2747,139 @@ fn flag_meta(cli: &Cli, i: usize, field: &Field, owner: &syn::Ident) -> TokenStr
         field.required_unless_all.iter().map(canonical).collect();
 
     let (completer_decl, completer) = completer_tokens(i, field, "flag", owner);
-
-    // `None` unless declared, and only on a flag: an argument is not something a user
-    // supplies to change what happens, it is the thing being acted on.
     let effect = field
         .effect
         .clone()
         .unwrap_or_else(|| quote!(::core::option::Option::None));
-    quote! {
-        #completer_decl
-        pub static #name: usage_argv::spec::FlagMeta = usage_argv::spec::FlagMeta {
-            complete: #completer,
-            flag: &#table,
+
+    let mut static_bits: u16 = 0;
+    if field.allow_unknown_choices {
+        static_bits |= 1 << 2;
+    }
+    if required {
+        static_bits |= 1 << 3;
+    }
+    if field.value_optional {
+        static_bits |= 1 << 4;
+    }
+    if field.hide {
+        static_bits |= 1 << 5;
+    }
+    if field.hide_default_value {
+        static_bits |= 1 << 6;
+    }
+    if field.hide_env {
+        static_bits |= 1 << 7;
+    }
+    if field.hide_possible_values {
+        static_bits |= 1 << 8;
+    }
+    if field.hide_short_help {
+        static_bits |= 1 << 9;
+    }
+    if field.hide_long_help {
+        static_bits |= 1 << 10;
+    }
+    if field.shape == Shape::Count {
+        static_bits |= 1 << 11;
+    }
+    if field.repeatable {
+        static_bits |= 1 << 12;
+    }
+    let bits = match ignore_case {
+        Some(expr) => {
+            quote!(#static_bits | if #expr { usage_argv::spec::FM_IGNORE_CASE } else { 0 })
+        }
+        None => quote!(#static_bits),
+    };
+
+    let entry = quote! {
+        usage_argv::spec::FlagMeta {
             help: #help,
             long_help: #long_help,
+            value_name: #value_name,
             env: #env,
             default: #default,
             help_heading: #help_heading,
-            value_name: #value_name,
-            hide: #hide,
-            hide_default_value: #hide_default_value,
-            hide_env: #hide_env,
-            hide_possible_values: #hide_possible_values,
-            hide_short_help: #hide_short_help,
-            hide_long_help: #hide_long_help,
-            count: #count,
-            repeatable: #repeatable,
-            required: #required,
-            value_optional: #value_optional,
-            accepted_choices: #accepted_choices,
-            choices: #choices,
-            ignore_case: #ignore_case,
-            allow_unknown_choices: #allow_unknown_choices,
-            // Built as a constant so `shared` can swap an empty one for the single static
-            // every such flag points at, which keeps these fields out of most flags' tables.
+            bits: #bits,
             extra: {
                 const __USAGE_EXTRA: usage_argv::spec::FlagExtra<'static> =
                     usage_argv::spec::FlagExtra {
-                    effect: #effect,
-                    complete_type: #complete_type,
-                    display_order: #display_order,
-                    admonitions: #admonitions,
-                    deprecated: #deprecated,
-                    deprecated_warn_at: #deprecated_warn_at,
-                    deprecated_remove_at: #deprecated_remove_at,
-                    env_fallback: &[#(#env_fallback),*],
-                    deprecated_env: &[#(#deprecated_env),*],
-                    surface: #surface,
-                    available_if: &[#(#available_if),*],
-                    value_names: &[#(#value_names),*],
-                    hide_env_values: #hide_env_values,
-                    hidden_shorts: &[],
-                    hidden_longs: &[#(#hidden_longs),*],
-                    choice_aliases: #choice_aliases,
-                    choice_details: #choice_details,
-                    validate: #validate,
-                    validate_error: #validate_error,
-                    var_min: #var_min,
-                    var_max: #var_max,
-                    value_var_min: #value_var_min,
-                    value_var_max: #value_var_max,
-                    overrides: &[#(#overrides),*],
-                    conflicts: &[#(#conflicts),*],
-                    requires: &[#(#requires),*],
-                    requires_if: &[#(#requires_if),*],
-                    default_if: &[#(#default_if),*],
-                    exclusive: #exclusive,
-                    delimiter: #delimiter,
-                    required_if: &[#(#required_if),*],
-                    required_if_eq: &[#(#required_if_eq),*],
-                    required_if_eq_all: &[#(#required_if_eq_all),*],
-                    required_unless: &[#(#required_unless),*],
-                    required_unless_all: &[#(#required_unless_all),*],
+                        complete: #completer,
+                        effect: #effect,
+                        complete_type: #complete_type,
+                        display_order: #display_order,
+                        admonitions: #admonitions,
+                        deprecated: #deprecated,
+                        deprecated_warn_at: #deprecated_warn_at,
+                        deprecated_remove_at: #deprecated_remove_at,
+                        env_fallback: &[#(#env_fallback),*],
+                        deprecated_env: &[#(#deprecated_env),*],
+                        surface: #surface,
+                        available_if: &[#(#available_if),*],
+                        value_names: &[#(#value_names),*],
+                        hide_env_values: #hide_env_values,
+                        hidden_shorts: &[],
+                        hidden_longs: &[#(#hidden_longs),*],
+                        choices: #choices,
+                        accepted_choices: #accepted_choices,
+                        choice_aliases: #choice_aliases,
+                        choice_details: #choice_details,
+                        validate: #validate,
+                        validate_error: #validate_error,
+                        var_min: #var_min,
+                        var_max: #var_max,
+                        value_var_min: #value_var_min,
+                        value_var_max: #value_var_max,
+                        overrides: &[#(#overrides),*],
+                        conflicts: &[#(#conflicts),*],
+                        requires: &[#(#requires),*],
+                        requires_if: &[#(#requires_if),*],
+                        default_if: &[#(#default_if),*],
+                        exclusive: #exclusive,
+                        delimiter: #delimiter,
+                        required_if: &[#(#required_if),*],
+                        required_if_eq: &[#(#required_if_eq),*],
+                        required_if_eq_all: &[#(#required_if_eq_all),*],
+                        required_unless: &[#(#required_unless),*],
+                        required_unless_all: &[#(#required_unless_all),*],
                         ..usage_argv::spec::FlagExtra::EMPTY
                     };
                 usage_argv::spec::FlagExtra::shared(&__USAGE_EXTRA)
             },
-            ..usage_argv::spec::FlagMeta::EMPTY
-        };
-    }
+        }
+    };
+    (completer_decl, entry)
 }
 
-fn arg_meta(cli: &Cli, i: usize, field: &Field, owner: &syn::Ident) -> TokenStream {
-    let name = format_ident!("ARG_META_{i}");
-    let table = format_ident!("ARG_{i}");
-    let help = option_str(field.help.as_deref());
-    let long_help = option_str(field.long_help.as_deref());
+fn arg_meta_entry(
+    cli: &Cli,
+    i: usize,
+    field: &Field,
+    owner: &syn::Ident,
+    strtab: &mut StrTable,
+) -> (TokenStream, TokenStream) {
+    let help = strtab.push_opt(field.help.as_deref());
+    let long_help = strtab.push_opt(field.long_help.as_deref());
+    let env = strtab.push_opt(field.env.as_deref());
+    let default = strtab.push_list(&field.default);
+    let help_heading = strtab.push_opt(field.help_heading.as_deref());
+
     let admonitions = admonitions(field);
-    let env = option_str(field.env.as_deref());
     let env_fallback = &field.env_fallback;
     let deprecated_env = &field.deprecated_env;
-    let help_heading = option_str(field.help_heading.as_deref());
     let surface = option_str(field.surface.as_deref());
     let available_if = &field.available_if;
     let display_order = option_u32(field.display_order);
     let complete_type = option_str(field.complete_type.as_deref());
     let value_names = &field.value_names;
-    let defaults = &field.default;
-    let default = quote!(&[#(#defaults),*]);
-    let hide = field.hide;
-    let hide_default_value = field.hide_default_value;
-    let hide_env = field.hide_env;
     let hide_env_values = field.hide_env_values;
-    let hide_possible_values = field.hide_possible_values;
-    let hide_short_help = field.hide_short_help;
-    let hide_long_help = field.hide_long_help;
-    let conflicts: Vec<String> = field
-        .conflicts
-        .iter()
-        .map(|selector| {
-            cli.field_for_selector(selector)
-                .and_then(Cli::selector_for_field)
-                .unwrap_or_else(|| selector.clone())
-        })
-        .collect();
     let canonical = |selector: &String| {
         cli.field_for_selector(selector)
             .and_then(Cli::selector_for_field)
             .unwrap_or_else(|| selector.clone())
     };
+    let conflicts: Vec<String> = field.conflicts.iter().map(canonical).collect();
     let requires: Vec<String> = field.requires.iter().map(canonical).collect();
     let required_if: Vec<String> = field.required_if.iter().map(canonical).collect();
     let required_if_eq = field.required_if_eq.iter().map(|condition| {
@@ -2855,14 +2895,10 @@ fn arg_meta(cli: &Cli, i: usize, field: &Field, owner: &syn::Ident) -> TokenStre
     let required_unless: Vec<String> = field.required_unless.iter().map(canonical).collect();
     let required_unless_all: Vec<String> =
         field.required_unless_all.iter().map(canonical).collect();
-    // `String` must be filled; `Option` and `Vec` need not be.
-    // A collecting field's type cannot say whether one value is needed, so `required` may
-    // declare it. Every other shape gets its answer from the type.
     let required =
         (field.shape == Shape::Required || field.required_collection) && !field.has_default();
     let (choices, accepted_choices, choice_aliases, choice_details, ignore_case) =
         choices_tokens(cli, field);
-    let allow_unknown_choices = field.allow_unknown_choices;
     let validate = option_str(field.validate.as_deref());
     let validate_error = option_str(field.validate_error.as_deref());
     let (var_min, var_max) = if matches!(field.kind, Kind::Flag { .. }) {
@@ -2876,53 +2912,82 @@ fn arg_meta(cli: &Cli, i: usize, field: &Field, owner: &syn::Ident) -> TokenStre
     };
     let (completer_decl, completer) = completer_tokens(i, field, "arg", owner);
 
-    quote! {
-        #completer_decl
-        pub static #name: usage_argv::spec::ArgMeta = usage_argv::spec::ArgMeta {
-            complete: #completer,
-            complete_type: #complete_type,
-            arg: &#table,
-            display_order: #display_order,
-            value_names: &[#(#value_names),*],
+    let mut static_bits: u16 = 0;
+    if required {
+        static_bits |= 1 << 0;
+    }
+    if field.hide {
+        static_bits |= 1 << 1;
+    }
+    if field.hide_default_value {
+        static_bits |= 1 << 2;
+    }
+    if field.hide_env {
+        static_bits |= 1 << 3;
+    }
+    if field.hide_possible_values {
+        static_bits |= 1 << 4;
+    }
+    if field.hide_short_help {
+        static_bits |= 1 << 5;
+    }
+    if field.hide_long_help {
+        static_bits |= 1 << 6;
+    }
+    if field.allow_unknown_choices {
+        static_bits |= 1 << 8;
+    }
+    let bits = match ignore_case {
+        Some(expr) => {
+            quote!(#static_bits | if #expr { usage_argv::spec::AM_IGNORE_CASE } else { 0 })
+        }
+        None => quote!(#static_bits),
+    };
+
+    let entry = quote! {
+        usage_argv::spec::ArgMeta {
             help: #help,
             long_help: #long_help,
-            admonitions: #admonitions,
             env: #env,
-            env_fallback: &[#(#env_fallback),*],
-            deprecated_env: &[#(#deprecated_env),*],
             default: #default,
             help_heading: #help_heading,
-            surface: #surface,
-            available_if: &[#(#available_if),*],
-            hide: #hide,
-            hide_default_value: #hide_default_value,
-            hide_env: #hide_env,
-            hide_env_values: #hide_env_values,
-            hide_possible_values: #hide_possible_values,
-            hide_short_help: #hide_short_help,
-            hide_long_help: #hide_long_help,
-            conflicts: &[#(#conflicts),*],
-            requires: &[#(#requires),*],
-            required_if: &[#(#required_if),*],
-            required_if_eq: &[#(#required_if_eq),*],
-            required_if_eq_all: &[#(#required_if_eq_all),*],
-            required_unless: &[#(#required_unless),*],
-            required_unless_all: &[#(#required_unless_all),*],
-            required: #required,
-            accepted_choices: #accepted_choices,
-            choices: #choices,
-            choice_aliases: #choice_aliases,
-            choice_details: #choice_details,
-            ignore_case: #ignore_case,
-            allow_unknown_choices: #allow_unknown_choices,
-            validate: #validate,
-            validate_error: #validate_error,
-            var_min: #var_min,
-            var_max: #var_max,
-            delimiter: #delimiter,
-            ..usage_argv::spec::ArgMeta::EMPTY
-        };
-    }
+            bits: #bits,
+            extra: {
+                const __USAGE_EXTRA: usage_argv::spec::ArgExtra<'static> =
+                    usage_argv::spec::ArgExtra {
+                        complete: #completer,
+                        complete_type: #complete_type,
+                        display_order: #display_order,
+                        value_names: &[#(#value_names),*],
+                        admonitions: #admonitions,
+                        env_fallback: &[#(#env_fallback),*],
+                        deprecated_env: &[#(#deprecated_env),*],
+                        surface: #surface,
+                        available_if: &[#(#available_if),*],
+                        hide_env_values: #hide_env_values,
+                        conflicts: &[#(#conflicts),*],
+                        requires: &[#(#requires),*],
+                        required_if: &[#(#required_if),*],
+                        required_if_eq: &[#(#required_if_eq),*],
+                        required_if_eq_all: &[#(#required_if_eq_all),*],
+                        required_unless: &[#(#required_unless),*],
+                        required_unless_all: &[#(#required_unless_all),*],
+                        choices: #choices,
+                        accepted_choices: #accepted_choices,
+                        choice_aliases: #choice_aliases,
+                        choice_details: #choice_details,
+                        validate: #validate,
+                        validate_error: #validate_error,
+                        var_min: #var_min,
+                        var_max: #var_max,
+                        delimiter: #delimiter,
+                        ..usage_argv::spec::ArgExtra::EMPTY
+                    };
+                usage_argv::spec::ArgExtra::shared(&__USAGE_EXTRA)
+            },
+        }
+    };
+    (completer_decl, entry)
 }
 
 /// A field's declared choices, as the metadata holds them.
@@ -2934,7 +2999,7 @@ fn choices_tokens(
     TokenStream,
     TokenStream,
     TokenStream,
-    TokenStream,
+    Option<TokenStream>,
 ) {
     // From the type when the field says `value_enum`, so the spec, the help and the check
     // all read the list the type declares rather than a copy of it.
@@ -2944,7 +3009,7 @@ fn choices_tokens(
             quote!(<#ty as usage_argv::spec::ValueEnum>::ACCEPTED_CHOICES),
             quote!(<#ty as usage_argv::spec::ValueEnum>::ALIASES),
             quote!(<#ty as usage_argv::spec::ValueEnum>::DETAILS),
-            quote!(<#ty as usage_argv::spec::ValueEnum>::IGNORE_CASE),
+            Some(quote!(<#ty as usage_argv::spec::ValueEnum>::IGNORE_CASE)),
         );
     }
     // The flag that picks among the outputs accepts exactly their names, so it gets them
@@ -2974,22 +3039,16 @@ fn choices_tokens(
             .collect();
         let choices = quote!(&[#(#values),*]);
         return (
-            choices.clone(),
             choices,
             quote!(&[]),
+            quote!(&[]),
             quote!(&[#(#details),*]),
-            quote!(false),
+            None,
         );
     }
     let choices = &field.choices;
     let choices = quote!(&[#(#choices),*]);
-    (
-        choices.clone(),
-        choices,
-        quote!(&[]),
-        quote!(&[]),
-        quote!(false),
-    )
+    (choices, quote!(&[]), quote!(&[]), quote!(&[]), None)
 }
 
 /// The outputs this field selects among, if it is the one doing the selecting.
@@ -3128,81 +3187,144 @@ struct Tables {
     flatten_groups: TokenStream,
 }
 
-/// Build the four expressions, splicing any flattened groups into place.
-///
-/// Used by both emitters. The first version of the typed-value conversion was wired into only
-/// one of them, which compiled in the tests and not in an adopter's crate — so anything that
-/// belongs to "what a command's tables are" goes here, once.
-fn tables(cli: &Cli) -> Tables {
-    // What a group is: a run of this struct's own declarations, or one flattened struct's
-    // whole table. Walked in field order so the runs and the splices interleave correctly.
+/// Build the compact string-table arrays and chunked table references, splicing any flattened
+/// structs, argument groups, and clauses into place in declaration order.
+fn tables(cli: &Cli, owner: &syn::Ident) -> Tables {
+    let mut hot_strings = StrTable::new();
+    let mut meta_strings = StrTable::new();
+    let mut own_flag_entries: Vec<TokenStream> = Vec::new();
+    let mut own_arg_entries: Vec<TokenStream> = Vec::new();
+    let mut own_flag_meta_entries: Vec<TokenStream> = Vec::new();
+    let mut own_arg_meta_entries: Vec<TokenStream> = Vec::new();
+    let mut completer_decls: Vec<TokenStream> = Vec::new();
+
+    for field in &cli.fields {
+        match &field.kind {
+            Kind::Flag { .. } => {
+                let i = own_flag_entries.len();
+                own_flag_entries.push(flag_entry(i, field, &mut hot_strings));
+                let (decl, meta) = flag_meta_entry(cli, i, field, owner, &mut meta_strings);
+                if !decl.is_empty() {
+                    completer_decls.push(decl);
+                }
+                own_flag_meta_entries.push(meta);
+            }
+            Kind::Arg { .. } => {
+                let i = own_arg_entries.len();
+                own_arg_entries.push(arg_entry(i, field, &mut hot_strings));
+                let (decl, meta) = arg_meta_entry(cli, i, field, owner, &mut meta_strings);
+                if !decl.is_empty() {
+                    completer_decls.push(decl);
+                }
+                own_arg_meta_entries.push(meta);
+            }
+            _ => {}
+        }
+    }
+
+    let mut hot_chunk_decls: Vec<TokenStream> = Vec::new();
+    let mut meta_chunk_decls: Vec<TokenStream> = Vec::new();
     let mut flag_groups: Vec<TokenStream> = Vec::new();
     let mut arg_groups: Vec<TokenStream> = Vec::new();
     let mut flag_meta_groups: Vec<TokenStream> = Vec::new();
     let mut arg_meta_groups: Vec<TokenStream> = Vec::new();
-    let mut own_flags: Vec<usize> = Vec::new();
-    let mut own_args: Vec<usize> = Vec::new();
-    let (mut flag_at, mut arg_at) = (0usize, 0usize);
+
+    let mut flag_run_start = 0usize;
+    let mut flag_at = 0usize;
+    let mut arg_run_start = 0usize;
+    let mut arg_at = 0usize;
+    let mut flag_chunk_idx = 0usize;
+    let mut arg_chunk_idx = 0usize;
     let mut flattened = false;
-    // One entry per flattened field, naming the struct and where its flags begin. The
-    // offset is written as a sum rather than a number because the lengths that make it up
-    // belong to other structs' tables: `.len()` on a const slice is a const expression, so
-    // the arithmetic happens where the rest of the table does.
+
     let mut flatten_groups: Vec<TokenStream> = Vec::new();
     let mut flag_offset: Vec<TokenStream> = Vec::new();
     let mut own_since_flatten = 0usize;
-    // The same running offset for positionals, so a group can name its slice of the joined
-    // argument tables.
-    let mut arg_offset: Vec<TokenStream> = Vec::new();
-    let mut own_args_since_flatten = 0usize;
 
-    // Flush the runs collected so far, so that what follows lands after them.
     fn flush_flags(
-        own: &mut Vec<usize>,
+        start: &mut usize,
+        end: usize,
+        chunk_idx: &mut usize,
+        hot_decls: &mut Vec<TokenStream>,
+        meta_decls: &mut Vec<TokenStream>,
         groups: &mut Vec<TokenStream>,
-        metas: &mut Vec<TokenStream>,
+        meta_groups: &mut Vec<TokenStream>,
     ) {
-        if own.is_empty() {
+        if *start == end {
             return;
         }
-        let refs = own.iter().map(|i| {
-            let name = format_ident!("FLAG_{i}");
-            quote!(&#name)
+        let s = *start;
+        let len = end - s;
+        let idx = *chunk_idx;
+        *chunk_idx += 1;
+        let table_ident = format_ident!("FLAG_TABLE_{idx}");
+        let meta_ident = format_ident!("FLAG_META_TABLE_{idx}");
+        hot_decls.push(quote! {
+            static #table_ident: usage_argv::FlagTable<'static> = usage_argv::FlagTable {
+                strings: TABLE_STRINGS,
+                bytes: TABLE_STRINGS.as_bytes(),
+                flags: usage_argv::__usage_subslice(&OWN_FLAGS, #s, #len),
+            };
         });
-        groups.push(quote!(&[#(#refs),*]));
-        let meta_refs = own.iter().map(|i| format_ident!("FLAG_META_{i}"));
-        metas.push(quote!(&[#(#meta_refs),*]));
-        own.clear();
+        meta_decls.push(quote! {
+            static #meta_ident: usage_argv::spec::FlagMetaTable<'static> =
+                usage_argv::spec::FlagMetaTable {
+                    strings: META_STRINGS,
+                    flags: &#table_ident,
+                    metas: usage_argv::__usage_subslice(&OWN_FLAG_METAS, #s, #len),
+                };
+        });
+        groups.push(quote!(&[&#table_ident]));
+        meta_groups.push(quote!(&[&#meta_ident]));
+        *start = end;
     }
+
     fn flush_args(
-        own: &mut Vec<usize>,
+        start: &mut usize,
+        end: usize,
+        chunk_idx: &mut usize,
+        hot_decls: &mut Vec<TokenStream>,
+        meta_decls: &mut Vec<TokenStream>,
         groups: &mut Vec<TokenStream>,
-        metas: &mut Vec<TokenStream>,
+        meta_groups: &mut Vec<TokenStream>,
     ) {
-        if own.is_empty() {
+        if *start == end {
             return;
         }
-        let refs = own.iter().map(|i| {
-            let name = format_ident!("ARG_{i}");
-            quote!(&#name)
+        let s = *start;
+        let len = end - s;
+        let idx = *chunk_idx;
+        *chunk_idx += 1;
+        let table_ident = format_ident!("ARG_TABLE_{idx}");
+        let meta_ident = format_ident!("ARG_META_TABLE_{idx}");
+        hot_decls.push(quote! {
+            static #table_ident: usage_argv::ArgTable<'static> = usage_argv::ArgTable {
+                strings: TABLE_STRINGS,
+                bytes: TABLE_STRINGS.as_bytes(),
+                args: usage_argv::__usage_subslice(&OWN_ARGS, #s, #len),
+            };
         });
-        groups.push(quote!(&[#(#refs),*]));
-        let meta_refs = own.iter().map(|i| format_ident!("ARG_META_{i}"));
-        metas.push(quote!(&[#(#meta_refs),*]));
-        own.clear();
+        meta_decls.push(quote! {
+            static #meta_ident: usage_argv::spec::ArgMetaTable<'static> =
+                usage_argv::spec::ArgMetaTable {
+                    strings: META_STRINGS,
+                    args: &#table_ident,
+                    metas: usage_argv::__usage_subslice(&OWN_ARG_METAS, #s, #len),
+                };
+        });
+        groups.push(quote!(&[&#table_ident]));
+        meta_groups.push(quote!(&[&#meta_ident]));
+        *start = end;
     }
 
     for field in &cli.fields {
         match &field.kind {
             Kind::Flag { .. } => {
-                own_flags.push(flag_at);
                 flag_at += 1;
                 own_since_flatten += 1;
             }
             Kind::Arg { .. } => {
-                own_args.push(arg_at);
                 arg_at += 1;
-                own_args_since_flatten += 1;
             }
             Kind::Flatten { ty, help_heading } => {
                 flattened = true;
@@ -3210,78 +3332,68 @@ fn tables(cli: &Cli) -> Tables {
                     flag_offset.push(quote!(#own_since_flatten));
                     own_since_flatten = 0;
                 }
-                if own_args_since_flatten > 0 {
-                    arg_offset.push(quote!(#own_args_since_flatten));
-                    own_args_since_flatten = 0;
-                }
                 let name = flagset_name(ty);
                 let terms = flag_offset.iter();
                 let flag_start = quote!(0 #(+ #terms)*);
-                let arg_terms = arg_offset.iter();
-                let arg_start = quote!(0 #(+ #arg_terms)*);
                 let help_heading = option_str(help_heading.as_deref());
-                // The group's metadata, with its tables pointed at this command's own joined
-                // ones instead of at a second copy of every flag's metadata kept for the
-                // flattened type alone. What is read is identical; what the binary carries is
-                // one array per table rather than two.
-                let group = quote!(<#ty as usage_argv::spec::CommandArgs>);
+                // Flattened structs' tables are referenced directly without copying, so
+                // `FlattenGroup::meta` points straight to the flattened struct's own metadata.
                 flatten_groups.push(quote! {
                     usage_argv::spec::FlattenGroup {
                         name: #name,
                         start: #flag_start,
-                        meta: &usage_argv::spec::CommandMeta {
-                            cmd: &usage_argv::Command {
-                                flags: usage_argv::__usage_subslice(
-                                    &FLAGS,
-                                    #flag_start,
-                                    #group::COMMAND.flags.len(),
-                                ),
-                                args: usage_argv::__usage_subslice(
-                                    &ARGS,
-                                    #arg_start,
-                                    #group::COMMAND.args.len(),
-                                ),
-                                ..*#group::COMMAND
-                            },
-                            flags: usage_argv::__usage_subslice(
-                                &FLAG_METAS,
-                                #flag_start,
-                                #group::META.flags.len(),
-                            ),
-                            args: usage_argv::__usage_subslice(
-                                &ARG_METAS,
-                                #arg_start,
-                                #group::META.args.len(),
-                            ),
-                            ..*#group::META
-                        },
+                        meta: <#ty as usage_argv::spec::CommandArgs>::META,
                         help_heading: #help_heading,
                     }
                 });
                 flag_offset
-                    .push(quote!(<#ty as usage_argv::spec::CommandArgs>::COMMAND.flags.len()));
-                arg_offset.push(quote!(<#ty as usage_argv::spec::CommandArgs>::COMMAND.args.len()));
-                flush_flags(&mut own_flags, &mut flag_groups, &mut flag_meta_groups);
-                flush_args(&mut own_args, &mut arg_groups, &mut arg_meta_groups);
-                flag_groups.push(quote!(<#ty as usage_argv::spec::CommandArgs>::COMMAND.flags));
-                arg_groups.push(quote!(<#ty as usage_argv::spec::CommandArgs>::COMMAND.args));
-                flag_meta_groups.push(quote!(<#ty as usage_argv::spec::CommandArgs>::META.flags));
-                arg_meta_groups.push(quote!(<#ty as usage_argv::spec::CommandArgs>::META.args));
+                    .push(quote!(<#ty as usage_argv::spec::CommandArgs>::COMMAND.flag_count()));
+                flush_flags(
+                    &mut flag_run_start,
+                    flag_at,
+                    &mut flag_chunk_idx,
+                    &mut hot_chunk_decls,
+                    &mut meta_chunk_decls,
+                    &mut flag_groups,
+                    &mut flag_meta_groups,
+                );
+                flush_args(
+                    &mut arg_run_start,
+                    arg_at,
+                    &mut arg_chunk_idx,
+                    &mut hot_chunk_decls,
+                    &mut meta_chunk_decls,
+                    &mut arg_groups,
+                    &mut arg_meta_groups,
+                );
+                flag_groups
+                    .push(quote!(<#ty as usage_argv::spec::CommandArgs>::COMMAND.flag_tables));
+                arg_groups.push(quote!(<#ty as usage_argv::spec::CommandArgs>::COMMAND.arg_tables));
+                flag_meta_groups
+                    .push(quote!(<#ty as usage_argv::spec::CommandArgs>::META.flag_meta_tables));
+                arg_meta_groups
+                    .push(quote!(<#ty as usage_argv::spec::CommandArgs>::META.arg_meta_tables));
             }
-            // An argument group's switches are spliced the same way, and for the same reason:
-            // they are this command's flags, and only the enum's own expansion knows them.
-            // No `FlattenGroup` for them — the emitted spec writes them inline, since a group
-            // is not a set of flags declared once and shared between commands.
             Kind::ArgGroup { ty, .. } => {
                 flattened = true;
                 if own_since_flatten > 0 {
                     flag_offset.push(quote!(#own_since_flatten));
                     own_since_flatten = 0;
                 }
-                flag_offset.push(quote!(<#ty as usage_argv::spec::ArgGroup>::FLAGS.len()));
-                flush_flags(&mut own_flags, &mut flag_groups, &mut flag_meta_groups);
-                flag_groups.push(quote!(<#ty as usage_argv::spec::ArgGroup>::FLAGS));
-                flag_meta_groups.push(quote!(<#ty as usage_argv::spec::ArgGroup>::FLAG_METAS));
+                flag_offset
+                    .push(quote!(<#ty as usage_argv::spec::ArgGroup>::FLAG_TABLE.flags.len()));
+                flush_flags(
+                    &mut flag_run_start,
+                    flag_at,
+                    &mut flag_chunk_idx,
+                    &mut hot_chunk_decls,
+                    &mut meta_chunk_decls,
+                    &mut flag_groups,
+                    &mut flag_meta_groups,
+                );
+                flag_groups.push(quote!(&[<#ty as usage_argv::spec::ArgGroup>::FLAG_TABLE]));
+                flag_meta_groups
+                    .push(quote!(&[<#ty as usage_argv::spec::ArgGroup>::FLAG_META_TABLE]));
             }
             Kind::Clause { ty, .. } => {
                 flattened = true;
@@ -3290,68 +3402,203 @@ fn tables(cli: &Cli) -> Tables {
                     own_since_flatten = 0;
                 }
                 flag_offset
-                    .push(quote!(<#ty as usage_argv::spec::CommandArgs>::COMMAND.flags.len()));
-                flush_flags(&mut own_flags, &mut flag_groups, &mut flag_meta_groups);
-                flag_groups.push(quote!(<#ty as usage_argv::spec::CommandArgs>::COMMAND.flags));
-                flag_meta_groups.push(quote!(<#ty as usage_argv::spec::CommandArgs>::META.flags));
+                    .push(quote!(<#ty as usage_argv::spec::CommandArgs>::COMMAND.flag_count()));
+                flush_flags(
+                    &mut flag_run_start,
+                    flag_at,
+                    &mut flag_chunk_idx,
+                    &mut hot_chunk_decls,
+                    &mut meta_chunk_decls,
+                    &mut flag_groups,
+                    &mut flag_meta_groups,
+                );
+                flag_groups
+                    .push(quote!(<#ty as usage_argv::spec::CommandArgs>::COMMAND.flag_tables));
+                flag_meta_groups
+                    .push(quote!(<#ty as usage_argv::spec::CommandArgs>::META.flag_meta_tables));
             }
             Kind::Subcommand { .. } | Kind::Skip => {}
         }
     }
-    flush_flags(&mut own_flags, &mut flag_groups, &mut flag_meta_groups);
-    flush_args(&mut own_args, &mut arg_groups, &mut arg_meta_groups);
+    flush_flags(
+        &mut flag_run_start,
+        flag_at,
+        &mut flag_chunk_idx,
+        &mut hot_chunk_decls,
+        &mut meta_chunk_decls,
+        &mut flag_groups,
+        &mut flag_meta_groups,
+    );
+    flush_args(
+        &mut arg_run_start,
+        arg_at,
+        &mut arg_chunk_idx,
+        &mut hot_chunk_decls,
+        &mut meta_chunk_decls,
+        &mut arg_groups,
+        &mut arg_meta_groups,
+    );
+
+    let has_own = !own_flag_entries.is_empty() || !own_arg_entries.is_empty();
+    let table_strings_decl = has_own.then(|| {
+        let lit = hot_strings.literal();
+        quote!(const TABLE_STRINGS: &str = #lit;)
+    });
+    let meta_strings_decl = has_own.then(|| {
+        let lit = meta_strings.literal();
+        quote!(const META_STRINGS: &str = #lit;)
+    });
+    let own_flags_decl = (!own_flag_entries.is_empty()).then(|| {
+        let n = own_flag_entries.len();
+        quote! {
+            static OWN_FLAGS: [usage_argv::Flag; #n] = [#(#own_flag_entries),*];
+        }
+    });
+    let own_args_decl = (!own_arg_entries.is_empty()).then(|| {
+        let n = own_arg_entries.len();
+        quote! {
+            static OWN_ARGS: [usage_argv::Arg; #n] = [#(#own_arg_entries),*];
+        }
+    });
+    let own_flag_metas_decl = (!own_flag_meta_entries.is_empty()).then(|| {
+        let n = own_flag_meta_entries.len();
+        quote! {
+            static OWN_FLAG_METAS: [usage_argv::spec::FlagMeta<'static>; #n] =
+                [#(#own_flag_meta_entries),*];
+        }
+    });
+    let own_arg_metas_decl = (!own_arg_meta_entries.is_empty()).then(|| {
+        let n = own_arg_meta_entries.len();
+        quote! {
+            static OWN_ARG_METAS: [usage_argv::spec::ArgMeta<'static>; #n] =
+                [#(#own_arg_meta_entries),*];
+        }
+    });
 
     if !flattened {
-        // The shape every CLI without a flatten already had.
-        let flag_refs = (0..flag_at).map(|i| {
-            let name = format_ident!("FLAG_{i}");
-            quote!(&#name)
-        });
-        let arg_refs = (0..arg_at).map(|i| {
-            let name = format_ident!("ARG_{i}");
-            quote!(&#name)
-        });
-        let flag_meta_refs = (0..flag_at).map(|i| format_ident!("FLAG_META_{i}"));
-        let arg_meta_refs = (0..arg_at).map(|i| format_ident!("ARG_META_{i}"));
+        let flags_ref = if own_flag_entries.is_empty() {
+            quote!(&[])
+        } else {
+            quote!(&[&FLAG_TABLE_0])
+        };
+        let args_ref = if own_arg_entries.is_empty() {
+            quote!(&[])
+        } else {
+            quote!(&[&ARG_TABLE_0])
+        };
+        let flag_metas_ref = if own_flag_entries.is_empty() {
+            quote!(&[])
+        } else {
+            quote!(&[&FLAG_META_TABLE_0])
+        };
+        let arg_metas_ref = if own_arg_entries.is_empty() {
+            quote!(&[])
+        } else {
+            quote!(&[&ARG_META_TABLE_0])
+        };
         return Tables {
-            decls: TokenStream::new(),
-            meta_decls: TokenStream::new(),
-            flags: quote!(&[#(#flag_refs),*]),
-            args: quote!(&[#(#arg_refs),*]),
-            flag_metas: quote!(&[#(#flag_meta_refs),*]),
-            arg_metas: quote!(&[#(#arg_meta_refs),*]),
+            decls: quote! {
+                #table_strings_decl
+                #own_flags_decl
+                #own_args_decl
+                #(#hot_chunk_decls)*
+            },
+            meta_decls: quote! {
+                #(#completer_decls)*
+                #meta_strings_decl
+                #own_flag_metas_decl
+                #own_arg_metas_decl
+                #(#meta_chunk_decls)*
+            },
+            flags: flags_ref,
+            args: args_ref,
+            flag_metas: flag_metas_ref,
+            arg_metas: arg_metas_ref,
             flatten_groups: quote!(&[]),
         };
     }
 
+    let (flags_concat_decl, flags_ref) = if flag_groups.is_empty() {
+        (TokenStream::new(), quote!(&[]))
+    } else {
+        (
+            quote! {
+                const FLAG_TABLE_GROUPS: &[&[&usage_argv::FlagTable<'static>]] =
+                    &[#(#flag_groups),*];
+                static FLAG_TABLES: [&usage_argv::FlagTable<'static>;
+                    usage_argv::table_len(FLAG_TABLE_GROUPS)] =
+                    usage_argv::concat_flag_tables(FLAG_TABLE_GROUPS);
+            },
+            quote!(&FLAG_TABLES),
+        )
+    };
+    let (args_concat_decl, args_ref) = if arg_groups.is_empty() {
+        (TokenStream::new(), quote!(&[]))
+    } else {
+        (
+            quote! {
+                const ARG_TABLE_GROUPS: &[&[&usage_argv::ArgTable<'static>]] =
+                    &[#(#arg_groups),*];
+                static ARG_TABLES: [&usage_argv::ArgTable<'static>;
+                    usage_argv::table_len(ARG_TABLE_GROUPS)] =
+                    usage_argv::concat_arg_tables(ARG_TABLE_GROUPS);
+            },
+            quote!(&ARG_TABLES),
+        )
+    };
+    let (flag_metas_concat_decl, flag_metas_ref) = if flag_meta_groups.is_empty() {
+        (TokenStream::new(), quote!(&[]))
+    } else {
+        (
+            quote! {
+                const FLAG_META_TABLE_GROUPS: &[&[&usage_argv::spec::FlagMetaTable<'static>]] =
+                    &[#(#flag_meta_groups),*];
+                static FLAG_META_TABLES: [&usage_argv::spec::FlagMetaTable<'static>;
+                    usage_argv::table_len(FLAG_META_TABLE_GROUPS)] =
+                    usage_argv::spec::concat_flag_meta_tables(FLAG_META_TABLE_GROUPS);
+            },
+            quote!(&FLAG_META_TABLES),
+        )
+    };
+    let (arg_metas_concat_decl, arg_metas_ref) = if arg_meta_groups.is_empty() {
+        (TokenStream::new(), quote!(&[]))
+    } else {
+        (
+            quote! {
+                const ARG_META_TABLE_GROUPS: &[&[&usage_argv::spec::ArgMetaTable<'static>]] =
+                    &[#(#arg_meta_groups),*];
+                static ARG_META_TABLES: [&usage_argv::spec::ArgMetaTable<'static>;
+                    usage_argv::table_len(ARG_META_TABLE_GROUPS)] =
+                    usage_argv::spec::concat_arg_meta_tables(ARG_META_TABLE_GROUPS);
+            },
+            quote!(&ARG_META_TABLES),
+        )
+    };
+
     Tables {
         decls: quote! {
-            const FLAG_GROUPS: &[&[&usage_argv::Flag<'static>]] = &[#(#flag_groups),*];
-            const ARG_GROUPS: &[&[&usage_argv::Arg<'static>]] = &[#(#arg_groups),*];
-            static FLAGS: [&usage_argv::Flag<'static>;
-                usage_argv::table_len(FLAG_GROUPS)] =
-                usage_argv::concat_flags(FLAG_GROUPS);
-            static ARGS: [&usage_argv::Arg<'static>; usage_argv::table_len(ARG_GROUPS)] =
-                usage_argv::concat_args(ARG_GROUPS);
+            #table_strings_decl
+            #own_flags_decl
+            #own_args_decl
+            #(#hot_chunk_decls)*
+            #flags_concat_decl
+            #args_concat_decl
         },
         meta_decls: quote! {
-            const FLAG_META_GROUPS: &[&[usage_argv::spec::FlagMeta<'static>]] =
-                &[#(#flag_meta_groups),*];
-            const ARG_META_GROUPS: &[&[usage_argv::spec::ArgMeta<'static>]] =
-                &[#(#arg_meta_groups),*];
-            static FLAG_METAS: [usage_argv::spec::FlagMeta<'static>;
-                usage_argv::table_len(FLAG_META_GROUPS)] =
-                usage_argv::spec::concat_flag_metas(FLAG_META_GROUPS);
-            static ARG_METAS: [usage_argv::spec::ArgMeta<'static>;
-                usage_argv::table_len(ARG_META_GROUPS)] =
-                usage_argv::spec::concat_arg_metas(ARG_META_GROUPS);
+            #(#completer_decls)*
+            #meta_strings_decl
+            #own_flag_metas_decl
+            #own_arg_metas_decl
+            #(#meta_chunk_decls)*
+            #flag_metas_concat_decl
+            #arg_metas_concat_decl
             const FLATTEN_GROUPS: &[usage_argv::spec::FlattenGroup<'static>] =
                 &[#(#flatten_groups),*];
         },
-        flags: quote!(&FLAGS),
-        args: quote!(&ARGS),
-        flag_metas: quote!(&FLAG_METAS),
-        arg_metas: quote!(&ARG_METAS),
+        flags: flags_ref,
+        args: args_ref,
+        flag_metas: flag_metas_ref,
+        arg_metas: arg_metas_ref,
         flatten_groups: quote!(FLATTEN_GROUPS),
     }
 }
@@ -3423,12 +3670,11 @@ fn flag_arm(cli: &Cli, i: usize, field: &Field) -> TokenStream {
     });
     let body = flag_binding_body(field);
     let remember_invalid_choice = remember_invalid_flag_choice(field);
-    let table = format_ident!("FLAG_{i}");
     quote! {
-        // Matched by the table's address rather than its key: `static` items have
-        // distinct addresses, so this is exact, and it is the one comparison the arm
-        // needs — see `identity_dispatch`.
-        _ if ::core::ptr::eq(*flag, &#table) => {
+        // Matched by the table entry's address rather than its key: `OWN_FLAGS` elements
+        // have distinct static addresses, so this is exact, and it is the one comparison
+        // the arm needs — see `identity_dispatch`.
+        _ if ::core::ptr::eq(flag.as_ptr(), &OWN_FLAGS[#i]) => {
             #duplicate
             #remember_invalid_choice
             #body
@@ -4016,9 +4262,8 @@ fn arg_arm(i: usize, field: &Field) -> TokenStream {
             quote!(partial.#invalid = #found;)
         }
     });
-    let table = format_ident!("ARG_{i}");
     quote! {
-        _ if ::core::ptr::eq(*arg, &#table) => {
+        _ if ::core::ptr::eq(arg.as_ptr(), &OWN_ARGS[#i]) => {
             #remember_invalid_choice
             #body
             partial.#given = true;
@@ -4865,10 +5110,9 @@ fn argument_lookup_functions(cli: &Cli) -> TokenStream {
         .collect();
     let event_arms = flags.iter().enumerate().map(|(i, field)| {
         let key = key_ident("FLAG", Some(i));
-        let table = format_ident!("FLAG_{i}");
         let selectors = field_selectors(field);
         quote! {
-            #key if ::core::ptr::eq(*flag, &#table) => {
+            #key if ::core::ptr::eq(flag.as_ptr(), &OWN_FLAGS[#i]) => {
                 matches!(selector, #(#selectors)|*)
             }
         }
@@ -4984,7 +5228,7 @@ fn argument_lookup_functions(cli: &Cli) -> TokenStream {
             selector: &str,
         ) -> bool {
             if let usage_argv::Event::Flag { flag, .. } = event {
-                let matched = match flag.key {
+                let matched = match flag.key() {
                     #(#event_arms)*
                     _ => false,
                 };
@@ -6441,7 +6685,6 @@ fn apply_fn(cli: &Cli) -> TokenStream {
             return None;
         }
         let key = key_ident("FLAG", Some(i));
-        let table = format_ident!("FLAG_{i}");
         let body = flag_binding_body(field);
         let given = format_ident!("__given_{}", field.ident);
         let mirrored = mirrored_global_ident(field).map(|mirrored| {
@@ -6452,7 +6695,7 @@ fn apply_fn(cli: &Cli) -> TokenStream {
             }
         });
         Some(quote! {
-            #key if ::core::ptr::eq(*flag, &#table) => {
+            #key if ::core::ptr::eq(flag.as_ptr(), &OWN_FLAGS[#i]) => {
                 #body
                 #mirrored
                 partial.#given = true;
@@ -6504,9 +6747,8 @@ fn apply_fn(cli: &Cli) -> TokenStream {
     });
     let type_id_arms = flags.iter().enumerate().filter_map(|(i, field)| {
         let ty = field.value_ty.as_ref()?;
-        let table = format_ident!("FLAG_{i}");
         Some(quote! {
-            if ::core::ptr::eq(flag, &#table) {
+            if ::core::ptr::eq(flag.as_ptr(), &OWN_FLAGS[#i]) {
                 return ::core::option::Option::Some(::core::any::TypeId::of::<#ty>());
             }
         })
@@ -6569,7 +6811,7 @@ fn apply_fn(cli: &Cli) -> TokenStream {
                 usage_argv::Event::Flag { flag, value, negated } => {
                     let (value, negated) = (*value, *negated);
                     let _ = (value, negated);
-                    match flag.key {
+                    match flag.key() {
                         #(#mirrored_flag_arms)*
                         _ => false,
                     }
@@ -6581,7 +6823,7 @@ fn apply_fn(cli: &Cli) -> TokenStream {
         #[allow(dead_code)]
         pub fn __usage_flag_type_id(
             partial: &Partial,
-            flag: &usage_argv::Flag<'_>,
+            flag: usage_argv::FlagRef<'_>,
         ) -> ::core::option::Option<::core::any::TypeId> {
             let _ = (partial, flag);
             #(#type_id_arms)*
@@ -6678,9 +6920,7 @@ fn subcommand_parts(cli: &Cli) -> Option<SubcommandParts> {
 
     Some(SubcommandParts {
         commands: quote!(subcommands: <#ty as usage_argv::spec::Subcommands>::COMMANDS,),
-        external: quote!(
-            external_subcommand: <#ty as usage_argv::spec::Subcommands>::HAS_EXTERNAL,
-        ),
+        external: quote!(<#ty as usage_argv::spec::Subcommands>::HAS_EXTERNAL),
         // Resolved from the name at compile time. The variants are another expansion, so the
         // name is all there is to go on here — but `find_subcommand` searches the list during
         // const evaluation, which means a name no subcommand answers to fails to compile
@@ -6762,25 +7002,23 @@ fn subcommand_parts(cli: &Cli) -> Option<SubcommandParts> {
                 if let usage_argv::Event::Flag { flag, value, negated } = event {
                     let mut __usage_child_type = ::std::option::Option::None;
                     if let ::std::option::Option::Some(__usage_global) = #command_table
-                        .flags
-                        .iter()
-                        .copied()
+                        .flags()
                         .find(|candidate| {
-                            candidate.global
-                                && candidate.key != flag.key
-                                && candidate.binding_key != 0
-                                && candidate.binding_key == flag.binding_key
+                            candidate.global()
+                                && candidate.key() != flag.key()
+                                && candidate.binding_key() != 0
+                                && candidate.binding_key() == flag.binding_key()
                                 // A shared alias is not a redeclaration. clap mirrors a
                                 // global when the child declares the same argument identity;
                                 // `name` is the portable canonical identity while the table
                                 // key identifies the two Rust fields separately.
-                                && candidate.name == flag.name
-                                && __usage_flag_type_id(partial, candidate)
+                                && candidate.name() == flag.name()
+                                && __usage_flag_type_id(partial, *candidate)
                                     == *__usage_child_type.get_or_insert_with(|| {
                                         <#ty as usage_argv::spec::Subcommands>::flag_type_id(
                                             &partial.__usage_sub,
                                             partial.__usage_selected,
-                                            flag,
+                                            *flag,
                                         )
                                     })
                         })
@@ -6915,16 +7153,7 @@ pub fn emit_args(cli: &Cli) -> TokenStream {
     let term_width = option_u16(cli.term_width);
     let max_term_width = option_u16(cli.max_term_width);
     let unknown_flags = unknown_flags_tokens(cli);
-    let arg_required_else_help = cli.arg_required_else_help;
-    let dont_delimit_trailing_values = cli.dont_delimit_trailing_values;
     let args_override_self = cli.args_override_self;
-    let subcommand_negates_reqs = cli.subcommand_negates_reqs;
-    let args_conflicts_with_subcommands = cli.args_conflicts_with_subcommands;
-    let subcommand_precedence_over_arg = cli.subcommand_precedence_over_arg;
-    let allow_missing_positional = cli.allow_missing_positional;
-    let disable_help_flag = cli.disable_help_flag;
-    let disable_help_subcommand = cli.disable_help_subcommand;
-    let disable_version_flag = cli.disable_version_flag;
     let before_help = option_expr(cli.before_help.as_ref());
     let before_long_help = option_expr(cli.before_long_help.as_ref());
     let after_help = option_expr(cli.after_help.as_ref());
@@ -6944,16 +7173,6 @@ pub fn emit_args(cli: &Cli) -> TokenStream {
         .collect();
 
     let keys = key_consts(&cli.fingerprint, flags.len(), args.len());
-    let flag_tables = flags.iter().enumerate().map(|(i, f)| flag_table(i, f));
-    let arg_tables = args.iter().enumerate().map(|(i, f)| arg_table(i, f));
-    let flag_metas = flags
-        .iter()
-        .enumerate()
-        .map(|(i, f)| flag_meta(cli, i, f, &cli.ident));
-    let arg_metas = args
-        .iter()
-        .enumerate()
-        .map(|(i, f)| arg_meta(cli, i, f, &cli.ident));
     let clause_field = cli.fields.iter().find_map(|field| match &field.kind {
         Kind::Clause { ty, separator } => Some((field, ty, separator)),
         _ => None,
@@ -6971,8 +7190,8 @@ pub fn emit_args(cli: &Cli) -> TokenStream {
             );
             quote!(::core::option::Option::Some(&usage_argv::Clause {
                 key: 0, name: #name, separator: #separator,
-                flags: <#ty as usage_argv::spec::CommandArgs>::COMMAND.flags,
-                args: <#ty as usage_argv::spec::CommandArgs>::COMMAND.args,
+                flag_tables: <#ty as usage_argv::spec::CommandArgs>::COMMAND.flag_tables,
+                arg_tables: <#ty as usage_argv::spec::CommandArgs>::COMMAND.arg_tables,
             }))
         },
     );
@@ -6984,8 +7203,8 @@ pub fn emit_args(cli: &Cli) -> TokenStream {
             quote!(::core::option::Option::Some(&usage_argv::spec::ClauseMeta {
                 name: #name, separator: #separator, help: ::core::option::Option::None,
                 long_help: ::core::option::Option::None,
-                flags: <#ty as usage_argv::spec::CommandArgs>::META.flags,
-                args: <#ty as usage_argv::spec::CommandArgs>::META.args,
+                flag_meta_tables: <#ty as usage_argv::spec::CommandArgs>::META.flag_meta_tables,
+                arg_meta_tables: <#ty as usage_argv::spec::CommandArgs>::META.arg_meta_tables,
                 canonical_selector: <#ty as usage_argv::spec::CommandArgs>::canonical_selector,
             }))
         },
@@ -6994,22 +7213,13 @@ pub fn emit_args(cli: &Cli) -> TokenStream {
         .filter(|(_, _, separator)| separator.is_none())
         .map(|(_, ty, _)| {
             quote! {
-                const _: () = {
-                    const INNER: &usage_argv::Command<'static> =
-                        <#ty as usage_argv::spec::CommandArgs>::COMMAND;
-                    assert!(INNER.args.len() == 1,
-                        "an implicit clause needs exactly one positional argument");
-                    assert!(INNER.args[0].required && !INNER.args[0].var,
-                        "an implicit clause positional must be required and non-variadic");
-                    assert!(INNER.subcommands.is_empty(),
-                        "an implicit clause cannot contain subcommands");
-                    assert!(INNER.args[0].sigil.is_none(),
-                        "an implicit clause positional cannot use a sigil");
-                };
+                const _: () = usage_argv::assert_implicit_clause(
+                    <#ty as usage_argv::spec::CommandArgs>::COMMAND,
+                );
             }
         });
-    // Both the plain slices and, when a field is flattened, the joined arrays.
-    let tables = tables(cli);
+    // Both the plain chunk tables and, when a field is flattened, the joined table slices.
+    let tables = tables(cli, &cli.ident);
     let table_decls = &tables.decls;
     let meta_table_decls = &tables.meta_decls;
     let (group_meta_decl, group_meta_table_ref) = group_meta_table(cli);
@@ -7049,10 +7259,7 @@ pub fn emit_args(cli: &Cli) -> TokenStream {
         .as_ref()
         .map(|p| p.commands.clone())
         .unwrap_or_default();
-    let sub_external = parts
-        .as_ref()
-        .map(|p| p.external.clone())
-        .unwrap_or_default();
+    let sub_external = parts.as_ref().map(|p| p.external.clone());
     let sub_metas = parts.as_ref().map(|p| p.metas.clone()).unwrap_or_default();
     let sub_build = parts.as_ref().map(|p| p.build.clone()).unwrap_or_default();
     let sub_view_build = parts
@@ -7190,7 +7397,8 @@ pub fn emit_args(cli: &Cli) -> TokenStream {
         .effect
         .clone()
         .unwrap_or_else(|| quote!(::core::option::Option::None));
-    let hide = cli.hide;
+    let command_bits = command_bits_tokens(cli, false, sub_external.as_ref());
+    let command_meta_bits = command_meta_bits_tokens(cli.hide, cli.args_override_self);
     let parser_features = parser_features_expr(cli);
     quote! {
         #[doc(hidden)]
@@ -7211,8 +7419,6 @@ pub fn emit_args(cli: &Cli) -> TokenStream {
 
             #flatten_checks
             #keys
-            #(#flag_tables)*
-            #(#arg_tables)*
             #table_decls
 
             pub static COMMAND: usage_argv::Command = usage_argv::Command {
@@ -7220,27 +7426,16 @@ pub fn emit_args(cli: &Cli) -> TokenStream {
                 aliases: &[#(#aliases),*],
                 key: #command_key,
                 unknown_flags: #unknown_flags,
-                arg_required_else_help: #arg_required_else_help,
-                subcommand_negates_reqs: #subcommand_negates_reqs,
-                args_conflicts_with_subcommands: #args_conflicts_with_subcommands,
-                subcommand_precedence_over_arg: #subcommand_precedence_over_arg,
-                allow_missing_positional: #allow_missing_positional,
-                disable_help_flag: #disable_help_flag,
-                disable_help_subcommand: #disable_help_subcommand,
-                disable_version_flag: #disable_version_flag,
-                dont_delimit_trailing_values: #dont_delimit_trailing_values,
-                flags: #flag_table_ref,
-                args: #arg_table_ref,
+                bits: #command_bits,
+                flag_tables: #flag_table_ref,
+                arg_tables: #arg_table_ref,
                 clause: #clause_table,
                 #sub_commands
-                #sub_external
                 ..usage_argv::Command::EMPTY
             };
             #implicit_clause_assertions
             const _: () = usage_argv::assert_clause_flag_spellings(&COMMAND);
 
-            #(#flag_metas)*
-            #(#arg_metas)*
             #meta_table_decls
 
             #group_meta_decl
@@ -7251,10 +7446,9 @@ pub fn emit_args(cli: &Cli) -> TokenStream {
                 cmd: &COMMAND,
                 about: #about,
                 long_about: #long_about,
-                hide: #hide,
-                args_override_self: #args_override_self,
-                flags: #flag_meta_table_ref,
-                args: #arg_meta_table_ref,
+                bits: #command_meta_bits,
+                flag_meta_tables: #flag_meta_table_ref,
+                arg_meta_tables: #arg_meta_table_ref,
                 groups: #group_meta_table_ref,
                 flatten_groups: #flatten_group_table_ref,
                 // Built as a constant so `shared` can swap an empty one for the single static
@@ -7455,7 +7649,7 @@ pub fn emit_args(cli: &Cli) -> TokenStream {
 
                 fn flag_type_id(
                     partial: &Self::Partial,
-                    flag: &usage_argv::Flag<'_>,
+                    flag: usage_argv::FlagRef<'_>,
                 ) -> ::core::option::Option<::core::any::TypeId> {
                     __usage_flag_type_id(partial, flag)
                 }
@@ -8449,51 +8643,51 @@ pub fn emit_subcommands(subs: &Subcommands) -> TokenStream {
                 .deprecated
                 .as_deref()
                 .map(|value| option_str(Some(value)))
-                .unwrap_or_else(|| quote!(<#ty as usage_argv::spec::CommandArgs>::META.extra.deprecated));
+                .unwrap_or_else(|| quote!(<#ty as usage_argv::spec::CommandArgs>::META.deprecated()));
             let deprecated_warn_at = v
                 .deprecated_warn_at
                 .as_deref()
                 .map(|value| option_str(Some(value)))
                 .unwrap_or_else(
-                    || quote!(<#ty as usage_argv::spec::CommandArgs>::META.extra.deprecated_warn_at),
+                    || quote!(<#ty as usage_argv::spec::CommandArgs>::META.deprecated_warn_at()),
                 );
             let deprecated_remove_at = v
                 .deprecated_remove_at
                 .as_deref()
                 .map(|value| option_str(Some(value)))
                 .unwrap_or_else(
-                    || quote!(<#ty as usage_argv::spec::CommandArgs>::META.extra.deprecated_remove_at),
+                    || quote!(<#ty as usage_argv::spec::CommandArgs>::META.deprecated_remove_at()),
                 );
             let before_help = v
                 .before_help
                 .as_ref()
                 .map(|value| option_expr(Some(value)))
                 .unwrap_or_else(
-                    || quote!(<#ty as usage_argv::spec::CommandArgs>::META.extra.before_help),
+                    || quote!(<#ty as usage_argv::spec::CommandArgs>::META.before_help()),
                 );
             let before_long_help = v
                 .before_long_help
                 .as_ref()
                 .map(|value| option_expr(Some(value)))
                 .unwrap_or_else(
-                    || quote!(<#ty as usage_argv::spec::CommandArgs>::META.extra.before_long_help),
+                    || quote!(<#ty as usage_argv::spec::CommandArgs>::META.before_long_help()),
                 );
             let after_help = v
                 .after_help
                 .as_ref()
                 .map(|value| option_expr(Some(value)))
-                .unwrap_or_else(|| quote!(<#ty as usage_argv::spec::CommandArgs>::META.extra.after_help));
+                .unwrap_or_else(|| quote!(<#ty as usage_argv::spec::CommandArgs>::META.after_help()));
             let after_long_help = v
                 .after_long_help
                 .as_ref()
                 .map(|value| option_expr(Some(value)))
                 .unwrap_or_else(
-                    || quote!(<#ty as usage_argv::spec::CommandArgs>::META.extra.after_long_help),
+                    || quote!(<#ty as usage_argv::spec::CommandArgs>::META.after_long_help()),
                 );
             // A variant that declares examples speaks for the command; one that does not
             // leaves the held type's own standing, as `after_help` does.
             let examples = if v.examples.is_empty() {
-                quote!(<#ty as usage_argv::spec::CommandArgs>::META.extra.examples)
+                quote!(<#ty as usage_argv::spec::CommandArgs>::META.examples())
             } else {
                 examples_table(&v.examples)
             };
@@ -8508,17 +8702,22 @@ pub fn emit_subcommands(subs: &Subcommands) -> TokenStream {
                 .surface
                 .as_deref()
                 .map(|surface| option_str(Some(surface)))
-                .unwrap_or_else(|| quote!(<#ty as usage_argv::spec::CommandArgs>::META.extra.surface));
+                .unwrap_or_else(|| quote!(<#ty as usage_argv::spec::CommandArgs>::META.surface()));
             let available_if = if v.available_if.is_empty() {
-                quote!(<#ty as usage_argv::spec::CommandArgs>::META.extra.available_if)
+                quote!(<#ty as usage_argv::spec::CommandArgs>::META.available_if())
             } else {
                 let conditions = &v.available_if;
                 quote!(&[#(#conditions),*])
             };
             let display_order = option_u32(v.display_order);
+            let meta_bits = if hide {
+                quote!(<#ty as usage_argv::spec::CommandArgs>::META.bits | usage_argv::spec::CM_HIDE)
+            } else {
+                quote!(<#ty as usage_argv::spec::CommandArgs>::META.bits)
+            };
             quote! {
                 const #hidden_groups: &[&[&str]] = &[
-                    <#ty as usage_argv::spec::CommandArgs>::META.extra.hidden_aliases,
+                    <#ty as usage_argv::spec::CommandArgs>::META.hidden_aliases(),
                     &[#(#hidden),*],
                 ];
                 static #hidden_name: [&str; usage_argv::table_len(#hidden_groups)] =
@@ -8528,7 +8727,7 @@ pub fn emit_subcommands(subs: &Subcommands) -> TokenStream {
                         cmd: &#cmd,
                         about: #about,
                         long_about: #long_about,
-                        hide: #hide || <#ty as usage_argv::spec::CommandArgs>::META.hide,
+                        bits: #meta_bits,
                         // The held type's extras with the variant's own declarations laid
                         // over them, shared like any other command's when both are empty.
                         extra: {
@@ -8547,7 +8746,7 @@ pub fn emit_subcommands(subs: &Subcommands) -> TokenStream {
                                     available_if: #available_if,
                                     display_order: #display_order,
                                     hidden_aliases: &#hidden_name,
-                                    ..*<#ty as usage_argv::spec::CommandArgs>::META.extra
+                                    ..*<#ty as usage_argv::spec::CommandArgs>::META.extra_or_empty()
                                 };
                             usage_argv::spec::CommandExtra::shared(&__USAGE_EXTRA)
                         },
@@ -8715,15 +8914,15 @@ pub fn emit_subcommands(subs: &Subcommands) -> TokenStream {
             let meta = format_ident!("META_{i}");
             quote! {
                 ::std::option::Option::Some(#i) => {
-                    if #meta.extra.deprecated.is_some()
-                        || #meta.extra.deprecated_warn_at.is_some()
-                        || #meta.extra.deprecated_remove_at.is_some()
+                    if #meta.deprecated().is_some()
+                        || #meta.deprecated_warn_at().is_some()
+                        || #meta.deprecated_remove_at().is_some()
                     {
                         out.push(usage_argv::warn::Warning::command(
                             #meta.cmd.name,
-                            #meta.extra.deprecated,
-                            #meta.extra.deprecated_warn_at,
-                            #meta.extra.deprecated_remove_at,
+                            #meta.deprecated(),
+                            #meta.deprecated_warn_at(),
+                            #meta.deprecated_remove_at(),
                         ));
                     }
                     if let Partial::#variant(__usage_p) = partial {
@@ -9085,7 +9284,7 @@ pub fn emit_subcommands(subs: &Subcommands) -> TokenStream {
                 fn flag_type_id(
                     partial: &Self::Partial,
                     selected: ::std::option::Option<usize>,
-                    flag: &usage_argv::Flag<'_>,
+                    flag: usage_argv::FlagRef<'_>,
                 ) -> ::core::option::Option<::core::any::TypeId> {
                     match selected {
                         #(#flag_type_ids)*
@@ -11215,83 +11414,91 @@ pub fn emit_arg_group(group: &ArgGroup) -> TokenStream {
         quote!(#(#cfg)* const #key: u64 = __USAGE_KEY_BASE | #KIND_FLAG | #index;)
     });
 
-    let flags = group.variants.iter().enumerate().map(|(i, member)| {
-        let table = format_ident!("FLAG_{i}");
-        let key = key_ident("FLAG", Some(i));
-        let cfg = &member.cfg_attrs;
-        let long = &member.name;
-        let shorts: Vec<u8> = member.short.map(|short| short as u8).into_iter().collect();
-        let shape = if member.value_ty.is_some() {
-            quote!(usage_argv::Flag::VALUE)
-        } else {
-            quote!(usage_argv::Flag::BOOL)
-        };
-        quote! {
-            #(#cfg)*
-            pub static #table: usage_argv::Flag = usage_argv::Flag {
-                key: #key,
-                name: #long,
-                longs: &[#long],
-                shorts: &[#(#shorts),*],
-                ..#shape
-            };
-        }
-    });
+    let mut flag_strtab = StrTable::new();
+    let mut meta_strtab = StrTable::new();
 
-    let flag_refs = group.variants.iter().enumerate().map(|(i, member)| {
-        let table = format_ident!("FLAG_{i}");
-        let cfg = &member.cfg_attrs;
-        quote!(#(#cfg)* &#table)
-    });
-    let flag_metas = group.variants.iter().enumerate().map(|(i, member)| {
-        let table = format_ident!("FLAG_{i}");
-        let cfg = &member.cfg_attrs;
-        let help = option_str(member.help.as_deref());
-        let long_help = option_str(member.long_help.as_deref());
-        let hide = member.hide;
-        let value_name = option_str(member.value_name.as_deref());
-        let (accepted_choices, choices, choice_aliases, choice_details, ignore_case) =
-            match (&member.value_ty, member.value_enum) {
-                (Some(ty), true) => (
-                    quote!(<#ty as usage_argv::spec::ValueEnum>::ACCEPTED_CHOICES),
-                    quote!(<#ty as usage_argv::spec::ValueEnum>::CHOICES),
-                    quote!(<#ty as usage_argv::spec::ValueEnum>::ALIASES),
-                    quote!(<#ty as usage_argv::spec::ValueEnum>::DETAILS),
-                    quote!(<#ty as usage_argv::spec::ValueEnum>::IGNORE_CASE),
-                ),
-                _ => (
-                    quote!(&[]),
-                    quote!(&[]),
-                    quote!(&[]),
-                    quote!(&[]),
-                    quote!(false),
-                ),
-            };
-        quote! {
-            #(#cfg)*
-            usage_argv::spec::FlagMeta {
-                flag: &#table,
-                help: #help,
-                long_help: #long_help,
-                hide: #hide,
-                repeatable: #multiple,
-                value_name: #value_name,
-                accepted_choices: #accepted_choices,
-                choices: #choices,
-                ignore_case: #ignore_case,
-                extra: {
-                    const __USAGE_EXTRA: usage_argv::spec::FlagExtra<'static> =
-                        usage_argv::spec::FlagExtra {
-                            choice_aliases: #choice_aliases,
-                            choice_details: #choice_details,
-                            ..usage_argv::spec::FlagExtra::EMPTY
-                        };
-                    usage_argv::spec::FlagExtra::shared(&__USAGE_EXTRA)
-                },
-                ..usage_argv::spec::FlagMeta::EMPTY
+    let flags: Vec<TokenStream> = group
+        .variants
+        .iter()
+        .enumerate()
+        .map(|(i, member)| {
+            let key = key_ident("FLAG", Some(i));
+            let cfg = &member.cfg_attrs;
+            let longs_span = flag_strtab.push_list(&[&member.name]);
+            let shorts: Vec<char> = member.short.into_iter().collect();
+            let shorts_span = flag_strtab.push_shorts(&shorts);
+            let bits: u16 = if member.value_ty.is_some() { 1 << 0 } else { 0 };
+            quote! {
+                #(#cfg)*
+                usage_argv::Flag {
+                    key: #key,
+                    name: usage_argv::StrSpan::NONE,
+                    longs: #longs_span,
+                    shorts: #shorts_span,
+                    bits: #bits,
+                    ..usage_argv::Flag::BOOL
+                }
             }
-        }
-    });
+        })
+        .collect();
+
+    let flag_metas: Vec<TokenStream> = group
+        .variants
+        .iter()
+        .map(|member| {
+            let cfg = &member.cfg_attrs;
+            let help = meta_strtab.push_opt(member.help.as_deref());
+            let long_help = meta_strtab.push_opt(member.long_help.as_deref());
+            let value_name = meta_strtab.push_opt(member.value_name.as_deref());
+            let (accepted_choices, choices, choice_aliases, choice_details, ignore_case) =
+                match (&member.value_ty, member.value_enum) {
+                    (Some(ty), true) => (
+                        quote!(<#ty as usage_argv::spec::ValueEnum>::ACCEPTED_CHOICES),
+                        quote!(<#ty as usage_argv::spec::ValueEnum>::CHOICES),
+                        quote!(<#ty as usage_argv::spec::ValueEnum>::ALIASES),
+                        quote!(<#ty as usage_argv::spec::ValueEnum>::DETAILS),
+                        Some(quote!(<#ty as usage_argv::spec::ValueEnum>::IGNORE_CASE)),
+                    ),
+                    _ => (quote!(&[]), quote!(&[]), quote!(&[]), quote!(&[]), None),
+                };
+            let mut static_bits: u16 = 0;
+            if member.hide {
+                static_bits |= 1 << 5;
+            }
+            if multiple {
+                static_bits |= 1 << 12;
+            }
+            let bits = match ignore_case {
+                Some(expr) => {
+                    quote!(#static_bits | if #expr { usage_argv::spec::FM_IGNORE_CASE } else { 0 })
+                }
+                None => quote!(#static_bits),
+            };
+            quote! {
+                #(#cfg)*
+                usage_argv::spec::FlagMeta {
+                    help: #help,
+                    long_help: #long_help,
+                    value_name: #value_name,
+                    bits: #bits,
+                    extra: {
+                        const __USAGE_EXTRA: usage_argv::spec::FlagExtra<'static> =
+                            usage_argv::spec::FlagExtra {
+                                choices: #choices,
+                                accepted_choices: #accepted_choices,
+                                choice_aliases: #choice_aliases,
+                                choice_details: #choice_details,
+                                ..usage_argv::spec::FlagExtra::EMPTY
+                            };
+                        usage_argv::spec::FlagExtra::shared(&__USAGE_EXTRA)
+                    },
+                    ..usage_argv::spec::FlagMeta::EMPTY
+                }
+            }
+        })
+        .collect();
+    let flag_strings_lit = flag_strtab.literal();
+    let meta_strings_lit = meta_strtab.literal();
     let members = group.variants.iter().map(|member| {
         let cfg = &member.cfg_attrs;
         let selector = format!("--{}", member.name);
@@ -11311,7 +11518,7 @@ pub fn emit_arg_group(group: &ArgGroup) -> TokenStream {
         }
     });
     let apply_arms = group.variants.iter().enumerate().map(|(i, member)| {
-        let table = format_ident!("FLAG_{i}");
+        let key = key_ident("FLAG", Some(i));
         let given = format_ident!("given_{i}");
         let cfg = &member.cfg_attrs;
         let body = if member.value_ty.is_some() {
@@ -11333,13 +11540,12 @@ pub fn emit_arg_group(group: &ArgGroup) -> TokenStream {
         };
         quote! {
             #(#cfg)*
-            _ if ::core::ptr::eq(*flag, &#table) => {
+            #key => {
                 #body
                 true
             }
         }
     });
-    let apply_dispatch = identity_dispatch(quote!(#(#apply_arms)*));
     let given_arms = group.variants.iter().enumerate().map(|(i, member)| {
         let given = format_ident!("given_{i}");
         let cfg = &member.cfg_attrs;
@@ -11678,15 +11884,12 @@ pub fn emit_arg_group(group: &ArgGroup) -> TokenStream {
         }
     });
     let event_arms = group.variants.iter().enumerate().map(|(i, member)| {
-        let table = format_ident!("FLAG_{i}");
         let key = key_ident("FLAG", Some(i));
         let cfg = &member.cfg_attrs;
         let selectors = member_selectors(member);
         quote! {
             #(#cfg)*
-            #key if ::core::ptr::eq(*flag, &#table) => {
-                matches!(selector, #(#selectors)|*)
-            }
+            #key => matches!(selector, #(#selectors)|*),
         }
     });
     let build_many_impl = multiple.then(|| {
@@ -11725,7 +11928,17 @@ pub fn emit_arg_group(group: &ArgGroup) -> TokenStream {
                 usage_argv::key_base(::core::module_path!(), #declaration);
             #(#key_decls)*
 
-            #(#flags)*
+            static FLAG_TABLE: usage_argv::FlagTable<'static> = usage_argv::FlagTable {
+                strings: #flag_strings_lit,
+                bytes: #flag_strings_lit.as_bytes(),
+                flags: &[#(#flags),*],
+            };
+            static FLAG_META_TABLE: usage_argv::spec::FlagMetaTable<'static> =
+                usage_argv::spec::FlagMetaTable {
+                    strings: #meta_strings_lit,
+                    flags: &FLAG_TABLE,
+                    metas: &[#(#flag_metas),*],
+                };
 
             #[derive(Default)]
             pub struct Partial {
@@ -11735,9 +11948,9 @@ pub fn emit_arg_group(group: &ArgGroup) -> TokenStream {
 
             impl usage_argv::spec::ArgGroup for #ident {
                 const NAME: &'static str = #name;
-                const FLAGS: &'static [&'static usage_argv::Flag<'static>] = &[#(#flag_refs),*];
-                const FLAG_METAS: &'static [usage_argv::spec::FlagMeta<'static>] =
-                    &[#(#flag_metas),*];
+                const FLAG_TABLE: &'static usage_argv::FlagTable<'static> = &FLAG_TABLE;
+                const FLAG_META_TABLE: &'static usage_argv::spec::FlagMetaTable<'static> =
+                    &FLAG_META_TABLE;
                 const MEMBERS: &'static [&'static str] = &[#(#members),*];
                 const MULTIPLE: bool = #multiple;
 
@@ -11748,7 +11961,14 @@ pub fn emit_arg_group(group: &ArgGroup) -> TokenStream {
                     event: &usage_argv::Event<'_, '_, '_>,
                 ) -> bool {
                     match event {
-                        usage_argv::Event::Flag { flag, value, .. } => #apply_dispatch,
+                        usage_argv::Event::Flag { flag, value, .. }
+                            if ::core::ptr::eq(flag.table(), &FLAG_TABLE) =>
+                        {
+                            match flag.key() {
+                                #(#apply_arms)*
+                                _ => false,
+                            }
+                        }
                         _ => false,
                     }
                 }
@@ -11840,10 +12060,14 @@ pub fn emit_arg_group(group: &ArgGroup) -> TokenStream {
                     selector: &str,
                 ) -> bool {
                     match event {
-                        usage_argv::Event::Flag { flag, .. } => match flag.key {
-                            #(#event_arms)*
-                            _ => false,
-                        },
+                        usage_argv::Event::Flag { flag, .. }
+                            if ::core::ptr::eq(flag.table(), &FLAG_TABLE) =>
+                        {
+                            match flag.key() {
+                                #(#event_arms)*
+                                _ => false,
+                            }
+                        }
                         _ => false,
                     }
                 }

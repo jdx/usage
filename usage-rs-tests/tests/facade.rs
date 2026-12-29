@@ -2252,18 +2252,16 @@ fn flattened_args_keep_their_help_heading_topology() {
     let spec = HeadedFlatten::spec();
     let registry = spec
         .root
-        .flags
-        .iter()
-        .find(|field| field.flag.name == "registry")
+        .flags()
+        .find(|field| field.flag().name() == "registry")
         .unwrap();
     let token = spec
         .root
-        .flags
-        .iter()
-        .find(|field| field.flag.name == "token")
+        .flags()
+        .find(|field| field.flag().name() == "token")
         .unwrap();
-    assert_eq!(registry.help_heading, Some("Network"));
-    assert_eq!(token.help_heading, Some("Authentication"));
+    assert_eq!(registry.help_heading(), Some("Network"));
+    assert_eq!(token.help_heading(), Some("Authentication"));
 
     for long in [false, true] {
         let help = usage::help::render(spec, spec.root.cmd, long).unwrap();
@@ -2279,12 +2277,12 @@ fn flatten_site_next_help_heading_groups_unheaded_fields() {
     let spec = SiteHeadedFlatten::spec();
     let registry = spec
         .root
-        .flags
-        .iter()
-        .find(|field| field.flag.name == "registry")
+        .flags()
+        .find(|field| field.flag().name() == "registry")
         .unwrap();
     assert_eq!(
-        registry.help_heading, None,
+        registry.help_heading(),
+        None,
         "the heading lives on the flatten site, not the field"
     );
 
@@ -2533,9 +2531,9 @@ fn command_metadata_on_args_struct_reaches_subcommands() {
     let spec = StructMetadataCli::spec();
     let meta = spec.root.subcommands[0];
     assert_eq!(meta.cmd.aliases, ["go", "secret-run"]);
-    assert_eq!(meta.extra.hidden_aliases, ["secret-run"]);
-    assert!(meta.hide);
-    assert_eq!(meta.extra.after_long_help, Some("More details."));
+    assert_eq!(meta.hidden_aliases(), ["secret-run"]);
+    assert!(meta.hide());
+    assert_eq!(meta.after_long_help(), Some("More details."));
 
     assert!(StructMetadataCli::parse_from(&[OsStr::new("go")]).is_ok());
     assert!(StructMetadataCli::parse_from(&[OsStr::new("secret-run")]).is_ok());
@@ -2645,8 +2643,8 @@ fn subcommand_help_headings_reach_help_and_the_portable_spec() {
 #[test]
 fn typed_help_width_reaches_help_and_the_portable_spec() {
     let spec = SizedHelp::spec();
-    assert_eq!(spec.root.extra.term_width, Some(36));
-    assert_eq!(spec.root.extra.max_term_width, Some(20));
+    assert_eq!(spec.root.term_width(), Some(36));
+    assert_eq!(spec.root.max_term_width(), Some(20));
     let page = usage::argv::help::long_help(spec, &["sized-help"], &[spec.root]);
     assert!(
         page.contains("                A description long\n")
@@ -2678,7 +2676,7 @@ fn typed_help_width_reaches_help_and_the_portable_spec() {
 #[test]
 fn typed_next_line_help_reaches_help_and_the_portable_spec() {
     let spec = NextLineHelp::spec();
-    assert!(spec.root.extra.next_line_help);
+    assert!(spec.root.next_line_help());
     let page = usage::argv::help::short_help(spec, &["next-help"], &[spec.root]);
     assert!(
         page.contains("--config <CONFIG>\n    Config file."),
@@ -2698,7 +2696,7 @@ fn typed_next_line_help_reaches_help_and_the_portable_spec() {
 #[test]
 fn typed_flatten_help_reaches_help_and_the_portable_spec() {
     let spec = FlatHelp::spec();
-    assert!(spec.root.extra.flatten_help);
+    assert!(spec.root.flatten_help());
     let page = usage::argv::help::short_help(spec, &["flat-help"], &[spec.root]);
     assert!(page.contains("Usage: flat-help run"), "{page}");
     assert!(!page.contains("\nCommands:\n"), "{page}");
@@ -3587,16 +3585,15 @@ struct Oversized {
 #[test]
 fn oversized_counts_and_widths_saturate_in_the_metadata() {
     let root = Oversized::spec().root;
-    assert_eq!(root.extra.term_width, Some(u16::MAX));
-    assert_eq!(root.extra.max_term_width, Some(u16::MAX));
+    assert_eq!(root.term_width(), Some(u16::MAX));
+    assert_eq!(root.max_term_width(), Some(u16::MAX));
     let flag = |long: &str| {
-        root.flags
-            .iter()
-            .find(|f| f.flag.longs.contains(&long))
+        root.flags()
+            .find(|f| f.flag().longs().contains(long))
             .unwrap_or_else(|| panic!("--{long}"))
     };
-    assert_eq!(flag("ordered").extra.display_order, Some(u32::MAX));
-    assert_eq!(flag("repeated").extra.var_max, Some(u32::MAX));
-    assert_eq!(flag("spread").extra.value_var_max, Some(u32::MAX));
-    assert_eq!(root.args[0].var_max, Some(u32::MAX));
+    assert_eq!(flag("ordered").display_order(), Some(u32::MAX));
+    assert_eq!(flag("repeated").var_max(), Some(u32::MAX));
+    assert_eq!(flag("spread").value_var_max(), Some(u32::MAX));
+    assert_eq!(root.arg_at(0).unwrap().var_max(), Some(u32::MAX));
 }

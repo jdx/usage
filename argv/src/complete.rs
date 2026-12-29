@@ -15,10 +15,12 @@
 //! as argv had the line been run — the parser downstream should see exactly what it would see
 //! in a real invocation.
 
-use crate::spec::{ArgMeta, CommandMeta, CommandSelector, FlagMeta, Spec, SpecView};
+use crate::spec::{
+    ArgMetaRef, CommandMeta, CommandSelector, FlagMetaRef, FlagMetaTable, Spec, SpecView,
+};
 pub use crate::spec::{Candidate, CandidateKind, CompleteCtx, Completer};
 use crate::text::{push_all, push_char, replace_char, same_name, split_once_eq};
-use crate::{Arg, Command, Error, Flag, Parser};
+use crate::{ArgRef, Command, Error, FlagRef, Parser};
 use core::future::Future;
 use core::pin::Pin;
 use std::ffi::OsString;
@@ -40,9 +42,9 @@ pub struct Position<'t> {
     /// forwarding to another tool. There is no flag of *this* CLI to offer in either place.
     pub flags_possible: bool,
     /// A flag whose value the cursor is at, if the last word was one that takes a value.
-    pub awaiting_value: Option<&'t Flag<'t>>,
+    pub awaiting_value: Option<FlagRef<'t>>,
     /// The positional a word here would fill, if any are left.
-    pub next_arg: Option<&'t Arg<'t>>,
+    pub next_arg: Option<ArgRef<'t>>,
     /// Values already bound to [`next_arg`](Self::next_arg).
     ///
     /// Non-zero only for a variadic positional that is still collecting. Completion hints use
@@ -70,7 +72,7 @@ pub struct Position<'t> {
     ///
     /// Taken from the parser rather than gathered again, so what is offered is what would be
     /// accepted — shadowing included.
-    pub flags: Vec<&'t Flag<'t>>,
+    pub flags: Vec<FlagRef<'t>>,
     /// Where the words left these tables for a program they do not describe, as an index into
     /// the words `walk` was given: the external command's own word.
     ///
@@ -154,14 +156,14 @@ fn walk_inner<'t, const FEATURES: u32>(
         parser = parser.with_view(view);
     }
     let mut awaiting_value = None;
-    let mut last_arg = None;
+    let mut last_arg: Option<ArgRef<'t>> = None;
     let mut last_arg_values = 0u32;
     let mut external = None;
 
     while let Some(event) = parser.next_event() {
         match event {
             Ok(crate::Event::Arg { arg, .. }) => {
-                if last_arg.is_some_and(|prior| core::ptr::eq(prior, arg)) {
+                if last_arg.is_some_and(|prior| prior.ptr_eq(arg)) {
                     last_arg_values = last_arg_values.saturating_add(1);
                 } else {
                     last_arg = Some(arg);
@@ -208,10 +210,10 @@ fn walk_inner<'t, const FEATURES: u32>(
 
     let next_arg = parser.pending_arg();
     let mut flags: Vec<_> = parser.flags_in_scope().collect();
-    if parser.command().default_subcommand_flags
+    if parser.command().default_subcommand_flags()
         && let Some(default) = parser.command().default_subcommand
     {
-        flags.extend_from_slice(default.flags);
+        flags.extend(default.flags());
     }
     Position {
         path: parser.command_path(),
@@ -222,7 +224,7 @@ fn walk_inner<'t, const FEATURES: u32>(
         awaiting_value: awaiting_value.or_else(|| parser.collecting()),
         next_arg,
         next_arg_values: next_arg
-            .filter(|arg| last_arg.is_some_and(|prior| core::ptr::eq(prior, *arg)))
+            .filter(|arg| last_arg.is_some_and(|prior| prior.ptr_eq(*arg)))
             .map_or(0, |_| last_arg_values),
         separator_seen: parser.double_dash_seen(),
         command_start: parser.command_start(),
@@ -270,22 +272,20 @@ fn for_name_at<'a>(
     view: Option<&'a crate::spec::ViewMeta<'a>>,
 ) -> Option<Vec<Candidate<'static>>> {
     fn on(meta: &CommandMeta<'_>, name: &str) -> Option<Completer> {
-        for arg in meta.args.iter().chain(
-            meta.extra
-                .clause
-                .into_iter()
-                .flat_map(|clause| clause.args.iter()),
-        ) {
-            if same_name(arg.arg.name, name)
-                && let Some(completer) = arg.complete
+        for arg in meta
+            .args()
+            .chain(meta.clause().into_iter().flat_map(|clause| clause.args()))
+        {
+            if same_name(arg.arg().name(), name)
+                && let Some(completer) = arg.complete()
             {
                 return Some(completer);
             }
         }
-        for flag in meta.flags {
-            let value = flag.value_name.unwrap_or(flag.flag.name);
+        for flag in meta.flags() {
+            let value = flag.value_name().unwrap_or(flag.flag().name());
             if same_name(value, name)
-                && let Some(completer) = flag.complete
+                && let Some(completer) = flag.complete()
             {
                 return Some(completer);
             }
@@ -306,26 +306,20 @@ fn for_name_at<'a>(
     // request whose line does not identify either field.
     fn at_cursor(meta: &CommandMeta<'_>, name: &str, position: &Position<'_>) -> Option<Completer> {
         if let Some(wanted) = position.awaiting_value {
-            let found = meta.flags.iter().find(|field| {
-                let value = field.value_name.unwrap_or(field.flag.name);
-                core::ptr::eq(field.flag, wanted) && same_name(value, name)
+            let found = meta.flags().find(|field| {
+                let value = field.value_name().unwrap_or(field.flag().name());
+                field.flag().ptr_eq(wanted) && same_name(value, name)
             });
-            if let Some(completer) = found.and_then(|field| field.complete) {
+            if let Some(completer) = found.and_then(|field| field.complete()) {
                 return Some(completer);
             }
         }
         if let Some(wanted) = position.next_arg {
             let found = meta
-                .args
-                .iter()
-                .chain(
-                    meta.extra
-                        .clause
-                        .into_iter()
-                        .flat_map(|clause| clause.args.iter()),
-                )
-                .find(|field| core::ptr::eq(field.arg, wanted) && same_name(field.arg.name, name));
-            if let Some(completer) = found.and_then(|field| field.complete) {
+                .args()
+                .chain(meta.clause().into_iter().flat_map(|clause| clause.args()))
+                .find(|field| field.arg().ptr_eq(wanted) && same_name(field.arg().name(), name));
+            if let Some(completer) = found.and_then(|field| field.complete()) {
                 return Some(completer);
             }
         }
@@ -353,9 +347,17 @@ fn for_name_at<'a>(
     let fallback = if let Some(view) = view {
         let depth = view.root.split_ascii_whitespace().count();
         chain.get(depth).copied().and_then(|promoted| {
-            let (flags, groups) = crate::help::view_root_fields(spec, promoted, view);
+            let (carried, groups) = crate::help::view_root_fields(spec, promoted, view);
+            let carried_flag_table = carried.flag_table();
+            let carried_meta_table = carried.meta_table(&carried_flag_table);
+            let mut flag_meta_tables: Vec<&FlagMetaTable<'_>> =
+                Vec::with_capacity(1 + promoted.flag_meta_tables.len());
+            if !carried.is_empty() {
+                flag_meta_tables.push(&carried_meta_table);
+            }
+            flag_meta_tables.extend_from_slice(promoted.flag_meta_tables);
             let projected = CommandMeta {
-                flags: &flags,
+                flag_meta_tables: &flag_meta_tables,
                 groups: &groups,
                 ..*promoted
             };
@@ -427,21 +429,19 @@ pub fn __usage_answer_request<'a, const FEATURES: u32>(
 #[cfg(feature = "spec")]
 pub fn completers_on(meta: &CommandMeta<'_>) -> Vec<String> {
     let mut out = Vec::new();
-    for arg in meta.args.iter().chain(
-        meta.extra
-            .clause
-            .into_iter()
-            .flat_map(|clause| clause.args.iter()),
-    ) {
-        if arg.complete.is_some() {
-            out.push(arg.arg.name.to_ascii_lowercase());
+    for arg in meta
+        .args()
+        .chain(meta.clause().into_iter().flat_map(|clause| clause.args()))
+    {
+        if arg.complete().is_some() {
+            out.push(arg.arg().name().to_ascii_lowercase());
         }
     }
-    for flag in meta.flags {
-        if flag.complete.is_some() {
+    for flag in meta.flags() {
+        if flag.complete().is_some() {
             out.push(
-                flag.value_name
-                    .unwrap_or(flag.flag.name)
+                flag.value_name()
+                    .unwrap_or(flag.flag().name())
                     .to_ascii_lowercase(),
             );
         }
@@ -590,11 +590,11 @@ fn trace_from<'a>(
     let chain = metadata_chain_on_route(spec, &position);
     let meta = chain.as_ref().and_then(|chain| chain.last().copied());
     let next_arg = if restarted(meta, split) {
-        meta.and_then(restart_arg).map(|field| field.arg)
+        meta.and_then(restart_arg).map(|field| field.arg())
     } else {
-        position
-            .next_arg
-            .or_else(|| default_subcommand_arg(spec, split, &position).map(|(_, field)| field.arg))
+        position.next_arg.or_else(|| {
+            default_subcommand_arg(spec, split, &position).map(|(_, field)| field.arg())
+        })
     };
     let command_path = if position.help_topic {
         let argv = split
@@ -628,8 +628,8 @@ fn trace_from<'a>(
         prefix: split.prefix.clone(),
         command_path,
         flags_possible: position.flags_possible,
-        awaiting_value: position.awaiting_value.map(|flag| flag.name),
-        next_arg: next_arg.map(|arg| arg.name),
+        awaiting_value: position.awaiting_value.map(|flag| flag.name()),
+        next_arg: next_arg.map(|arg| arg.name()),
         separator_seen: position.separator_seen,
         help_topic: position.help_topic,
         candidates: answer.candidates,
@@ -1505,16 +1505,16 @@ fn declared_files_at_cursor(
     let after_restart = restarted(meta, split);
     let sigil_cursor = sigil_arg_at_cursor(spec, position, split);
     let at_cursor = if after_restart {
-        meta.and_then(restart_arg).map(|m| m.arg)
+        meta.and_then(restart_arg).map(|m| m.arg())
     } else {
         sigil_cursor
-            .map(|(_, field, _, _)| field.arg)
+            .map(|(_, field, _, _)| field.arg())
             .or(position.next_arg)
-            .or_else(|| default_subcommand_arg(spec, split, position).map(|(_, field)| field.arg))
+            .or_else(|| default_subcommand_arg(spec, split, position).map(|(_, field)| field.arg()))
     };
     if position.awaiting_value.is_none()
         && attached.is_none()
-        && at_cursor.is_some_and(|arg| arg.double_dash == crate::DoubleDash::Required)
+        && at_cursor.is_some_and(|arg| arg.double_dash() == crate::DoubleDash::Required)
         && !position.separator_seen
     {
         return None;
@@ -1528,12 +1528,12 @@ fn declared_files_at_cursor(
     let (name, complete_type) = if let Some(flag) = value_flag {
         let meta = flag_meta(spec.root, flag);
         (
-            meta.and_then(|m| m.value_name).or(Some(flag.name)),
-            meta.and_then(|m| m.extra.complete_type),
+            meta.and_then(|m| m.value_name()).or(Some(flag.name())),
+            meta.and_then(|m| m.complete_type()),
         )
     } else if let Some(arg) = at_cursor {
         let meta = arg_meta(spec.root, arg);
-        (Some(arg.name), meta.and_then(|m| m.complete_type))
+        (Some(arg.name()), meta.and_then(|m| m.complete_type()))
     } else {
         (None, None)
     };
@@ -1614,10 +1614,10 @@ fn complete_inner<'a, const FEATURES: u32>(
     // whether the set is declared, whether a separator is owed.
     let after_restart = restarted(meta, split);
     let at_cursor = if after_restart {
-        meta.and_then(restart_arg).map(|m| m.arg)
+        meta.and_then(restart_arg).map(|m| m.arg())
     } else {
         sigil_cursor
-            .map(|(_, field, _, _)| field.arg)
+            .map(|(_, field, _, _)| field.arg())
             .or(position.next_arg)
     };
 
@@ -1633,16 +1633,16 @@ fn complete_inner<'a, const FEATURES: u32>(
     let (named, declares_choices, complete_type) = if let Some(flag) = value_flag {
         let meta = flag_meta(spec.root, flag);
         (
-            meta.and_then(|m| m.value_name).or(Some(flag.name)),
-            meta.is_some_and(|m| !m.choices.is_empty() || !m.accepted_choices.is_empty()),
-            meta.and_then(|m| m.extra.complete_type),
+            meta.and_then(|m| m.value_name()).or(Some(flag.name())),
+            meta.is_some_and(|m| !m.choices().is_empty() || !m.accepted_choices().is_empty()),
+            meta.and_then(|m| m.complete_type()),
         )
     } else if let Some(arg) = at_cursor {
         let meta = arg_meta(spec.root, arg);
         (
-            Some(arg.name),
-            meta.is_some_and(|m| !m.choices.is_empty() || !m.accepted_choices.is_empty()),
-            meta.and_then(|m| m.complete_type),
+            Some(arg.name()),
+            meta.is_some_and(|m| !m.choices().is_empty() || !m.accepted_choices().is_empty()),
+            meta.and_then(|m| m.complete_type()),
         )
     } else {
         (None, false, None)
@@ -1672,7 +1672,7 @@ fn complete_inner<'a, const FEATURES: u32>(
     // the positional has nothing to say about the flag: `ex --from ⌶` takes a path whatever the
     // argument after it needs.
     let needs_separator = value_flag.is_none()
-        && at_cursor.is_some_and(|arg| arg.double_dash == crate::DoubleDash::Required)
+        && at_cursor.is_some_and(|arg| arg.double_dash() == crate::DoubleDash::Required)
         && !position.separator_seen;
 
     // Two questions, and the reference asks both. Was anything found — because a position that
@@ -1889,8 +1889,8 @@ fn overlay_at_cursor<'o>(
             restart_arg(owner).map(|field| {
                 (
                     owner,
-                    field.arg.name,
-                    field.arg.double_dash == crate::DoubleDash::Required,
+                    field.arg().name(),
+                    field.arg().double_dash() == crate::DoubleDash::Required,
                 )
             })
         })
@@ -1898,10 +1898,15 @@ fn overlay_at_cursor<'o>(
         .awaiting_value
         .or_else(|| attached.map(|(flag, _, _)| flag))
     {
-        flag_meta_owner_on_route(spec, position, flag)
-            .map(|(owner, field)| (owner, field.value_name.unwrap_or(field.flag.name), false))
+        flag_meta_owner_on_route(spec, position, flag).map(|(owner, field)| {
+            (
+                owner,
+                field.value_name().unwrap_or(field.flag().name()),
+                false,
+            )
+        })
     } else if let Some((owner, field, _, _)) = sigil_target {
-        Some((owner, field.arg.name, false))
+        Some((owner, field.arg().name(), false))
     } else {
         position
             .next_arg
@@ -1909,16 +1914,16 @@ fn overlay_at_cursor<'o>(
             .map(|(owner, field)| {
                 (
                     owner,
-                    field.arg.name,
-                    field.arg.double_dash == crate::DoubleDash::Required,
+                    field.arg().name(),
+                    field.arg().double_dash() == crate::DoubleDash::Required,
                 )
             })
             .or_else(|| {
                 default_subcommand_arg(spec, split, position).map(|(owner, field)| {
                     (
                         owner,
-                        field.arg.name,
-                        field.arg.double_dash == crate::DoubleDash::Required,
+                        field.arg().name(),
+                        field.arg().double_dash() == crate::DoubleDash::Required,
                     )
                 })
             })
@@ -1961,7 +1966,7 @@ fn sigil_arg_at_cursor<'a, 'p>(
     spec: &Spec<'a>,
     position: &Position<'_>,
     split: &'p Split,
-) -> Option<(&'a CommandMeta<'a>, &'a ArgMeta<'a>, &'a str, &'p str)> {
+) -> Option<(&'a CommandMeta<'a>, ArgMetaRef<'a>, &'a str, &'p str)> {
     sigil_arg_on_chain(&metadata_chain_on_route(spec, position)?, position, split)
 }
 
@@ -1970,7 +1975,7 @@ fn sigil_arg_on_chain<'a, 'p>(
     chain: &[&'a CommandMeta<'a>],
     position: &Position<'_>,
     split: &'p Split,
-) -> Option<(&'a CommandMeta<'a>, &'a ArgMeta<'a>, &'a str, &'p str)> {
+) -> Option<(&'a CommandMeta<'a>, ArgMetaRef<'a>, &'a str, &'p str)> {
     if !position.flags_possible
         || position.awaiting_value.is_some()
         || restart_seen(chain.last().copied(), split)
@@ -1982,10 +1987,10 @@ fn sigil_arg_on_chain<'a, 'p>(
     // answers, written as a loop because the adapter chain is a type of its own to compile.
     let mut best = None;
     for &owner in chain {
-        for field in owner.args {
+        for field in owner.args() {
             let Some(sigil) = field
-                .arg
-                .sigil
+                .arg()
+                .sigil()
                 .and_then(|value| core::str::from_utf8(value).ok())
             else {
                 continue;
@@ -2004,14 +2009,13 @@ fn sigil_arg_on_chain<'a, 'p>(
 fn flag_meta_owner_on_route<'a>(
     spec: &Spec<'a>,
     position: &Position<'_>,
-    flag: &Flag<'_>,
-) -> Option<(&'a CommandMeta<'a>, &'a FlagMeta<'a>)> {
+    flag: FlagRef<'_>,
+) -> Option<(&'a CommandMeta<'a>, FlagMetaRef<'a>)> {
     let chain = metadata_chain_on_route(spec, position)?;
     chain.iter().rev().find_map(|owner| {
         owner
-            .flags
-            .iter()
-            .find(|field| core::ptr::eq(field.flag, flag))
+            .flags()
+            .find(|field| field.flag().ptr_eq(flag))
             .map(|field| (*owner, field))
     })
 }
@@ -2019,21 +2023,17 @@ fn flag_meta_owner_on_route<'a>(
 fn arg_meta_owner_on_route<'a>(
     spec: &Spec<'a>,
     position: &Position<'_>,
-    arg: &Arg<'_>,
-) -> Option<(&'a CommandMeta<'a>, &'a ArgMeta<'a>)> {
+    arg: ArgRef<'_>,
+) -> Option<(&'a CommandMeta<'a>, ArgMetaRef<'a>)> {
     let chain = metadata_chain_on_route(spec, position)?;
     chain.iter().rev().find_map(|owner| {
         owner
-            .args
-            .iter()
-            .find(|field| core::ptr::eq(field.arg, arg))
+            .args()
+            .find(|field| field.arg().ptr_eq(arg))
             .or_else(|| {
-                owner.extra.clause.and_then(|clause| {
-                    clause
-                        .args
-                        .iter()
-                        .find(|field| core::ptr::eq(field.arg, arg))
-                })
+                owner
+                    .clause()
+                    .and_then(|clause| clause.args().find(|field| field.arg().ptr_eq(arg)))
             })
             .map(|field| (*owner, field))
     })
@@ -2043,7 +2043,7 @@ fn default_subcommand_arg<'a>(
     spec: &Spec<'a>,
     split: &Split,
     position: &Position<'_>,
-) -> Option<(&'a CommandMeta<'a>, &'a ArgMeta<'a>)> {
+) -> Option<(&'a CommandMeta<'a>, ArgMetaRef<'a>)> {
     if !core::ptr::eq(position.cmd, spec.root.cmd) || position.help_topic || split.cword == 0 {
         return None;
     }
@@ -2056,15 +2056,14 @@ fn default_subcommand_arg<'a>(
 }
 
 /// The first argument that advances the ordinary positional cursor.
-fn first_ordinary_arg<'m, 'a>(meta: &'m CommandMeta<'a>) -> Option<&'m ArgMeta<'a>> {
-    meta.args.iter().find(|field| field.arg.sigil.is_none())
+fn first_ordinary_arg<'a>(meta: &CommandMeta<'a>) -> Option<ArgMetaRef<'a>> {
+    meta.args().find(|field| field.arg().sigil().is_none())
 }
 
 /// The positional target immediately after this command's restart token.
-fn restart_arg<'m, 'a>(meta: &'m CommandMeta<'a>) -> Option<&'m ArgMeta<'a>> {
-    meta.extra
-        .clause
-        .and_then(|clause| clause.args.first())
+fn restart_arg<'a>(meta: &CommandMeta<'a>) -> Option<ArgMetaRef<'a>> {
+    meta.clause()
+        .and_then(|clause| clause.args().next())
         .or_else(|| first_ordinary_arg(meta))
 }
 
@@ -2112,7 +2111,7 @@ fn candidates_at<'a>(
     split: &Split,
     position: &Position<'_>,
     meta: Option<&'a CommandMeta<'a>>,
-    sigil_arg: Option<(&'a CommandMeta<'a>, &'a ArgMeta<'a>, &'a str, &str)>,
+    sigil_arg: Option<(&'a CommandMeta<'a>, ArgMetaRef<'a>, &'a str, &str)>,
     in_view: bool,
 ) -> Vec<Candidate<'a>> {
     let token = split.prefix.as_str();
@@ -2123,9 +2122,9 @@ fn candidates_at<'a>(
             Some((flag, form, value_prefix)) => flag_meta(spec.root, flag)
                 .map(|meta| {
                     let mut found = declared(
-                        meta.choices,
-                        meta.extra.choice_details,
-                        meta.complete,
+                        meta.choices(),
+                        meta.choice_details(),
+                        meta.complete(),
                         split,
                         position,
                         value_prefix,
@@ -2137,8 +2136,8 @@ fn candidates_at<'a>(
             None => flag_forms(spec, position, token, in_view),
         }
     } else if restarted(meta, split) {
-        // Past a restart token — mise's `:::`, which starts a fresh invocation of the same
-        // command — the cursor is at its first clause argument, or its first ordinary argument
+        // Past a restart token — mise's `:::` — starts a fresh invocation of the same
+        // command — the cursor is back at its first clause argument, or its first ordinary argument
         // when there is no clause, whatever the words before the token filled.
         meta.and_then(restart_arg)
             .map(|m| positional(m, position, split, token))
@@ -2147,9 +2146,9 @@ fn candidates_at<'a>(
         flag_meta(spec.root, flag)
             .map(|m| {
                 declared(
-                    m.choices,
-                    m.extra.choice_details,
-                    m.complete,
+                    m.choices(),
+                    m.choice_details(),
+                    m.complete(),
                     split,
                     position,
                     token,
@@ -2193,14 +2192,14 @@ fn candidates_at<'a>(
 fn attached_long_value<'t, 'p>(
     position: &Position<'t>,
     token: &'p str,
-) -> Option<(&'t Flag<'t>, &'p str, &'p str)> {
+) -> Option<(FlagRef<'t>, &'p str, &'p str)> {
     let (form, prefix) = split_once_eq(token)?;
     let long = form.strip_prefix("--")?;
     position
         .flags
         .iter()
         .copied()
-        .find(|flag| (flag.takes_value || flag.bool_value) && crate::has_str(flag.longs, long))
+        .find(|flag| (flag.takes_value() || flag.bool_value()) && flag.longs().contains(long))
         .map(|flag| (flag, form, prefix))
 }
 
@@ -2218,7 +2217,7 @@ fn attach_candidates(candidates: &mut [Candidate<'_>], form: &str) {
 /// invocation — so the cursor is back at the first argument rather than wherever the previous
 /// words had reached.
 fn restarted(meta: Option<&CommandMeta<'_>>, split: &Split) -> bool {
-    let Some(token) = meta.and_then(|m| m.extra.restart_token) else {
+    let Some(token) = meta.and_then(|m| m.restart_token()) else {
         return false;
     };
     split
@@ -2228,7 +2227,7 @@ fn restarted(meta: Option<&CommandMeta<'_>>, split: &Split) -> bool {
 }
 
 fn restart_seen(meta: Option<&CommandMeta<'_>>, split: &Split) -> bool {
-    let Some(token) = meta.and_then(|m| m.extra.restart_token) else {
+    let Some(token) = meta.and_then(|m| m.restart_token()) else {
         return false;
     };
     split
@@ -2286,7 +2285,7 @@ fn offer_owned_like<'a>(
 fn subcommands<'a>(meta: &'a CommandMeta<'a>, token: &str) -> Vec<Candidate<'a>> {
     let mut out = Vec::new();
     for sub in meta.subcommands {
-        if sub.hide {
+        if sub.hide() {
             continue;
         }
         for name in core::iter::once(&sub.cmd.name).chain(sub.cmd.aliases.iter()) {
@@ -2294,7 +2293,7 @@ fn subcommands<'a>(meta: &'a CommandMeta<'a>, token: &str) -> Vec<Candidate<'a>>
             // old name kept working after a rename. The parse table holds it beside the
             // visible ones because both must be *accepted*; only the metadata says which are
             // meant to be *offered*.
-            if crate::has_str(sub.extra.hidden_aliases, name) {
+            if crate::has_str(sub.hidden_aliases(), name) {
                 continue;
             }
             if name.starts_with(token) {
@@ -2304,9 +2303,9 @@ fn subcommands<'a>(meta: &'a CommandMeta<'a>, token: &str) -> Vec<Candidate<'a>>
                     CandidateKind::Command,
                     deprecated_description(
                         sub.about,
-                        sub.extra.deprecated,
-                        sub.extra.deprecated_warn_at,
-                        sub.extra.deprecated_remove_at,
+                        sub.deprecated(),
+                        sub.deprecated_warn_at(),
+                        sub.deprecated_remove_at(),
                     ),
                 );
             }
@@ -2338,26 +2337,26 @@ fn flag_forms<'a>(
     // first, hidden or not, exactly as the parser resolves it.
     // Not the default command's flags: the parser answers a supplied flag before it chooses
     // the default command, so a hidden `--help` there takes nothing.
-    let default_flags: &[&Flag<'_>] = match position.cmd.default_subcommand {
-        Some(default) if position.cmd.default_subcommand_flags => default.flags,
-        _ => &[],
+    let default_flag_count = match position.cmd.default_subcommand {
+        Some(default) if position.cmd.default_subcommand_flags() => default.flag_count(),
+        _ => 0,
     };
     let mut claimed = Vec::new();
     // They are the tail of the list, appended after the parser's own, so a flag the root and
     // the default command share still counts once, at its place among the parser's.
-    let parser_owned = position.flags.len().saturating_sub(default_flags.len());
-    for flag in &position.flags[..parser_owned] {
-        for long in flag.longs.iter().copied().chain(flag.negate) {
+    let parser_owned = position.flags.len().saturating_sub(default_flag_count);
+    for &flag in &position.flags[..parser_owned] {
+        for long in flag.longs().chain(flag.negate()) {
             claimed.push(crate::help::Form::Long(long));
         }
-        for short in flag.shorts {
+        for short in flag.shorts() {
             claimed.push(crate::help::Form::Short(*short));
         }
     }
-    let mut flags: Vec<(&Flag<'_>, Option<&'a FlagMeta<'a>>)> = position
+    let mut flags: Vec<(FlagRef<'_>, Option<FlagMetaRef<'a>>)> = position
         .flags
         .iter()
-        .map(|flag| (*flag, flag_meta(spec.root, flag)))
+        .map(|&flag| (flag, flag_meta(spec.root, flag)))
         .collect();
     flags.extend(
         crate::help::supplied_entries(position.cmd, &claimed)
@@ -2367,11 +2366,11 @@ fn flag_forms<'a>(
             .filter(|meta| {
                 !in_view
                     || !matches!(
-                        meta.flag.key,
+                        meta.flag().key(),
                         crate::VERSION_LONG_KEY | crate::VERSION_SHORT_KEY
                     )
             })
-            .map(|meta| (meta.flag, Some(meta))),
+            .map(|meta| (meta.flag(), Some(meta))),
     );
     if in_view {
         flags.extend(
@@ -2379,33 +2378,33 @@ fn flag_forms<'a>(
                 .into_iter()
                 .filter(|meta| {
                     matches!(
-                        meta.flag.key,
+                        meta.flag().key(),
                         crate::VERSION_LONG_KEY | crate::VERSION_SHORT_KEY
                     )
                 })
-                .map(|meta| (meta.flag, Some(meta))),
+                .map(|meta| (meta.flag(), Some(meta))),
         );
     }
     for (flag, meta) in flags {
-        if meta.is_some_and(|m| m.hide) {
+        if meta.is_some_and(|m| m.hide()) {
             continue;
         }
         // A negation is a way to write the same flag, so it carries the same help — the
         // reference leaves it bare, which reads as a flag nobody documented.
         let description = meta.and_then(|m| {
             deprecated_description(
-                m.help,
-                m.extra.deprecated,
-                m.extra.deprecated_warn_at,
-                m.extra.deprecated_remove_at,
+                m.help(),
+                m.deprecated(),
+                m.deprecated_warn_at(),
+                m.deprecated_remove_at(),
             )
         });
         let mut offer = |value: String| {
             offer_owned_like(&mut out, value, CandidateKind::Flag, &description);
         };
         if shorts {
-            for &short in flag.shorts {
-                if meta.is_some_and(|m| crate::has_byte(m.extra.hidden_shorts, short)) {
+            for &short in flag.shorts() {
+                if meta.is_some_and(|m| crate::has_byte(m.hidden_shorts(), short)) {
                     continue;
                 }
                 // Written out rather than with `is_none_or`, which this crate's MSRV predates.
@@ -2422,22 +2421,23 @@ fn flag_forms<'a>(
         }
         if longs {
             // No metadata hides a negation: `hidden_longs` names longs.
-            for i in 0..flag.longs.len() + usize::from(flag.negate.is_some()) {
-                let long = match flag.longs.get(i) {
-                    Some(long) => *long,
-                    None => flag.negate.unwrap_or_default(),
-                };
-                if i < flag.longs.len()
-                    && meta.is_some_and(|m| crate::has_str(m.extra.hidden_longs, long))
-                {
+            for long in flag.longs() {
+                if meta.is_some_and(|m| crate::has_str(m.hidden_longs(), long)) {
                     continue;
                 }
+                let mut value = String::from("--");
+                value.push_str(long);
+                if value.starts_with(token) {
+                    offer(value);
+                }
+            }
+            if let Some(negate) = flag.negate() {
                 // The table holds a negation the way the parser matches it — with the dashes
                 // already taken off — so a candidate has to put them back. Offered bare, it
                 // never matched a `--` the user had typed, and a lone `-` offered a word no
                 // shell would accept.
                 let mut value = String::from("--");
-                value.push_str(long);
+                value.push_str(negate);
                 if value.starts_with(token) {
                     offer(value);
                 }
@@ -2491,12 +2491,12 @@ fn deprecated_description<'a>(
 /// only useful thing to offer is the separator itself, and only when nothing has been typed to
 /// filter it away.
 fn positional<'a>(
-    meta: &'a ArgMeta<'a>,
+    meta: ArgMetaRef<'a>,
     position: &Position<'_>,
     split: &Split,
     token: &str,
 ) -> Vec<Candidate<'a>> {
-    if meta.arg.double_dash == crate::DoubleDash::Required && !position.separator_seen {
+    if meta.arg().double_dash() == crate::DoubleDash::Required && !position.separator_seen {
         if token.is_empty() {
             let mut out = Vec::new();
             offer(&mut out, "--", CandidateKind::Value, None);
@@ -2505,9 +2505,9 @@ fn positional<'a>(
         return Vec::new();
     }
     declared(
-        meta.choices,
-        meta.choice_details,
-        meta.complete,
+        meta.choices(),
+        meta.choice_details(),
+        meta.complete(),
         split,
         position,
         token,
@@ -2597,23 +2597,20 @@ fn choices<'a>(
 /// it, which is an ancestor of the one being completed, and two commands may declare different
 /// flags under one name.
 #[inline(never)]
-fn flag_meta<'a>(meta: &'a CommandMeta<'a>, flag: &Flag<'_>) -> Option<&'a FlagMeta<'a>> {
-    meta.flags
-        .iter()
-        .find(|m| core::ptr::eq(m.flag, flag))
+fn flag_meta<'a>(meta: &'a CommandMeta<'a>, flag: FlagRef<'_>) -> Option<FlagMetaRef<'a>> {
+    meta.flags()
+        .find(|m| m.flag().ptr_eq(flag))
         .or_else(|| meta.subcommands.iter().find_map(|sub| flag_meta(sub, flag)))
 }
 
 /// The metadata for an argument, wherever in the tree it was declared.
 #[inline(never)]
-fn arg_meta<'a>(meta: &'a CommandMeta<'a>, arg: &Arg<'_>) -> Option<&'a ArgMeta<'a>> {
-    meta.args
-        .iter()
-        .find(|m| core::ptr::eq(m.arg, arg))
+fn arg_meta<'a>(meta: &'a CommandMeta<'a>, arg: ArgRef<'_>) -> Option<ArgMetaRef<'a>> {
+    meta.args()
+        .find(|m| m.arg().ptr_eq(arg))
         .or_else(|| {
-            meta.extra
-                .clause
-                .and_then(|clause| clause.args.iter().find(|m| core::ptr::eq(m.arg, arg)))
+            meta.clause()
+                .and_then(|clause| clause.args().find(|m| m.arg().ptr_eq(arg)))
         })
         .or_else(|| meta.subcommands.iter().find_map(|sub| arg_meta(sub, arg)))
 }
@@ -2929,7 +2926,11 @@ fn floor_char_boundary(s: &str, index: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::spec::CommandExtra;
+    use crate::spec::{
+        ArgExtra, ArgMetaDef, ArgMetaTable, CM_HIDE, CommandExtra, FlagExtra, FlagMetaDef,
+        FlagMetaTable,
+    };
+    use crate::{ArgDef, ArgTable, CMD_EXTERNAL_SUBCOMMAND, FlagDef, FlagTable};
     use std::task::{Context, Poll, Waker};
 
     fn run_ready<F: Future>(future: F) -> F::Output {
@@ -2944,7 +2945,7 @@ mod tests {
 
     /// A small tree with the shapes that make a cursor's position non-obvious: a global flag,
     /// a flag that takes a value, a subcommand of a subcommand, and a wrapper that forwards.
-    static GLOBAL: Flag = Flag {
+    static GLOBAL_TABLE: FlagTable<'static> = crate::flag_table![FlagDef {
         key: 1,
         name: "verbose",
         longs: &["verbose"],
@@ -2952,43 +2953,43 @@ mod tests {
         global: true,
         // Held without its dashes, which is how the parser matches it.
         negate: Some("quiet"),
-        ..Flag::BOOL
-    };
-    static JOBS: Flag = Flag {
+        ..FlagDef::BOOL
+    }];
+    static JOBS_TABLE: FlagTable<'static> = crate::flag_table![FlagDef {
         key: 2,
         name: "jobs",
         longs: &["jobs"],
-        ..Flag::VALUE
-    };
+        ..FlagDef::VALUE
+    }];
     /// A flag that keeps claiming words once it has one.
-    static TOOLS: Flag = Flag {
+    static TOOLS_TABLE: FlagTable<'static> = crate::flag_table![FlagDef {
         key: 8,
         name: "tools",
         longs: &["tools"],
         variadic: true,
-        ..Flag::VALUE
-    };
-    static TOOL: Arg = Arg {
+        ..FlagDef::VALUE
+    }];
+    static TOOL_TABLE: ArgTable<'static> = crate::arg_table![ArgDef {
         key: 3,
         name: "TOOL",
-        ..Arg::REQUIRED
-    };
+        ..ArgDef::REQUIRED
+    }];
     static USE: Command = Command {
         name: "use",
         aliases: &["u"],
-        flags: &[&JOBS, &TOOLS],
-        args: &[&TOOL],
+        flag_tables: &[&JOBS_TABLE, &TOOLS_TABLE],
+        arg_tables: &[&TOOL_TABLE],
         ..Command::EMPTY
     };
-    static FORWARDED: Arg = Arg {
+    static FORWARDED_TABLE: ArgTable<'static> = crate::arg_table![ArgDef {
         key: 4,
         name: "ARGS",
         double_dash: crate::DoubleDash::Automatic,
-        ..Arg::VAR
-    };
+        ..ArgDef::VAR
+    }];
     static EXEC: Command = Command {
         name: "exec",
-        args: &[&FORWARDED],
+        arg_tables: &[&FORWARDED_TABLE],
         ..Command::EMPTY
     };
     static LS: Command = Command {
@@ -2997,85 +2998,89 @@ mod tests {
     };
     /// Two arguments and a restart token, so that "back at the first" is a different answer
     /// from "wherever the words reached".
-    static FIRST: Arg = Arg {
-        key: 5,
-        name: "FIRST",
-        ..Arg::REQUIRED
-    };
-    static SECOND: Arg = Arg {
-        key: 6,
-        name: "SECOND",
-        ..Arg::REQUIRED
-    };
+    static TASK_ARGS: ArgTable<'static> = crate::arg_table![
+        ArgDef {
+            key: 5,
+            name: "FIRST",
+            ..ArgDef::REQUIRED
+        },
+        ArgDef {
+            key: 6,
+            name: "SECOND",
+            ..ArgDef::REQUIRED
+        },
+    ];
     static TASK: Command = Command {
         name: "task",
-        args: &[&FIRST, &SECOND],
+        arg_tables: &[&TASK_ARGS],
         ..Command::EMPTY
     };
     /// A restarting command whose first argument takes paths and whose second does not, so that
     /// "which argument is the cursor at" has two different answers.
-    static SCRIPT_ARG: Arg = Arg {
-        key: 13,
-        name: "FILE",
-        ..Arg::REQUIRED
-    };
-    static MODE: Arg = Arg {
-        key: 14,
-        name: "MODE",
-        ..Arg::REQUIRED
-    };
-    static SHIP: Command = Command {
-        name: "ship",
+    static SHIP_ARGS: ArgTable<'static> = crate::arg_table![
         // The choices-bearing one first, so that "which argument is the cursor at" has two
         // different *answers* rather than two routes to the same one.
-        args: &[&MODE, &SCRIPT_ARG],
+        ArgDef {
+            key: 14,
+            name: "MODE",
+            ..ArgDef::REQUIRED
+        },
+        ArgDef {
+            key: 13,
+            name: "FILE",
+            ..ArgDef::REQUIRED
+        },
+    ];
+    static SHIP: Command = Command {
+        name: "ship",
+        arg_tables: &[&SHIP_ARGS],
         ..Command::EMPTY
     };
-    static FILE: Arg = Arg {
+    static FILE_TABLE: ArgTable<'static> = crate::arg_table![ArgDef {
         key: 9,
         name: "FILE",
-        ..Arg::REQUIRED
-    };
+        ..ArgDef::REQUIRED
+    }];
     /// A path-named argument that is not fillable until a `--` is typed.
-    static PIPED: Arg = Arg {
+    static PIPED_TABLE: ArgTable<'static> = crate::arg_table![ArgDef {
         key: 11,
         name: "PATH",
         double_dash: crate::DoubleDash::Required,
-        ..Arg::REQUIRED
-    };
-    static FROM: Flag = Flag {
+        ..ArgDef::REQUIRED
+    }];
+    static FROM_TABLE: FlagTable<'static> = crate::flag_table![FlagDef {
         key: 12,
         name: "from",
         longs: &["from"],
-        ..Flag::VALUE
-    };
+        ..FlagDef::VALUE
+    }];
     static PIPE: Command = Command {
         name: "pipe",
-        flags: &[&FROM],
-        args: &[&PIPED],
+        flag_tables: &[&FROM_TABLE],
+        arg_tables: &[&PIPED_TABLE],
         ..Command::EMPTY
     };
-    static EDIT: Command = Command {
-        name: "edit",
-        flags: &[&INTO],
-        args: &[&FILE],
-        ..Command::EMPTY
-    };
-    static INTO: Flag = Flag {
+    static INTO_TABLE: FlagTable<'static> = crate::flag_table![FlagDef {
         key: 10,
         name: "into",
         longs: &["into"],
-        ..Flag::VALUE
+        ..FlagDef::VALUE
+    }];
+    static EDIT: Command = Command {
+        name: "edit",
+        flag_tables: &[&INTO_TABLE],
+        arg_tables: &[&FILE_TABLE],
+        ..Command::EMPTY
     };
-    static AFTER: Arg = Arg {
+    static AFTER_TABLE: ArgTable<'static> = crate::arg_table![ArgDef {
         key: 7,
         name: "AFTER",
         double_dash: crate::DoubleDash::Required,
-        ..Arg::REQUIRED
-    };
+        ..ArgDef::REQUIRED
+    }];
     static WRAP: Command = Command {
         name: "wrap",
-        args: &[&AFTER],
+        arg_tables: &[&AFTER_TABLE],
         ..Command::EMPTY
     };
     static PLUGINS: Command = Command {
@@ -3085,7 +3090,7 @@ mod tests {
     };
     static ROOT: Command = Command {
         name: "mise",
-        flags: &[&GLOBAL],
+        flag_tables: &[&GLOBAL_TABLE],
         subcommands: &[&USE, &EXEC, &PLUGINS],
         ..Command::EMPTY
     };
@@ -3112,30 +3117,41 @@ mod tests {
         subcommands: &[&META_LS],
         ..CommandMeta::EMPTY
     };
+    static JOBS_EXTRA: FlagExtra = FlagExtra {
+        choices: &["1", "2", "4"],
+        choice_details: &[crate::spec::ChoiceMeta {
+            value: "2",
+            help: Some("Two workers"),
+            hide: false,
+            aliases: &[],
+        }],
+        ..FlagExtra::EMPTY
+    };
+    static JOBS_META: FlagMetaTable = crate::flag_meta_table!(
+        &JOBS_TABLE,
+        [FlagMetaDef {
+            help: Some("How many at once"),
+            extra: Some(&JOBS_EXTRA),
+            ..FlagMetaDef::EMPTY
+        }]
+    );
+    static TOOL_EXTRA: ArgExtra = ArgExtra {
+        choices: &["node", "python"],
+        ..ArgExtra::EMPTY
+    };
+    static TOOL_META: ArgMetaTable = crate::arg_meta_table!(
+        &TOOL_TABLE,
+        [ArgMetaDef {
+            help: Some("Which tool"),
+            extra: Some(&TOOL_EXTRA),
+            ..ArgMetaDef::EMPTY
+        }]
+    );
     static META_USE: CommandMeta = CommandMeta {
         cmd: &USE,
         about: Some("Use a tool"),
-        flags: &[FlagMeta {
-            flag: &JOBS,
-            help: Some("How many at once"),
-            choices: &["1", "2", "4"],
-            extra: &crate::spec::FlagExtra {
-                choice_details: &[crate::spec::ChoiceMeta {
-                    value: "2",
-                    help: Some("Two workers"),
-                    hide: false,
-                    aliases: &[],
-                }],
-                ..crate::spec::FlagExtra::EMPTY
-            },
-            ..FlagMeta::EMPTY
-        }],
-        args: &[ArgMeta {
-            arg: &TOOL,
-            help: Some("Which tool"),
-            choices: &["node", "python"],
-            ..ArgMeta::EMPTY
-        }],
+        flag_meta_tables: &[&JOBS_META],
+        arg_meta_tables: &[&TOOL_META],
         ..CommandMeta::EMPTY
     };
     /// What answers for `mise install <TOOL>`: everything it knows, prefix and all, because the
@@ -3154,184 +3170,252 @@ mod tests {
         ]
     }
 
-    static TOOL_ARG: Arg = Arg {
+    static TOOL_ARG_TABLE: ArgTable<'static> = crate::arg_table![ArgDef {
         key: 15,
         name: "TOOL",
-        ..Arg::REQUIRED
-    };
-    static ONLY: Flag = Flag {
-        key: 16,
-        name: "only",
-        longs: &["only"],
-        ..Flag::VALUE
-    };
+        ..ArgDef::REQUIRED
+    }];
     /// A flag whose completer is *not* the argument's, so which one answered is visible.
     fn sources(_ctx: &CompleteCtx<'_>) -> Vec<Candidate<'static>> {
         vec![Candidate::new("upstream")]
     }
-    static SOURCE: Flag = Flag {
-        key: 17,
-        name: "source",
-        longs: &["source"],
-        ..Flag::VALUE
-    };
+    static INSTALL_FLAGS: FlagTable<'static> = crate::flag_table![
+        FlagDef {
+            key: 16,
+            name: "only",
+            longs: &["only"],
+            ..FlagDef::VALUE
+        },
+        FlagDef {
+            key: 17,
+            name: "source",
+            longs: &["source"],
+            ..FlagDef::VALUE
+        },
+    ];
     static INSTALL: Command = Command {
         name: "install",
-        flags: &[&ONLY, &SOURCE],
-        args: &[&TOOL_ARG],
+        flag_tables: &[&INSTALL_FLAGS],
+        arg_tables: &[&TOOL_ARG_TABLE],
         ..Command::EMPTY
     };
+    static ONLY_EXTRA: FlagExtra = FlagExtra {
+        complete: Some(tools),
+        ..FlagExtra::EMPTY
+    };
+    static SOURCE_EXTRA: FlagExtra = FlagExtra {
+        complete: Some(sources),
+        ..FlagExtra::EMPTY
+    };
+    static INSTALL_FLAG_METAS: FlagMetaTable = crate::flag_meta_table!(
+        &INSTALL_FLAGS,
+        [
+            FlagMetaDef {
+                help: Some("Just this one"),
+                extra: Some(&ONLY_EXTRA),
+                ..FlagMetaDef::EMPTY
+            },
+            FlagMetaDef {
+                help: Some("Where from"),
+                extra: Some(&SOURCE_EXTRA),
+                ..FlagMetaDef::EMPTY
+            },
+        ]
+    );
+    static TOOL_ARG_EXTRA: ArgExtra = ArgExtra {
+        complete: Some(tools),
+        ..ArgExtra::EMPTY
+    };
+    static TOOL_ARG_META: ArgMetaTable = crate::arg_meta_table!(
+        &TOOL_ARG_TABLE,
+        [ArgMetaDef {
+            help: Some("Which tool"),
+            extra: Some(&TOOL_ARG_EXTRA),
+            ..ArgMetaDef::EMPTY
+        }]
+    );
     static META_INSTALL: CommandMeta = CommandMeta {
         cmd: &INSTALL,
         about: Some("Install a tool"),
-        flags: &[
-            FlagMeta {
-                flag: &ONLY,
-                help: Some("Just this one"),
-                complete: Some(tools),
-                ..FlagMeta::EMPTY
-            },
-            FlagMeta {
-                flag: &SOURCE,
-                help: Some("Where from"),
-                complete: Some(sources),
-                ..FlagMeta::EMPTY
-            },
-        ],
-        args: &[ArgMeta {
-            arg: &TOOL_ARG,
-            help: Some("Which tool"),
-            complete: Some(tools),
-            ..ArgMeta::EMPTY
-        }],
+        flag_meta_tables: &[&INSTALL_FLAG_METAS],
+        arg_meta_tables: &[&TOOL_ARG_META],
         ..CommandMeta::EMPTY
     };
 
+    static MODE_EXTRA: ArgExtra = ArgExtra {
+        choices: &["fast", "slow"],
+        ..ArgExtra::EMPTY
+    };
+    static SHIP_ARG_METAS: ArgMetaTable = crate::arg_meta_table!(
+        &SHIP_ARGS,
+        [
+            ArgMetaDef {
+                extra: Some(&MODE_EXTRA),
+                ..ArgMetaDef::EMPTY
+            },
+            ArgMetaDef {
+                help: Some("Which file"),
+                ..ArgMetaDef::EMPTY
+            },
+        ]
+    );
     static META_SHIP: CommandMeta = CommandMeta {
         cmd: &SHIP,
         about: Some("Ship a file"),
-        args: &[
-            ArgMeta {
-                arg: &MODE,
-                choices: &["fast", "slow"],
-                ..ArgMeta::EMPTY
-            },
-            ArgMeta {
-                arg: &SCRIPT_ARG,
-                help: Some("Which file"),
-                ..ArgMeta::EMPTY
-            },
-        ],
-        extra: &CommandExtra {
+        arg_meta_tables: &[&SHIP_ARG_METAS],
+        extra: Some(&CommandExtra {
             restart_token: Some(":::"),
             ..CommandExtra::EMPTY
-        },
+        }),
         ..CommandMeta::EMPTY
     };
+    static FROM_META: FlagMetaTable = crate::flag_meta_table!(
+        &FROM_TABLE,
+        [FlagMetaDef {
+            help: Some("Read from"),
+            value_name: Some("FILE"),
+            ..FlagMetaDef::EMPTY
+        }]
+    );
+    static PIPED_META: ArgMetaTable = crate::arg_meta_table!(
+        &PIPED_TABLE,
+        [ArgMetaDef {
+            help: Some("Where from"),
+            ..ArgMetaDef::EMPTY
+        }]
+    );
     static META_PIPE: CommandMeta = CommandMeta {
         cmd: &PIPE,
         about: Some("Pipe a file"),
-        flags: &[FlagMeta {
-            flag: &FROM,
-            help: Some("Read from"),
-            value_name: Some("FILE"),
-            ..FlagMeta::EMPTY
-        }],
-        args: &[ArgMeta {
-            arg: &PIPED,
-            help: Some("Where from"),
-            ..ArgMeta::EMPTY
-        }],
+        flag_meta_tables: &[&FROM_META],
+        arg_meta_tables: &[&PIPED_META],
         ..CommandMeta::EMPTY
     };
+    static INTO_META: FlagMetaTable = crate::flag_meta_table!(
+        &INTO_TABLE,
+        [FlagMetaDef {
+            help: Some("Where to write it"),
+            value_name: Some("DIR"),
+            ..FlagMetaDef::EMPTY
+        }]
+    );
+    static FILE_EXTRA: ArgExtra = ArgExtra {
+        // Two well-known ones, so the position has candidates *and* wants paths — which is
+        // what makes the name the deciding rule rather than the emptiness.
+        choices: &["mise.toml", "mise.local.toml"],
+        ..ArgExtra::EMPTY
+    };
+    static FILE_META: ArgMetaTable = crate::arg_meta_table!(
+        &FILE_TABLE,
+        [ArgMetaDef {
+            help: Some("Which file"),
+            extra: Some(&FILE_EXTRA),
+            ..ArgMetaDef::EMPTY
+        }]
+    );
     static META_EDIT: CommandMeta = CommandMeta {
         cmd: &EDIT,
         about: Some("Edit a file"),
-        flags: &[FlagMeta {
-            flag: &INTO,
-            help: Some("Where to write it"),
-            value_name: Some("DIR"),
-            ..FlagMeta::EMPTY
-        }],
-        args: &[ArgMeta {
-            arg: &FILE,
-            help: Some("Which file"),
-            // Two well-known ones, so the position has candidates *and* wants paths — which is
-            // what makes the name the deciding rule rather than the emptiness.
-            choices: &["mise.toml", "mise.local.toml"],
-            ..ArgMeta::EMPTY
-        }],
+        flag_meta_tables: &[&INTO_META],
+        arg_meta_tables: &[&FILE_META],
         ..CommandMeta::EMPTY
     };
+    static AFTER_EXTRA: ArgExtra = ArgExtra {
+        choices: &["red", "blue"],
+        ..ArgExtra::EMPTY
+    };
+    static AFTER_META: ArgMetaTable = crate::arg_meta_table!(
+        &AFTER_TABLE,
+        [ArgMetaDef {
+            extra: Some(&AFTER_EXTRA),
+            ..ArgMetaDef::EMPTY
+        }]
+    );
     static META_WRAP: CommandMeta = CommandMeta {
         cmd: &WRAP,
         about: Some("Wrap something"),
-        args: &[ArgMeta {
-            arg: &AFTER,
-            choices: &["red", "blue"],
-            ..ArgMeta::EMPTY
-        }],
+        arg_meta_tables: &[&AFTER_META],
         ..CommandMeta::EMPTY
     };
+    static FIRST_EXTRA: ArgExtra = ArgExtra {
+        choices: &["one", "two"],
+        ..ArgExtra::EMPTY
+    };
+    static SECOND_EXTRA: ArgExtra = ArgExtra {
+        choices: &["alpha", "beta"],
+        ..ArgExtra::EMPTY
+    };
+    static TASK_ARG_METAS: ArgMetaTable = crate::arg_meta_table!(
+        &TASK_ARGS,
+        [
+            ArgMetaDef {
+                extra: Some(&FIRST_EXTRA),
+                ..ArgMetaDef::EMPTY
+            },
+            ArgMetaDef {
+                extra: Some(&SECOND_EXTRA),
+                ..ArgMetaDef::EMPTY
+            },
+        ]
+    );
     static META_TASK: CommandMeta = CommandMeta {
         cmd: &TASK,
         about: Some("Do two things"),
-        args: &[
-            ArgMeta {
-                arg: &FIRST,
-                choices: &["one", "two"],
-                ..ArgMeta::EMPTY
-            },
-            ArgMeta {
-                arg: &SECOND,
-                choices: &["alpha", "beta"],
-                ..ArgMeta::EMPTY
-            },
-        ],
-        extra: &CommandExtra {
+        arg_meta_tables: &[&TASK_ARG_METAS],
+        extra: Some(&CommandExtra {
             restart_token: Some(":::"),
             ..CommandExtra::EMPTY
-        },
+        }),
         ..CommandMeta::EMPTY
     };
+    static FORWARDED_EXTRA: ArgExtra = ArgExtra {
+        choices: &["one", "two"],
+        complete_type: Some("command_args"),
+        ..ArgExtra::EMPTY
+    };
+    static FORWARDED_META: ArgMetaTable = crate::arg_meta_table!(
+        &FORWARDED_TABLE,
+        [ArgMetaDef {
+            help: Some("What to run"),
+            extra: Some(&FORWARDED_EXTRA),
+            ..ArgMetaDef::EMPTY
+        }]
+    );
     static META_EXEC: CommandMeta = CommandMeta {
         cmd: &EXEC,
         about: Some("Run something"),
-        args: &[ArgMeta {
-            arg: &FORWARDED,
-            help: Some("What to run"),
-            choices: &["one", "two"],
-            complete_type: Some("command_args"),
-            ..ArgMeta::EMPTY
-        }],
-        extra: &CommandExtra {
+        arg_meta_tables: &[&FORWARDED_META],
+        extra: Some(&CommandExtra {
             restart_token: Some(":::"),
             ..CommandExtra::EMPTY
-        },
+        }),
         ..CommandMeta::EMPTY
     };
     static META_SECRET: CommandMeta = CommandMeta {
         cmd: &SECRET,
         about: Some("Not for you"),
-        hide: true,
+        bits: CommandMeta::EMPTY.bits | CM_HIDE,
         ..CommandMeta::EMPTY
     };
     static META_LIST: CommandMeta = CommandMeta {
         cmd: &LIST,
         about: Some("List everything"),
-        extra: &CommandExtra {
+        extra: Some(&CommandExtra {
             hidden_aliases: &["l"],
             ..CommandExtra::EMPTY
-        },
+        }),
         ..CommandMeta::EMPTY
     };
+    static GLOBAL_META: FlagMetaTable = crate::flag_meta_table!(
+        &GLOBAL_TABLE,
+        [FlagMetaDef {
+            help: Some("Say more"),
+            ..FlagMetaDef::EMPTY
+        }]
+    );
     static META_ROOT: CommandMeta = CommandMeta {
         cmd: &ROOT_WITH_META,
-        flags: &[FlagMeta {
-            flag: &GLOBAL,
-            help: Some("Say more"),
-            ..FlagMeta::EMPTY
-        }],
+        flag_meta_tables: &[&GLOBAL_META],
         subcommands: &[
             &META_USE,
             &META_EXEC,
@@ -3349,7 +3433,7 @@ mod tests {
     };
     static ROOT_WITH_META: Command = Command {
         name: "mise",
-        flags: &[&GLOBAL],
+        flag_tables: &[&GLOBAL_TABLE],
         subcommands: &[
             &USE, &EXEC, &PLUGINS, &SECRET, &LIST, &TASK, &WRAP, &EDIT, &PIPE, &SHIP, &INSTALL,
         ],
@@ -3374,44 +3458,49 @@ mod tests {
 
     #[test]
     fn sigil_completion_matches_the_stripped_value_and_restores_the_prefix() {
-        static FILE_ARG: Arg = Arg {
-            key: 89,
-            name: "file",
-            ..Arg::REQUIRED
-        };
-        static OVERLAY: Arg = Arg {
-            key: 90,
-            name: "TOOL",
-            sigil: Some(b"+"),
-            ..Arg::VAR
-        };
+        static ARGS: ArgTable<'static> = crate::arg_table![
+            ArgDef {
+                key: 90,
+                name: "TOOL",
+                sigil: Some(b"+"),
+                ..ArgDef::VAR
+            },
+            ArgDef {
+                key: 89,
+                name: "file",
+                ..ArgDef::REQUIRED
+            },
+        ];
         static COMMAND: Command = Command {
             name: "ex",
-            flags: &[&JOBS],
-            args: &[&OVERLAY, &FILE_ARG],
+            flag_tables: &[&JOBS_TABLE],
+            arg_tables: &[&ARGS],
             ..Command::EMPTY
         };
+        static SIGIL_JOBS_META: FlagMetaTable =
+            crate::flag_meta_table!(&JOBS_TABLE, [FlagMetaDef::EMPTY]);
+        static OVERLAY_EXTRA: ArgExtra = ArgExtra {
+            choices: &["node@22", "node@24", "python@3.14"],
+            ..ArgExtra::EMPTY
+        };
+        static ARG_METAS: ArgMetaTable = crate::arg_meta_table!(
+            &ARGS,
+            [
+                ArgMetaDef {
+                    extra: Some(&OVERLAY_EXTRA),
+                    ..ArgMetaDef::EMPTY
+                },
+                ArgMetaDef::EMPTY,
+            ]
+        );
         static META: CommandMeta = CommandMeta {
             cmd: &COMMAND,
-            flags: &[FlagMeta {
-                flag: &JOBS,
-                ..FlagMeta::EMPTY
-            }],
-            args: &[
-                ArgMeta {
-                    arg: &OVERLAY,
-                    choices: &["node@22", "node@24", "python@3.14"],
-                    ..ArgMeta::EMPTY
-                },
-                ArgMeta {
-                    arg: &FILE_ARG,
-                    ..ArgMeta::EMPTY
-                },
-            ],
-            extra: &CommandExtra {
+            flag_meta_tables: &[&SIGIL_JOBS_META],
+            arg_meta_tables: &[&ARG_METAS],
+            extra: Some(&CommandExtra {
                 restart_token: Some(":::"),
                 ..CommandExtra::EMPTY
-            },
+            }),
             ..CommandMeta::EMPTY
         };
         static SIGIL_SPEC: Spec = Spec {
@@ -3444,19 +3533,23 @@ mod tests {
             Some(Files::Any)
         );
 
+        static OPEN_OVERLAY_EXTRA: ArgExtra = ArgExtra {
+            complete_type: Some("path"),
+            ..ArgExtra::EMPTY
+        };
+        static OPEN_ARG_METAS: ArgMetaTable = crate::arg_meta_table!(
+            &ARGS,
+            [
+                ArgMetaDef {
+                    extra: Some(&OPEN_OVERLAY_EXTRA),
+                    ..ArgMetaDef::EMPTY
+                },
+                ArgMetaDef::EMPTY,
+            ]
+        );
         static OPEN_META: CommandMeta = CommandMeta {
             cmd: &COMMAND,
-            args: &[
-                ArgMeta {
-                    arg: &FILE_ARG,
-                    ..ArgMeta::EMPTY
-                },
-                ArgMeta {
-                    arg: &OVERLAY,
-                    complete_type: Some("path"),
-                    ..ArgMeta::EMPTY
-                },
-            ],
+            arg_meta_tables: &[&OPEN_ARG_METAS],
             ..CommandMeta::EMPTY
         };
         static OPEN_SIGIL_SPEC: Spec = Spec {
@@ -3759,17 +3852,16 @@ mod tests {
         );
         assert_eq!(with_projection, without_projection);
 
+        static ROOT_ARG_META_TABLE: ArgMetaTable =
+            crate::arg_meta_table!(&TOOL_TABLE, [ArgMetaDef::EMPTY]);
         static ROOT_ARG: Command = Command {
             name: "root-arg",
-            args: &[&TOOL],
+            arg_tables: &[&TOOL_TABLE],
             ..Command::EMPTY
         };
         static ROOT_ARG_META: CommandMeta = CommandMeta {
             cmd: &ROOT_ARG,
-            args: &[ArgMeta {
-                arg: &TOOL,
-                ..ArgMeta::EMPTY
-            }],
+            arg_meta_tables: &[&ROOT_ARG_META_TABLE],
             ..CommandMeta::EMPTY
         };
         static ROOT_ARG_SPEC: Spec = Spec {
@@ -3847,7 +3939,7 @@ mod tests {
         // The parser calls this a missing value; to a completion it is the question being
         // asked, and the flag is what decides the answer.
         let p = position_at("mise use --jobs ");
-        assert_eq!(p.awaiting_value.map(|f| f.name), Some("jobs"));
+        assert_eq!(p.awaiting_value.map(|f| f.name()), Some("jobs"));
 
         // A flag that takes none does not, and neither does one already given its value.
         assert!(position_at("mise use --jobs 4 ").awaiting_value.is_none());
@@ -3856,29 +3948,31 @@ mod tests {
 
     #[test]
     fn declared_builtin_actions_do_not_turn_completion_into_a_help_topic() {
-        static ASSIST: Flag = Flag {
-            key: 100,
-            name: "assist",
-            longs: &["assist"],
-            action: crate::ArgAction::Help,
-            ..Flag::BOOL
-        };
-        static REVISION: Flag = Flag {
-            key: 101,
-            name: "revision",
-            longs: &["revision"],
-            action: crate::ArgAction::Version,
-            ..Flag::BOOL
-        };
-        static TARGET: Arg = Arg {
+        static APP_FLAGS: FlagTable<'static> = crate::flag_table![
+            FlagDef {
+                key: 100,
+                name: "assist",
+                longs: &["assist"],
+                action: crate::ArgAction::Help,
+                ..FlagDef::BOOL
+            },
+            FlagDef {
+                key: 101,
+                name: "revision",
+                longs: &["revision"],
+                action: crate::ArgAction::Version,
+                ..FlagDef::BOOL
+            },
+        ];
+        static APP_ARGS: ArgTable<'static> = crate::arg_table![ArgDef {
             key: 102,
             name: "TARGET",
-            ..Arg::REQUIRED
-        };
+            ..ArgDef::REQUIRED
+        }];
         static APP: Command = Command {
             name: "app",
-            flags: &[&ASSIST, &REVISION],
-            args: &[&TARGET],
+            flag_tables: &[&APP_FLAGS],
+            arg_tables: &[&APP_ARGS],
             ..Command::EMPTY
         };
 
@@ -3896,7 +3990,7 @@ mod tests {
         // bind it to the flag rather than to the positional after it. The state saying so is
         // cleared by the very call that ends the walk, so it has to be read on the way.
         let p = position_at("mise use --tools node ");
-        assert_eq!(p.awaiting_value.map(|f| f.name), Some("tools"));
+        assert_eq!(p.awaiting_value.map(|f| f.name()), Some("tools"));
 
         // Until something that could not be a value comes along, which is when the parser
         // stops claiming too.
@@ -3907,14 +4001,14 @@ mod tests {
     #[test]
     fn the_next_positional_is_the_one_a_word_would_fill() {
         assert_eq!(
-            position_at("mise use ").next_arg.map(|a| a.name),
+            position_at("mise use ").next_arg.map(|a| a.name()),
             Some("TOOL")
         );
         // Filled, so there is nothing left for a second word to go into.
         assert!(position_at("mise use node ").next_arg.is_none());
         // A variadic keeps taking values, so it is still the answer.
         assert_eq!(
-            position_at("mise exec a b ").next_arg.map(|a| a.name),
+            position_at("mise exec a b ").next_arg.map(|a| a.name()),
             Some("ARGS")
         );
     }
@@ -3951,7 +4045,7 @@ mod tests {
             let argv = [std::ffi::OsStr::new("plugins")];
             let mut parser = Parser::new(&ROOT, &argv);
             while parser.next_event().is_some() {}
-            parser.flags_in_scope().map(|f| f.name).collect()
+            parser.flags_in_scope().map(|f| f.name()).collect()
         };
         assert!(names.contains(&"verbose"), "{names:?}");
     }
@@ -4254,42 +4348,49 @@ mod tests {
 
     #[test]
     fn a_clause_restart_targets_the_first_inner_argument() {
-        static TASK_ARG: Arg = Arg {
+        static TASK_ARG_TABLE: ArgTable<'static> = crate::arg_table![ArgDef {
             key: 91,
             name: "task",
-            ..Arg::REQUIRED
-        };
+            ..ArgDef::REQUIRED
+        }];
         static TASKS: crate::Clause = crate::Clause {
             key: 92,
             name: "tasks",
             separator: Some(b":::"),
-            flags: &[],
-            args: &[&TASK_ARG],
+            flag_tables: &[],
+            arg_tables: &[&TASK_ARG_TABLE],
         };
         static COMMAND: Command = Command {
             name: "run",
             clause: Some(&TASKS),
             ..Command::EMPTY
         };
+        static TASK_ARG_EXTRA: ArgExtra = ArgExtra {
+            choices: &["build", "check"],
+            ..ArgExtra::EMPTY
+        };
+        static TASK_ARG_META: ArgMetaTable = crate::arg_meta_table!(
+            &TASK_ARG_TABLE,
+            [ArgMetaDef {
+                extra: Some(&TASK_ARG_EXTRA),
+                ..ArgMetaDef::EMPTY
+            }]
+        );
         static META: CommandMeta = CommandMeta {
             cmd: &COMMAND,
-            extra: &CommandExtra {
+            extra: Some(&CommandExtra {
                 restart_token: Some(":::"),
                 clause: Some(&crate::spec::ClauseMeta {
                     name: "tasks",
                     separator: Some(":::"),
-                    flags: &[],
+                    flag_meta_tables: &[],
                     help: None,
                     long_help: None,
                     canonical_selector: |_| None,
-                    args: &[ArgMeta {
-                        arg: &TASK_ARG,
-                        choices: &["build", "check"],
-                        ..ArgMeta::EMPTY
-                    }],
+                    arg_meta_tables: &[&TASK_ARG_META],
                 }),
                 ..CommandExtra::EMPTY
-            },
+            }),
             ..CommandMeta::EMPTY
         };
         static ROOT: Command = Command {
@@ -4365,43 +4466,57 @@ mod tests {
         // Resolved the way a typed word is, so what a shell offers at the root is the first
         // argument of the command the parser would actually route the word to. Matching name
         // and alias in one pass offered `alpha`'s values for a line the parse sends to `run`.
-        static A_ARG: Arg = Arg {
+        static A_ARG: ArgTable<'static> = crate::arg_table![ArgDef {
             key: 90,
             name: "a",
-            ..Arg::REQUIRED
-        };
-        static B_ARG: Arg = Arg {
+            ..ArgDef::REQUIRED
+        }];
+        static B_ARG: ArgTable<'static> = crate::arg_table![ArgDef {
             key: 91,
             name: "b",
-            ..Arg::REQUIRED
-        };
+            ..ArgDef::REQUIRED
+        }];
         static ALPHA: Command = Command {
             name: "alpha",
             aliases: &["run"],
-            args: &[&A_ARG],
+            arg_tables: &[&A_ARG],
             ..Command::EMPTY
         };
         static PLAIN_RUN: Command = Command {
             name: "run",
-            args: &[&B_ARG],
+            arg_tables: &[&B_ARG],
             ..Command::EMPTY
         };
+        static A_EXTRA: ArgExtra = ArgExtra {
+            choices: &["from-alpha"],
+            ..ArgExtra::EMPTY
+        };
+        static A_META: ArgMetaTable = crate::arg_meta_table!(
+            &A_ARG,
+            [ArgMetaDef {
+                extra: Some(&A_EXTRA),
+                ..ArgMetaDef::EMPTY
+            }]
+        );
+        static B_EXTRA: ArgExtra = ArgExtra {
+            choices: &["from-run"],
+            ..ArgExtra::EMPTY
+        };
+        static B_META: ArgMetaTable = crate::arg_meta_table!(
+            &B_ARG,
+            [ArgMetaDef {
+                extra: Some(&B_EXTRA),
+                ..ArgMetaDef::EMPTY
+            }]
+        );
         static META_ALPHA: CommandMeta = CommandMeta {
             cmd: &ALPHA,
-            args: &[ArgMeta {
-                arg: &A_ARG,
-                choices: &["from-alpha"],
-                ..ArgMeta::EMPTY
-            }],
+            arg_meta_tables: &[&A_META],
             ..CommandMeta::EMPTY
         };
         static META_PLAIN_RUN: CommandMeta = CommandMeta {
             cmd: &PLAIN_RUN,
-            args: &[ArgMeta {
-                arg: &B_ARG,
-                choices: &["from-run"],
-                ..ArgMeta::EMPTY
-            }],
+            arg_meta_tables: &[&B_META],
             ..CommandMeta::EMPTY
         };
         static EX: Command = Command {
@@ -4497,12 +4612,12 @@ mod tests {
 
     #[test]
     fn a_help_trace_keeps_the_typed_route_to_a_shared_command() {
-        static CONFIG: Flag = Flag {
+        static CONFIG: FlagTable<'static> = crate::flag_table![FlagDef {
             name: "config",
             longs: &["config"],
             global: true,
-            ..Flag::VALUE
-        };
+            ..FlagDef::VALUE
+        }];
         static SHARED: Command = Command {
             name: "shared",
             ..Command::EMPTY
@@ -4519,7 +4634,7 @@ mod tests {
         };
         static ROOT: Command = Command {
             name: "ex",
-            flags: &[&CONFIG],
+            flag_tables: &[&CONFIG],
             subcommands: &[&LEFT, &RIGHT],
             ..Command::EMPTY
         };
@@ -4537,12 +4652,10 @@ mod tests {
             subcommands: &[&SHARED_META],
             ..CommandMeta::EMPTY
         };
+        static CONFIG_META: FlagMetaTable = crate::flag_meta_table!(&CONFIG, [FlagMetaDef::EMPTY]);
         static ROOT_META: CommandMeta = CommandMeta {
             cmd: &ROOT,
-            flags: &[FlagMeta {
-                flag: &CONFIG,
-                ..FlagMeta::EMPTY
-            }],
+            flag_meta_tables: &[&CONFIG_META],
             subcommands: &[&LEFT_META, &RIGHT_META],
             ..CommandMeta::EMPTY
         };
@@ -4590,23 +4703,30 @@ mod tests {
 
     #[test]
     fn open_ended_value_hints_suppress_path_fallback() {
-        static URL: Arg = Arg {
+        static URL: ArgTable<'static> = crate::arg_table![ArgDef {
             key: 80,
             name: "URL",
-            ..Arg::REQUIRED
-        };
+            ..ArgDef::REQUIRED
+        }];
         static ROOT: Command = Command {
             name: "ex",
-            args: &[&URL],
+            arg_tables: &[&URL],
             ..Command::EMPTY
         };
+        static URL_EXTRA: ArgExtra = ArgExtra {
+            complete_type: Some("url"),
+            ..ArgExtra::EMPTY
+        };
+        static URL_ARG_META: ArgMetaTable = crate::arg_meta_table!(
+            &URL,
+            [ArgMetaDef {
+                extra: Some(&URL_EXTRA),
+                ..ArgMetaDef::EMPTY
+            }]
+        );
         static URL_META: CommandMeta = CommandMeta {
             cmd: &ROOT,
-            args: &[ArgMeta {
-                arg: &URL,
-                complete_type: Some("url"),
-                ..ArgMeta::EMPTY
-            }],
+            arg_meta_tables: &[&URL_ARG_META],
             ..CommandMeta::EMPTY
         };
         static URL_SPEC: Spec = Spec {
@@ -4615,13 +4735,20 @@ mod tests {
             root: &URL_META,
             ..Spec::EMPTY
         };
+        static UNKNOWN_EXTRA: ArgExtra = ArgExtra {
+            complete_type: Some("unknown"),
+            ..ArgExtra::EMPTY
+        };
+        static UNKNOWN_ARG_META: ArgMetaTable = crate::arg_meta_table!(
+            &URL,
+            [ArgMetaDef {
+                extra: Some(&UNKNOWN_EXTRA),
+                ..ArgMetaDef::EMPTY
+            }]
+        );
         static UNKNOWN_META: CommandMeta = CommandMeta {
             cmd: &ROOT,
-            args: &[ArgMeta {
-                arg: &URL,
-                complete_type: Some("unknown"),
-                ..ArgMeta::EMPTY
-            }],
+            arg_meta_tables: &[&UNKNOWN_ARG_META],
             ..CommandMeta::EMPTY
         };
         static UNKNOWN_SPEC: Spec = Spec {
@@ -4666,23 +4793,30 @@ mod tests {
 
     #[test]
     fn hidden_only_choices_still_close_the_position() {
-        static VALUE: Arg = Arg {
+        static VALUE: ArgTable<'static> = crate::arg_table![ArgDef {
             key: 90,
             name: "VALUE",
-            ..Arg::REQUIRED
-        };
+            ..ArgDef::REQUIRED
+        }];
         static ROOT: Command = Command {
             name: "hidden",
-            args: &[&VALUE],
+            arg_tables: &[&VALUE],
             ..Command::EMPTY
         };
+        static VALUE_EXTRA: ArgExtra = ArgExtra {
+            accepted_choices: &["secret"],
+            ..ArgExtra::EMPTY
+        };
+        static VALUE_META: ArgMetaTable = crate::arg_meta_table!(
+            &VALUE,
+            [ArgMetaDef {
+                extra: Some(&VALUE_EXTRA),
+                ..ArgMetaDef::EMPTY
+            }]
+        );
         static META: CommandMeta = CommandMeta {
             cmd: &ROOT,
-            args: &[ArgMeta {
-                arg: &VALUE,
-                accepted_choices: &["secret"],
-                ..ArgMeta::EMPTY
-            }],
+            arg_meta_tables: &[&VALUE_META],
             ..CommandMeta::EMPTY
         };
         static HIDDEN_SPEC: Spec = Spec {
@@ -5392,17 +5526,17 @@ mod tests {
         name: "ls",
         ..Command::EMPTY
     };
-    static EXT_QUIET: Flag = Flag {
+    static EXT_QUIET: FlagTable<'static> = crate::flag_table![FlagDef {
         key: 40,
         name: "quiet",
         longs: &["quiet"],
-        ..Flag::BOOL
-    };
+        ..FlagDef::BOOL
+    }];
     static EXT_PLUGINS: Command = Command {
         name: "plugins",
-        flags: &[&EXT_QUIET],
+        flag_tables: &[&EXT_QUIET],
         subcommands: &[&EXT_LS],
-        external_subcommand: true,
+        bits: CMD_EXTERNAL_SUBCOMMAND,
         ..Command::EMPTY
     };
     static EXT_ROOT: Command = Command {

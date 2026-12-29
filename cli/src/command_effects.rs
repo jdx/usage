@@ -50,7 +50,7 @@ mod tests {
     fn walk(cmd: &CommandMeta, path: &mut Vec<String>, out: &mut Vec<(String, bool)>) {
         for sub in cmd.subcommands {
             path.push(sub.cmd.name.to_string());
-            out.push((path.join(" "), sub.extra.effect.is_some()));
+            out.push((path.join(" "), sub.effect().is_some()));
             walk(sub, path, out);
             path.pop();
         }
@@ -106,12 +106,12 @@ mod tests {
         // `usage g markdown -f x.kdl` only reads, the same command with
         // `--out-file` writes.
         let md = find("generate markdown").unwrap();
-        assert_eq!(md.extra.effect, Some(Effect::Read));
-        let flag = |name: &str| md.flags.iter().find(|f| f.flag.name == name).unwrap();
-        assert_eq!(flag("out-file").extra.effect, Some(Effect::Write));
-        assert_eq!(flag("out-dir").extra.effect, Some(Effect::Write));
+        assert_eq!(md.effect(), Some(Effect::Read));
+        let flag = |name: &str| md.flags().find(|f| f.flag().name() == name).unwrap();
+        assert_eq!(flag("out-file").effect(), Some(Effect::Write));
+        assert_eq!(flag("out-dir").effect(), Some(Effect::Write));
         // A flag that changes only the rendering stays unset.
-        assert_eq!(flag("html-encode").extra.effect, None);
+        assert_eq!(flag("html-encode").effect(), None);
     }
 
     #[test]
@@ -122,15 +122,10 @@ mod tests {
         for path in ["generate go", "generate json-schema", "generate manpage"] {
             let cmd = find(path).unwrap_or_else(|| panic!("no such command: {path}"));
             let out_file = cmd
-                .flags
-                .iter()
-                .find(|f| f.flag.name == "out-file")
+                .flags()
+                .find(|f| f.flag().name() == "out-file")
                 .unwrap_or_else(|| panic!("{path} has no --out-file"));
-            assert_eq!(
-                out_file.extra.effect,
-                Some(Effect::Write),
-                "{path} --out-file"
-            );
+            assert_eq!(out_file.effect(), Some(Effect::Write), "{path} --out-file");
         }
     }
 
@@ -142,18 +137,17 @@ mod tests {
         // case. That test looks for a flag called `out-file`, so it cannot see this one.
         let completion = find("generate completion").unwrap();
         // The command itself still only reads, which is the composition rule doing its job.
-        assert_eq!(completion.extra.effect, Some(Effect::Read));
+        assert_eq!(completion.effect(), Some(Effect::Read));
         let flag = |name: &str| {
             completion
-                .flags
-                .iter()
-                .find(|f| f.flag.name == name)
+                .flags()
+                .find(|f| f.flag().name() == name)
                 .unwrap_or_else(|| panic!("generate completion has no --{name}"))
         };
-        assert_eq!(flag("install").extra.effect, Some(Effect::Write));
+        assert_eq!(flag("install").effect(), Some(Effect::Write));
         // `--force` only widens which file an install may replace, so it writes for the same
         // reason rather than for one of its own.
-        assert_eq!(flag("force").extra.effect, Some(Effect::Write));
+        assert_eq!(flag("force").effect(), Some(Effect::Write));
     }
 
     #[test]
@@ -161,11 +155,10 @@ mod tests {
         // `generate sdk` cannot print to stdout, so there is no read-only way
         // to invoke it and the effect belongs on the command.
         let sdk = find("generate sdk").unwrap();
-        assert_eq!(sdk.extra.effect, Some(Effect::Write));
+        assert_eq!(sdk.effect(), Some(Effect::Write));
         assert!(
-            sdk.flags
-                .iter()
-                .any(|f| f.flag.name == "output" && f.required)
+            sdk.flags()
+                .any(|f| f.flag().name() == "output" && f.required())
         );
     }
 }

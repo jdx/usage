@@ -29,11 +29,27 @@ use usage::{
     SpecGroup, SpecOutput,
 };
 use usage_argv::spec::{
-    AdmonitionKind, AdmonitionMeta, ArgMeta, ChoiceAliasMeta, ChoiceMeta, ClauseMeta, CommandExtra,
-    CommandMeta, DefaultIf, Effect, Example, ExitCodeMeta, FlagExtra, FlagMeta,
+    AM_ALLOW_UNKNOWN_CHOICES, AM_HIDE, AM_HIDE_DEFAULT_VALUE, AM_HIDE_ENV, AM_HIDE_LONG_HELP,
+    AM_HIDE_POSSIBLE_VALUES, AM_HIDE_SHORT_HELP, AM_IGNORE_CASE, AM_REQUIRED, AdmonitionKind,
+    AdmonitionMeta, ArgExtra, ArgMeta, ArgMetaTable, CM_ARGS_OVERRIDE_SELF, CM_HIDE,
+    ChoiceAliasMeta, ChoiceMeta, ClauseMeta, CommandExtra, CommandMeta, DefaultIf, Effect, Example,
+    ExitCodeMeta, FM_ALLOW_UNKNOWN_CHOICES, FM_BUILTIN, FM_COUNT, FM_HIDE, FM_HIDE_DEFAULT_VALUE,
+    FM_HIDE_ENV, FM_HIDE_LONG_HELP, FM_HIDE_POSSIBLE_VALUES, FM_HIDE_SHORT_HELP, FM_IGNORE_CASE,
+    FM_REPEATABLE, FM_REQUIRED, FM_VALUE_OPTIONAL, FlagExtra, FlagMeta, FlagMetaTable,
     Framing as ArgvFraming, GroupMeta, HeadingMeta, OutputMeta, RequiredIfEq, RequiresIf,
 };
-use usage_argv::{Arg, Clause, Command, DoubleDash, Flag, UnknownFlags as ArgvUnknownFlags};
+use usage_argv::{
+    ARG_ALLOW_NEGATIVE_NUMBERS, ARG_HAS_DELIMITER, ARG_HAS_VAR_MAX, ARG_REQUIRED, ARG_VAR, Arg,
+    ArgTable, CMD_ALLOW_MISSING_POSITIONAL, CMD_ARG_REQUIRED_ELSE_HELP,
+    CMD_ARGS_CONFLICTS_WITH_SUBCOMMANDS, CMD_DEFAULT_SUBCOMMAND_FLAGS,
+    CMD_DEFAULT_SUBCOMMAND_ON_EMPTY, CMD_DISABLE_HELP_FLAG, CMD_DISABLE_HELP_SUBCOMMAND,
+    CMD_DISABLE_VERSION_FLAG, CMD_DONT_DELIMIT_TRAILING_VALUES, CMD_EXTERNAL_SUBCOMMAND,
+    CMD_SUBCOMMAND_NEGATES_REQS, CMD_SUBCOMMAND_PRECEDENCE_OVER_ARG, CMD_VERSION, Clause, Command,
+    DoubleDash, FLAG_ALLOW_HYPHEN_VALUES, FLAG_ALLOW_NEGATIVE_NUMBERS, FLAG_BOOL_VALUE,
+    FLAG_GLOBAL, FLAG_HAS_DELIMITER, FLAG_HAS_VAR_MAX, FLAG_REQUIRE_EQUALS, FLAG_TAKES_VALUE,
+    FLAG_VALUE_OPTIONAL, FLAG_VARIADIC, Flag, FlagTable, StrSpan, StrTableBuilder,
+    UnknownFlags as ArgvUnknownFlags,
+};
 
 /// A command's two tables, built together so the metadata can borrow the parse table.
 pub struct Built {
@@ -78,20 +94,82 @@ pub fn build(
         .chain(cmd.complete.values())
         .collect();
 
-    let command_flags: Vec<&'static Flag<'static>> = cmd.flags.iter().map(build_flag).collect();
-    let args: Vec<&'static Arg<'static>> = cmd.args.iter().map(build_arg).collect();
-    let clause_args: Vec<&'static Arg<'static>> = cmd
+    let mut hot_strings = StrTableBuilder::new();
+    let command_flags: Vec<Flag> = cmd
+        .flags
+        .iter()
+        .map(|f| build_flag(f, &mut hot_strings))
+        .collect();
+    let args: Vec<Arg> = cmd
+        .args
+        .iter()
+        .map(|a| build_arg(a, &mut hot_strings))
+        .collect();
+    let clause_args: Vec<Arg> = cmd
         .clause
         .as_ref()
-        .map(|clause| clause.args.iter().map(build_arg).collect())
+        .map(|clause| {
+            clause
+                .args
+                .iter()
+                .map(|a| build_arg(a, &mut hot_strings))
+                .collect()
+        })
         .unwrap_or_default();
-    let clause_flags: Vec<&'static Flag<'static>> = cmd
+    let clause_flags: Vec<Flag> = cmd
         .clause
         .as_ref()
-        .map(|clause| clause.flags.iter().map(build_flag).collect())
+        .map(|clause| {
+            clause
+                .flags
+                .iter()
+                .map(|f| build_flag(f, &mut hot_strings))
+                .collect()
+        })
         .unwrap_or_default();
-    let flags: Vec<&'static Flag<'static>> =
-        command_flags.iter().chain(&clause_flags).copied().collect();
+    let hot_blob: &'static str = leak(&hot_strings.finish());
+
+    let cmd_flag_table: Option<&'static FlagTable<'static>> =
+        (!command_flags.is_empty()).then(|| {
+            &*Box::leak(Box::new(FlagTable {
+                strings: hot_blob,
+                bytes: hot_blob.as_bytes(),
+                flags: Box::leak(command_flags.into_boxed_slice()),
+            }))
+        });
+    let clause_flag_table: Option<&'static FlagTable<'static>> =
+        (!clause_flags.is_empty()).then(|| {
+            &*Box::leak(Box::new(FlagTable {
+                strings: hot_blob,
+                bytes: hot_blob.as_bytes(),
+                flags: Box::leak(clause_flags.into_boxed_slice()),
+            }))
+        });
+    let cmd_arg_table: Option<&'static ArgTable<'static>> = (!args.is_empty()).then(|| {
+        &*Box::leak(Box::new(ArgTable {
+            strings: hot_blob,
+            bytes: hot_blob.as_bytes(),
+            args: Box::leak(args.into_boxed_slice()),
+        }))
+    });
+    let clause_arg_table: Option<&'static ArgTable<'static>> =
+        (!clause_args.is_empty()).then(|| {
+            &*Box::leak(Box::new(ArgTable {
+                strings: hot_blob,
+                bytes: hot_blob.as_bytes(),
+                args: Box::leak(clause_args.into_boxed_slice()),
+            }))
+        });
+
+    let mut flag_tables_vec: Vec<&'static FlagTable<'static>> = Vec::new();
+    if let Some(t) = cmd_flag_table {
+        flag_tables_vec.push(t);
+    }
+    if let Some(t) = clause_flag_table {
+        flag_tables_vec.push(t);
+    }
+    let arg_tables_vec: Vec<&'static ArgTable<'static>> = cmd_arg_table.into_iter().collect();
+
     let clause = cmd.clause.as_ref().map(|clause| Clause {
         key: 0,
         name: leak(&clause.name),
@@ -99,8 +177,12 @@ pub fn build(
             .separator
             .as_ref()
             .map(|separator| leak(separator).as_bytes()),
-        flags: Box::leak(clause_flags.clone().into_boxed_slice()),
-        args: Box::leak(clause_args.clone().into_boxed_slice()),
+        flag_tables: clause_flag_table
+            .map(|t| &*Box::leak(vec![t].into_boxed_slice()))
+            .unwrap_or(&[]),
+        arg_tables: clause_arg_table
+            .map(|t| &*Box::leak(vec![t].into_boxed_slice()))
+            .unwrap_or(&[]),
     });
     let subs: Vec<Built> = cmd
         .subcommands
@@ -118,11 +200,43 @@ pub fn build(
         .map(|a| leak(a))
         .collect();
 
+    let mut cmd_bits: u16 = 0;
+    if cmd.external_subcommand {
+        cmd_bits |= CMD_EXTERNAL_SUBCOMMAND;
+    }
+    if cmd.arg_required_else_help {
+        cmd_bits |= CMD_ARG_REQUIRED_ELSE_HELP;
+    }
+    if cmd.subcommand_negates_reqs {
+        cmd_bits |= CMD_SUBCOMMAND_NEGATES_REQS;
+    }
+    if cmd.args_conflicts_with_subcommands {
+        cmd_bits |= CMD_ARGS_CONFLICTS_WITH_SUBCOMMANDS;
+    }
+    if cmd.subcommand_precedence_over_arg {
+        cmd_bits |= CMD_SUBCOMMAND_PRECEDENCE_OVER_ARG;
+    }
+    if cmd.allow_missing_positional {
+        cmd_bits |= CMD_ALLOW_MISSING_POSITIONAL;
+    }
+    if cmd.dont_delimit_trailing_values {
+        cmd_bits |= CMD_DONT_DELIMIT_TRAILING_VALUES;
+    }
+    if cmd.disable_help_flag {
+        cmd_bits |= CMD_DISABLE_HELP_FLAG;
+    }
+    if cmd.disable_help_subcommand {
+        cmd_bits |= CMD_DISABLE_HELP_SUBCOMMAND;
+    }
+    if cmd.disable_version_flag {
+        cmd_bits |= CMD_DISABLE_VERSION_FLAG;
+    }
+
     let table: &'static Command<'static> = Box::leak(Box::new(Command {
         name: leak(&cmd.name),
         aliases: Box::leak(aliases.into_boxed_slice()),
-        flags: Box::leak(flags.clone().into_boxed_slice()),
-        args: Box::leak(args.clone().into_boxed_slice()),
+        flag_tables: Box::leak(flag_tables_vec.into_boxed_slice()),
+        arg_tables: Box::leak(arg_tables_vec.into_boxed_slice()),
         clause: clause.map(|clause| &*Box::leak(Box::new(clause))),
         subcommands: Box::leak(
             subs.iter()
@@ -130,75 +244,120 @@ pub fn build(
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
         ),
-        // Both filled in by the caller for the root, which is the only place a spec declares
-        // either.
+        // Filled in by the caller for the root, which is the only place a spec declares it.
         default_subcommand: None,
-        default_subcommand_flags: false,
-        default_subcommand_on_empty: false,
-        version: false,
-        disable_help_flag: cmd.disable_help_flag,
-        disable_help_subcommand: cmd.disable_help_subcommand,
-        disable_version_flag: cmd.disable_version_flag,
+        bits: cmd_bits,
         unknown_flags,
-        external_subcommand: cmd.external_subcommand,
-        arg_required_else_help: cmd.arg_required_else_help,
-        subcommand_negates_reqs: cmd.subcommand_negates_reqs,
-        args_conflicts_with_subcommands: cmd.args_conflicts_with_subcommands,
-        subcommand_precedence_over_arg: cmd.subcommand_precedence_over_arg,
-        allow_missing_positional: cmd.allow_missing_positional,
-        dont_delimit_trailing_values: cmd.dont_delimit_trailing_values,
         key: 0,
     }));
 
-    let all_spec_flags = cmd
+    let mut meta_strings = StrTableBuilder::new();
+    let cmd_flag_metas: Vec<FlagMeta<'static>> = cmd
         .flags
         .iter()
-        .chain(cmd.clause.iter().flat_map(|clause| clause.flags.iter()));
-    let flag_metas: Vec<FlagMeta<'static>> = all_spec_flags
-        .zip(&flags)
-        .map(|(f, table)| flag_meta(f, table, &completers))
+        .map(|f| flag_meta(f, &completers, &mut meta_strings))
         .collect();
-    let arg_metas: Vec<ArgMeta<'static>> = cmd
+    let clause_flag_metas: Vec<FlagMeta<'static>> = cmd
+        .clause
+        .as_ref()
+        .map(|clause| {
+            clause
+                .flags
+                .iter()
+                .map(|f| flag_meta(f, &completers, &mut meta_strings))
+                .collect()
+        })
+        .unwrap_or_default();
+    let cmd_arg_metas: Vec<ArgMeta<'static>> = cmd
         .args
         .iter()
-        .zip(&args)
-        .map(|(a, table)| arg_meta(a, table, &completers))
+        .map(|a| arg_meta(a, &completers, &mut meta_strings))
         .collect();
+    let clause_arg_metas: Vec<ArgMeta<'static>> = cmd
+        .clause
+        .as_ref()
+        .map(|clause| {
+            clause
+                .args
+                .iter()
+                .map(|a| arg_meta(a, &completers, &mut meta_strings))
+                .collect()
+        })
+        .unwrap_or_default();
+    let meta_blob: &'static str = leak(&meta_strings.finish());
+
+    let cmd_flag_meta_table: Option<&'static FlagMetaTable<'static>> =
+        cmd_flag_table.map(|flags| {
+            &*Box::leak(Box::new(FlagMetaTable {
+                strings: meta_blob,
+                flags,
+                metas: Box::leak(cmd_flag_metas.into_boxed_slice()),
+            }))
+        });
+    let clause_flag_meta_table: Option<&'static FlagMetaTable<'static>> =
+        clause_flag_table.map(|flags| {
+            &*Box::leak(Box::new(FlagMetaTable {
+                strings: meta_blob,
+                flags,
+                metas: Box::leak(clause_flag_metas.into_boxed_slice()),
+            }))
+        });
+    let cmd_arg_meta_table: Option<&'static ArgMetaTable<'static>> = cmd_arg_table.map(|args| {
+        &*Box::leak(Box::new(ArgMetaTable {
+            strings: meta_blob,
+            args,
+            metas: Box::leak(cmd_arg_metas.into_boxed_slice()),
+        }))
+    });
+    let clause_arg_meta_table: Option<&'static ArgMetaTable<'static>> =
+        clause_arg_table.map(|args| {
+            &*Box::leak(Box::new(ArgMetaTable {
+                strings: meta_blob,
+                args,
+                metas: Box::leak(clause_arg_metas.into_boxed_slice()),
+            }))
+        });
+
+    let mut flag_meta_tables_vec: Vec<&'static FlagMetaTable<'static>> = Vec::new();
+    if let Some(t) = cmd_flag_meta_table {
+        flag_meta_tables_vec.push(t);
+    }
+    if let Some(t) = clause_flag_meta_table {
+        flag_meta_tables_vec.push(t);
+    }
+    let arg_meta_tables_vec: Vec<&'static ArgMetaTable<'static>> =
+        cmd_arg_meta_table.into_iter().collect();
+
     let clause_meta = cmd.clause.as_ref().map(|clause| ClauseMeta {
         name: leak(&clause.name),
         separator: clause.separator.as_ref().map(|separator| leak(separator)),
         help: opt(&clause.help),
         long_help: opt(&clause.help_long),
         canonical_selector: |_| None,
-        flags: Box::leak(
-            clause
-                .flags
-                .iter()
-                .zip(&clause_flags)
-                .map(|(flag, table)| flag_meta(flag, table, &completers))
-                .collect::<Vec<_>>()
-                .into_boxed_slice(),
-        ),
-        args: Box::leak(
-            clause
-                .args
-                .iter()
-                .zip(&clause_args)
-                .map(|(arg, table)| arg_meta(arg, table, &completers))
-                .collect::<Vec<_>>()
-                .into_boxed_slice(),
-        ),
+        flag_meta_tables: clause_flag_meta_table
+            .map(|t| &*Box::leak(vec![t].into_boxed_slice()))
+            .unwrap_or(&[]),
+        arg_meta_tables: clause_arg_meta_table
+            .map(|t| &*Box::leak(vec![t].into_boxed_slice()))
+            .unwrap_or(&[]),
     });
+
+    let mut meta_bits: u8 = 0;
+    if cmd.hide {
+        meta_bits |= CM_HIDE;
+    }
+    if cmd.args_override_self {
+        meta_bits |= CM_ARGS_OVERRIDE_SELF;
+    }
 
     let meta: &'static CommandMeta<'static> = Box::leak(Box::new(CommandMeta {
         cmd: table,
         about: opt(&cmd.help),
         long_about: opt(&cmd.help_long),
-        hide: cmd.hide,
-        args_override_self: cmd.args_override_self,
+        bits: meta_bits,
         groups: groups(&cmd.groups),
-        flags: Box::leak(flag_metas.into_boxed_slice()),
-        args: Box::leak(arg_metas.into_boxed_slice()),
+        flag_meta_tables: Box::leak(flag_meta_tables_vec.into_boxed_slice()),
+        arg_meta_tables: Box::leak(arg_meta_tables_vec.into_boxed_slice()),
         // A spec read from KDL has already had its `use` nodes resolved, so there is no seam
         // left to record: these tables come from flags, not from the struct that declared them.
         flatten_groups: &[],
@@ -208,7 +367,7 @@ pub fn build(
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
         ),
-        extra: Box::leak(Box::new(CommandExtra {
+        extra: Some(Box::leak(Box::new(CommandExtra {
             deprecated: opt(&cmd.deprecated),
             deprecated_warn_at: opt(&cmd.deprecated_warn_at),
             deprecated_remove_at: opt(&cmd.deprecated_remove_at),
@@ -245,7 +404,7 @@ pub fn build(
             outputs: outputs(&cmd.outputs),
             select: opt(&cmd.select),
             exit_codes: exit_codes(&cmd.exit_codes),
-        })),
+        }))),
     }));
 
     Built { cmd: table, meta }
@@ -270,33 +429,34 @@ pub fn build_spec(spec: &Spec) -> &'static usage_argv::spec::Spec<'static> {
     // that declares one. It has to be on the *table*, not only on the spec: a page offers
     // `--version` where the parser accepts it, and one that offered it otherwise would be
     // describing a flag that never binds.
+    let mut root_bits = root.cmd.bits;
+    if spec.version.is_some() {
+        root_bits |= CMD_VERSION;
+    }
+    if spec.default_subcommand_flags {
+        root_bits |= CMD_DEFAULT_SUBCOMMAND_FLAGS;
+    }
+    if spec.default_subcommand_on_empty {
+        root_bits |= CMD_DEFAULT_SUBCOMMAND_ON_EMPTY;
+    }
     let root_cmd: &'static Command<'static> = Box::leak(Box::new(Command {
-        version: spec.version.is_some(),
-        default_subcommand_flags: spec.default_subcommand_flags,
-        default_subcommand_on_empty: spec.default_subcommand_on_empty,
+        bits: root_bits,
         default_subcommand: spec
             .default_subcommand
             .as_deref()
             .map(|name| usage_argv::find_subcommand(root.cmd.subcommands, name)),
         ..*root.cmd
     }));
-    let mut root_examples = root.meta.extra.examples.to_vec();
+    let base_extra = root.meta.extra_or_empty();
+    let mut root_examples = base_extra.examples.to_vec();
     root_examples.extend(spec.examples.iter().map(example));
     let root_meta: &'static CommandMeta<'static> = Box::leak(Box::new(CommandMeta {
         cmd: root_cmd,
-        extra: Box::leak(Box::new(CommandExtra {
-            before_help: root.meta.extra.before_help.or(opt(&spec.before_help)),
-            before_long_help: root
-                .meta
-                .extra
-                .before_long_help
-                .or(opt(&spec.before_help_long)),
-            after_help: root.meta.extra.after_help.or(opt(&spec.after_help)),
-            after_long_help: root
-                .meta
-                .extra
-                .after_long_help
-                .or(opt(&spec.after_help_long)),
+        extra: Some(Box::leak(Box::new(CommandExtra {
+            before_help: base_extra.before_help.or(opt(&spec.before_help)),
+            before_long_help: base_extra.before_long_help.or(opt(&spec.before_help_long)),
+            after_help: base_extra.after_help.or(opt(&spec.after_help)),
+            after_long_help: base_extra.after_long_help.or(opt(&spec.after_help_long)),
             examples: Box::leak(root_examples.into_boxed_slice()),
             // The root's own declarations, not a concatenation the way examples are: a spec's
             // `output` block and its root command's are the same node in the same place, so
@@ -305,8 +465,8 @@ pub fn build_spec(spec: &Spec) -> &'static usage_argv::spec::Spec<'static> {
             outputs: outputs(&spec.outputs),
             select: opt(&spec.select),
             exit_codes: exit_codes(&spec.exit_codes),
-            ..*root.meta.extra
-        })),
+            ..*base_extra
+        }))),
         ..*root.meta
     }));
     Box::leak(Box::new(usage_argv::spec::Spec {
@@ -337,8 +497,7 @@ pub fn build_spec(spec: &Spec) -> &'static usage_argv::spec::Spec<'static> {
     }))
 }
 
-fn build_flag(f: &SpecFlag) -> &'static Flag<'static> {
-    let longs: Vec<&'static str> = f.long.iter().map(|l| leak(l)).collect();
+fn build_flag(f: &SpecFlag, strtab: &mut StrTableBuilder) -> Flag {
     // A short flag is one byte in the table, so a non-ASCII spelling has no representation there
     // at all: the line arrives as UTF-8, where such a character is two bytes or more, and
     // whatever single byte a cast produced would match nothing anybody could type. Refusing says
@@ -354,52 +513,82 @@ fn build_flag(f: &SpecFlag) -> &'static Flag<'static> {
             *c as u8
         })
         .collect();
-    Box::leak(Box::new(Flag {
+    let name = if f.long.first().map(String::as_str) == Some(f.name.as_str()) || f.name.is_empty() {
+        StrSpan::NONE
+    } else {
+        strtab.push(&f.name)
+    };
+    let longs = strtab.push_list(&f.long);
+    let shorts_span = strtab.push_bytes(&shorts);
+    // usage-lib stores the negation with its dashes; the table wants the bare name.
+    let negate = strtab.push_opt(f.negate.as_deref().map(|n| n.trim_start_matches('-')));
+    let value_terminator = strtab.push_opt(
+        f.arg
+            .as_ref()
+            .and_then(|arg| arg.value_terminator.as_deref()),
+    );
+    let default_missing = strtab.push_opt(f.default_missing.as_deref());
+
+    let variadic = f.arg.as_ref().is_some_and(|a| a.var);
+    let var_max_opt = f
+        .arg
+        .as_ref()
+        .filter(|a| a.var)
+        .and_then(|a| a.var_max)
+        .map(saturate_u32);
+    let delimiter_opt = f
+        .arg
+        .as_ref()
+        .and_then(|a| a.delimiter)
+        .filter(char::is_ascii)
+        .map(|d| d as u8);
+
+    let mut bits: u16 = 0;
+    if f.arg.is_some() {
+        bits |= FLAG_TAKES_VALUE;
+    }
+    if variadic {
+        bits |= FLAG_VARIADIC;
+    }
+    if f.allow_hyphen_values() {
+        bits |= FLAG_ALLOW_HYPHEN_VALUES;
+    }
+    if f.arg.as_ref().is_some_and(|arg| arg.allow_negative_numbers) {
+        bits |= FLAG_ALLOW_NEGATIVE_NUMBERS;
+    }
+    if f.require_equals {
+        bits |= FLAG_REQUIRE_EQUALS;
+    }
+    if f.value_optional {
+        bits |= FLAG_VALUE_OPTIONAL;
+    }
+    if f.bool_value {
+        bits |= FLAG_BOOL_VALUE;
+    }
+    if f.global {
+        bits |= FLAG_GLOBAL;
+    }
+    if var_max_opt.is_some() {
+        bits |= FLAG_HAS_VAR_MAX;
+    }
+    if delimiter_opt.is_some() {
+        bits |= FLAG_HAS_DELIMITER;
+    }
+
+    Flag {
         key: 0,
         // Dynamic portable specs have no Rust field type to identify. They never participate
         // in derive's typed ancestor mirroring, so zero deliberately declares no contract.
         binding_key: 0,
-        name: leak(&f.name),
-        longs: Box::leak(longs.into_boxed_slice()),
-        shorts: Box::leak(shorts.into_boxed_slice()),
-        // usage-lib stores the negation with its dashes; the table wants the bare name.
-        negate: f.negate.as_ref().map(|n| leak(n.trim_start_matches('-'))),
-        takes_value: f.arg.is_some(),
-        // Only a variadic *argument* is greedy. A `var` flag with a single-value argument is
-        // repeatable instead: one value per occurrence, which the parser gets by not
-        // collecting.
-        variadic: f.arg.as_ref().is_some_and(|a| a.var),
-        // The bound on one occurrence's values, which is the argument's. A repeatable flag's
-        // own `var_max` counts occurrences and is checked after the parse, so it does not
-        // belong in this table.
-        var_max: f
-            .arg
-            .as_ref()
-            .filter(|a| a.var)
-            .and_then(|a| a.var_max)
-            .map(saturate_u32),
-        // A bound counts values, and this is what says how many a word carries. ASCII, not
-        // "fits in a byte": `§` is one byte as a scalar and two as UTF-8, and matching its
-        // low byte would find the continuation bytes inside unrelated characters. The spec
-        // refuses non-ASCII, so this only ever discards something already rejected.
-        delimiter: f
-            .arg
-            .as_ref()
-            .and_then(|a| a.delimiter)
-            .filter(char::is_ascii)
-            .map(|d| d as u8),
-        allow_hyphen_values: f.allow_hyphen_values(),
-        allow_negative_numbers: f.arg.as_ref().is_some_and(|arg| arg.allow_negative_numbers),
-        value_terminator: f
-            .arg
-            .as_ref()
-            .and_then(|arg| arg.value_terminator.as_deref())
-            .map(|value| leak(value).as_bytes()),
-        require_equals: f.require_equals,
-        value_optional: f.value_optional,
-        bool_value: f.bool_value,
-        default_missing: f.default_missing.as_deref().map(|s| leak(s).as_bytes()),
-        global: f.global,
+        name,
+        longs,
+        shorts: shorts_span,
+        negate,
+        value_terminator,
+        default_missing,
+        var_max: var_max_opt.unwrap_or(0),
+        bits,
+        delimiter: delimiter_opt.unwrap_or(0),
         action: match f.action {
             usage::SpecFlagAction::Set => usage_argv::ArgAction::Set,
             usage::SpecFlagAction::Help => usage_argv::ArgAction::Help,
@@ -408,64 +597,107 @@ fn build_flag(f: &SpecFlag) -> &'static Flag<'static> {
             usage::SpecFlagAction::HelpAll => usage_argv::ArgAction::HelpAll,
             usage::SpecFlagAction::Version => usage_argv::ArgAction::Version,
         },
-    }))
+    }
 }
 
-fn build_arg(a: &SpecArg) -> &'static Arg<'static> {
-    Box::leak(Box::new(Arg {
+fn build_arg(a: &SpecArg, strtab: &mut StrTableBuilder) -> Arg {
+    let var_max_opt = a.var_max.filter(|_| a.var).map(saturate_u32);
+    let delimiter_opt = a.delimiter.filter(char::is_ascii).map(|d| d as u8);
+    let mut bits: u8 = 0;
+    if a.required {
+        bits |= ARG_REQUIRED;
+    }
+    if a.var {
+        bits |= ARG_VAR;
+    }
+    if a.allow_negative_numbers {
+        bits |= ARG_ALLOW_NEGATIVE_NUMBERS;
+    }
+    if var_max_opt.is_some() {
+        bits |= ARG_HAS_VAR_MAX;
+    }
+    if delimiter_opt.is_some() {
+        bits |= ARG_HAS_DELIMITER;
+    }
+    Arg {
         key: 0,
-        sigil: a.sigil.as_deref().map(|value| leak(value).as_bytes()),
-        required: a.required,
-        name: leak(&a.name),
-        var: a.var,
-        var_max: a.var_max.filter(|_| a.var).map(saturate_u32),
-        delimiter: a.delimiter.filter(char::is_ascii).map(|d| d as u8),
-        allow_negative_numbers: a.allow_negative_numbers,
-        value_terminator: a
-            .value_terminator
-            .as_deref()
-            .map(|value| leak(value).as_bytes()),
+        name: if a.name.is_empty() {
+            StrSpan::NONE
+        } else {
+            strtab.push(&a.name)
+        },
+        sigil: strtab.push_opt(a.sigil.as_deref()),
+        value_terminator: strtab.push_opt(a.value_terminator.as_deref()),
+        var_max: var_max_opt.unwrap_or(0),
+        bits,
+        delimiter: delimiter_opt.unwrap_or(0),
         double_dash: double_dash(&a.double_dash),
-    }))
+    }
 }
 
 fn flag_meta(
     f: &SpecFlag,
-    table: &'static Flag<'static>,
     completers: &[&SpecComplete],
+    strtab: &mut StrTableBuilder,
 ) -> FlagMeta<'static> {
     let arg = f.arg.as_ref();
     let choices = arg.and_then(|a| a.choices.as_ref());
+    let mut bits: u16 = 0;
+    if f.builtin {
+        bits |= FM_BUILTIN;
+    }
+    if choices.is_some_and(|c| c.ignore_case) {
+        bits |= FM_IGNORE_CASE;
+    }
+    if choices.is_some_and(|c| !c.strict) {
+        bits |= FM_ALLOW_UNKNOWN_CHOICES;
+    }
+    if f.required {
+        bits |= FM_REQUIRED;
+    }
+    // The value's own bracket bit, which is not the flag's — usage-lib renders a flag from
+    // two independent `required` bits and a spec can write either without the other. Folded
+    // with the value's own default the way usage-lib folds a positional's, so
+    // `arg "<n>" default="4"` inside a flag reads as optional; a default declared on the
+    // *flag* is a different statement and stays in `default` below.
+    if arg.is_some_and(|a| !a.required || !a.default.is_empty()) {
+        bits |= FM_VALUE_OPTIONAL;
+    }
+    if f.hide {
+        bits |= FM_HIDE;
+    }
+    if f.hide_default_value {
+        bits |= FM_HIDE_DEFAULT_VALUE;
+    }
+    if f.hide_env {
+        bits |= FM_HIDE_ENV;
+    }
+    if f.hide_possible_values {
+        bits |= FM_HIDE_POSSIBLE_VALUES;
+    }
+    if f.hide_short_help {
+        bits |= FM_HIDE_SHORT_HELP;
+    }
+    if f.hide_long_help {
+        bits |= FM_HIDE_LONG_HELP;
+    }
+    if f.count {
+        bits |= FM_COUNT;
+    }
+    if f.var {
+        bits |= FM_REPEATABLE;
+    }
+
     FlagMeta {
-        flag: table,
-        builtin: f.builtin,
-        help: opt(&f.help),
-        long_help: opt(&f.help_long),
-        value_name: arg.map(|a| leak(&a.name)),
-        // The value's own bracket bit, which is not the flag's — usage-lib renders a flag from
-        // two independent `required` bits and a spec can write either without the other. Folded
-        // with the value's own default the way usage-lib folds a positional's, so
-        // `arg "<n>" default="4"` inside a flag reads as optional; a default declared on the
-        // *flag* is a different statement and stays in `default` below.
-        value_optional: arg.is_some_and(|a| !a.required || !a.default.is_empty()),
-        env: opt(&f.env),
-        default: strs(&f.default),
-        accepted_choices: accepted_choices(choices),
-        choices: visible_choices(choices),
-        ignore_case: choices.is_some_and(|c| c.ignore_case),
-        allow_unknown_choices: choices.is_some_and(|c| !c.strict),
-        required: f.required,
-        hide: f.hide,
-        hide_default_value: f.hide_default_value,
-        hide_env: f.hide_env,
-        hide_possible_values: f.hide_possible_values,
-        hide_short_help: f.hide_short_help,
-        hide_long_help: f.hide_long_help,
-        count: f.count,
-        repeatable: f.var,
-        help_heading: opt(&f.help_heading),
-        complete: NO_COMPLETER,
-        extra: Box::leak(Box::new(FlagExtra {
+        help: strtab.push_opt(f.help.as_deref()),
+        long_help: strtab.push_opt(f.help_long.as_deref()),
+        value_name: strtab.push_opt(arg.map(|a| a.name.as_str())),
+        env: strtab.push_opt(f.env.as_deref()),
+        default: strtab.push_list(&f.default),
+        help_heading: strtab.push_opt(f.help_heading.as_deref()),
+        bits,
+        extra: Some(Box::leak(Box::new(FlagExtra {
+            complete: NO_COMPLETER,
             hidden_shorts: bytes(&f.hidden_short_aliases),
             hidden_longs: strs(&f.hidden_aliases),
             admonitions: admonitions(&f.admonitions),
@@ -475,6 +707,8 @@ fn flag_meta(
             value_names: arg.map_or(&[], |a| strs(&a.value_names)),
             env_fallback: strs(&f.env_fallback),
             deprecated_env: strs(&f.deprecated_env),
+            choices: visible_choices(choices),
+            accepted_choices: accepted_choices(choices),
             choice_aliases: choice_aliases(choices),
             choice_details: choice_details(choices),
             validate: arg.and_then(|a| a.validate.as_deref()).map(leak),
@@ -545,76 +779,97 @@ fn flag_meta(
                 arg.map(|a| a.name.as_str()),
                 arg.and_then(|a| a.complete.as_ref()),
             ),
-        })),
+        }))),
     }
 }
 
 fn arg_meta(
     a: &SpecArg,
-    table: &'static Arg<'static>,
     completers: &[&SpecComplete],
+    strtab: &mut StrTableBuilder,
 ) -> ArgMeta<'static> {
     let choices = a.choices.as_ref();
+    let mut bits: u16 = 0;
+    if a.required {
+        bits |= AM_REQUIRED;
+    }
+    if a.hide {
+        bits |= AM_HIDE;
+    }
+    if a.hide_default_value {
+        bits |= AM_HIDE_DEFAULT_VALUE;
+    }
+    if a.hide_env {
+        bits |= AM_HIDE_ENV;
+    }
+    if a.hide_possible_values {
+        bits |= AM_HIDE_POSSIBLE_VALUES;
+    }
+    if a.hide_short_help {
+        bits |= AM_HIDE_SHORT_HELP;
+    }
+    if a.hide_long_help {
+        bits |= AM_HIDE_LONG_HELP;
+    }
+    if choices.is_some_and(|c| c.ignore_case) {
+        bits |= AM_IGNORE_CASE;
+    }
+    if choices.is_some_and(|c| !c.strict) {
+        bits |= AM_ALLOW_UNKNOWN_CHOICES;
+    }
     ArgMeta {
-        arg: table,
-        value_names: strs(&a.value_names),
-        help: opt(&a.help),
-        long_help: opt(&a.help_long),
-        admonitions: admonitions(&a.admonitions),
-        env: opt(&a.env),
-        env_fallback: strs(&a.env_fallback),
-        deprecated_env: strs(&a.deprecated_env),
-        default: strs(&a.default),
-        accepted_choices: accepted_choices(choices),
-        choices: visible_choices(choices),
-        choice_aliases: choice_aliases(choices),
-        choice_details: choice_details(choices),
-        ignore_case: choices.is_some_and(|c| c.ignore_case),
-        allow_unknown_choices: choices.is_some_and(|c| !c.strict),
-        validate: a.validate.as_deref().map(leak),
-        validate_error: a.validate_error.as_deref().map(leak),
-        required: a.required,
-        hide: a.hide,
-        display_order: a.display_order.map(saturate_u32),
-        hide_default_value: a.hide_default_value,
-        hide_env: a.hide_env,
-        hide_env_values: a.hide_env_values,
-        hide_possible_values: a.hide_possible_values,
-        hide_short_help: a.hide_short_help,
-        hide_long_help: a.hide_long_help,
-        conflicts: strs(&a.conflicts),
-        requires: strs(&a.requires),
-        required_if: strs(&a.required_if),
-        required_if_eq: Box::leak(
-            a.required_if_eq
-                .iter()
-                .map(|condition| RequiredIfEq {
-                    selector: leak(&condition.selector),
-                    value: leak(&condition.value),
-                })
-                .collect::<Vec<_>>()
-                .into_boxed_slice(),
-        ),
-        required_if_eq_all: Box::leak(
-            a.required_if_eq_all
-                .iter()
-                .map(|condition| RequiredIfEq {
-                    selector: leak(&condition.selector),
-                    value: leak(&condition.value),
-                })
-                .collect::<Vec<_>>()
-                .into_boxed_slice(),
-        ),
-        required_unless: strs(&a.required_unless),
-        required_unless_all: strs(&a.required_unless_all),
-        delimiter: a.delimiter,
-        var_min: a.var_min.map(saturate_u32),
-        var_max: a.var_max.map(saturate_u32),
-        help_heading: opt(&a.help_heading),
-        surface: opt(&a.surface),
-        available_if: strs(&a.available_if),
-        complete_type: complete_type(completers, &a.name, None, a.complete.as_ref()),
-        complete: NO_COMPLETER,
+        help: strtab.push_opt(a.help.as_deref()),
+        long_help: strtab.push_opt(a.help_long.as_deref()),
+        env: strtab.push_opt(a.env.as_deref()),
+        default: strtab.push_list(&a.default),
+        help_heading: strtab.push_opt(a.help_heading.as_deref()),
+        bits,
+        extra: Some(Box::leak(Box::new(ArgExtra {
+            value_names: strs(&a.value_names),
+            admonitions: admonitions(&a.admonitions),
+            env_fallback: strs(&a.env_fallback),
+            deprecated_env: strs(&a.deprecated_env),
+            accepted_choices: accepted_choices(choices),
+            choices: visible_choices(choices),
+            choice_aliases: choice_aliases(choices),
+            choice_details: choice_details(choices),
+            validate: a.validate.as_deref().map(leak),
+            validate_error: a.validate_error.as_deref().map(leak),
+            display_order: a.display_order.map(saturate_u32),
+            hide_env_values: a.hide_env_values,
+            conflicts: strs(&a.conflicts),
+            requires: strs(&a.requires),
+            required_if: strs(&a.required_if),
+            required_if_eq: Box::leak(
+                a.required_if_eq
+                    .iter()
+                    .map(|condition| RequiredIfEq {
+                        selector: leak(&condition.selector),
+                        value: leak(&condition.value),
+                    })
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice(),
+            ),
+            required_if_eq_all: Box::leak(
+                a.required_if_eq_all
+                    .iter()
+                    .map(|condition| RequiredIfEq {
+                        selector: leak(&condition.selector),
+                        value: leak(&condition.value),
+                    })
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice(),
+            ),
+            required_unless: strs(&a.required_unless),
+            required_unless_all: strs(&a.required_unless_all),
+            delimiter: a.delimiter,
+            var_min: a.var_min.map(saturate_u32),
+            var_max: a.var_max.map(saturate_u32),
+            surface: opt(&a.surface),
+            available_if: strs(&a.available_if),
+            complete_type: complete_type(completers, &a.name, None, a.complete.as_ref()),
+            complete: NO_COMPLETER,
+        }))),
     }
 }
 
@@ -942,11 +1197,11 @@ mod tests {
         let built = build_spec(&spec);
 
         assert_eq!(built.min_usage_version, Some("2.1.0"));
-        assert_eq!(built.root.flags[0].extra.complete_type, Some("path"));
-        assert_eq!(built.root.args[0].complete_type, Some("dir"));
+        assert_eq!(built.root.flag_at(0).unwrap().complete_type(), Some("path"));
+        assert_eq!(built.root.arg_at(0).unwrap().complete_type(), Some("dir"));
         // A Rust completer is a function the binary calls, which a spec's `run=` is not — so
         // this stays `None` however a spec is written, and says so rather than defaulting.
-        assert!(built.root.flags[0].complete.is_none());
+        assert!(built.root.flag_at(0).unwrap().complete().is_none());
     }
 
     #[test]
@@ -960,9 +1215,12 @@ mod tests {
             .expect("valid spec");
         let built = build_spec(&spec);
 
-        assert_eq!(built.root.flags[0].choices, &["shown", "short"]);
         assert_eq!(
-            built.root.flags[0].accepted_choices,
+            built.root.flag_at(0).unwrap().choices(),
+            &["shown", "short"]
+        );
+        assert_eq!(
+            built.root.flag_at(0).unwrap().accepted_choices(),
             &["shown", "secret", "short", "secret-short"]
         );
         let emitted: Spec = built.to_kdl().parse().expect("emitted choices stay valid");
@@ -1001,11 +1259,11 @@ mod tests {
 
         // The value's name, not the flag's: the reference completes a flag by handing its value
         // to the code that completes a positional, so `complete "out"` answers for nothing.
-        assert_eq!(built.root.flags[0].extra.complete_type, Some("path"));
+        assert_eq!(built.root.flag_at(0).unwrap().complete_type(), Some("path"));
         // `<KEY>` against a node stored as `key`, on a subcommand, from the top level.
-        assert_eq!(get.args[0].complete_type, Some("file"));
+        assert_eq!(get.arg_at(0).unwrap().complete_type(), Some("file"));
         // And nothing invented for a value no node names.
-        assert_eq!(get.flags[0].extra.complete_type, None);
+        assert_eq!(get.flag_at(0).unwrap().complete_type(), None);
     }
 
     /// The spec's own nodes are consulted before the command's, which is the reference's order
@@ -1019,7 +1277,7 @@ mod tests {
             .expect("valid spec");
         let built = build_spec(&spec);
         assert_eq!(
-            built.root.subcommands[0].args[0].complete_type,
+            built.root.subcommands[0].arg_at(0).unwrap().complete_type(),
             Some("file")
         );
     }
@@ -1052,14 +1310,14 @@ mod tests {
         let built = build_spec(&spec);
         let root = built.root;
 
-        assert_eq!(root.flags[0].extra.display_order, Some(u32::MAX));
-        assert_eq!(root.flags[1].extra.var_max, Some(u32::MAX));
-        assert_eq!(root.flags[2].extra.value_var_max, Some(u32::MAX));
-        assert_eq!(root.flags[2].flag.var_max, Some(u32::MAX));
-        assert_eq!(root.args[0].var_max, Some(u32::MAX));
+        assert_eq!(root.flag_at(0).unwrap().display_order(), Some(u32::MAX));
+        assert_eq!(root.flag_at(1).unwrap().var_max(), Some(u32::MAX));
+        assert_eq!(root.flag_at(2).unwrap().value_var_max(), Some(u32::MAX));
+        assert_eq!(root.flag_at(2).unwrap().flag().var_max(), Some(u32::MAX));
+        assert_eq!(root.arg_at(0).unwrap().var_max(), Some(u32::MAX));
         let sub = &root.subcommands[0];
-        assert_eq!(sub.extra.display_order, Some(u32::MAX));
-        assert_eq!(sub.extra.term_width, Some(u16::MAX));
-        assert_eq!(sub.extra.max_term_width, Some(u16::MAX));
+        assert_eq!(sub.display_order(), Some(u32::MAX));
+        assert_eq!(sub.term_width(), Some(u16::MAX));
+        assert_eq!(sub.max_term_width(), Some(u16::MAX));
     }
 }

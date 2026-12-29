@@ -13,7 +13,9 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::ffi::OsStr;
 
-use usage_argv::{Arg, Command, DoubleDash, Event, Flag, Parser};
+use usage_argv::{
+    ArgDef, ArgTable, Command, DoubleDash, Event, FlagDef, FlagTable, Parser, arg_table, flag_table,
+};
 
 struct Counting;
 
@@ -80,52 +82,61 @@ fn count_allocations(f: impl FnOnce()) -> usize {
     ALLOCATIONS.with(Cell::get)
 }
 
-static QUIET: Flag = Flag {
-    key: 1,
-    longs: &["quiet"],
-    shorts: b"q",
-    global: true,
-    ..Flag::BOOL
-};
-static JOBS: Flag = Flag {
-    key: 2,
-    longs: &["jobs"],
-    shorts: b"j",
-    global: true,
-    ..Flag::VALUE
-};
-static FORCE: Flag = Flag {
+static ROOT_FLAGS: FlagTable = flag_table![
+    FlagDef {
+        key: 1,
+        longs: &["quiet"],
+        shorts: b"q",
+        global: true,
+        ..FlagDef::BOOL
+    },
+    FlagDef {
+        key: 2,
+        longs: &["jobs"],
+        shorts: b"j",
+        global: true,
+        ..FlagDef::VALUE
+    },
+    FlagDef {
+        key: 4,
+        longs: &["color"],
+        negate: Some("no-color"),
+        ..FlagDef::BOOL
+    },
+];
+static FORCE_FLAGS: FlagTable = flag_table![FlagDef {
     key: 3,
     longs: &["force"],
     shorts: b"f",
-    ..Flag::BOOL
-};
-static COLOR: Flag = Flag {
-    key: 4,
-    longs: &["color"],
-    negate: Some("no-color"),
-    ..Flag::BOOL
-};
-static TOOL: Arg = Arg {
+    ..FlagDef::BOOL
+}];
+static TOOL_ARGS: ArgTable = arg_table![ArgDef {
     key: 10,
     name: "tool",
-    ..Arg::VAR
-};
-static TASK: Arg = Arg {
+    ..ArgDef::VAR
+}];
+static TASK_ARGS: ArgTable = arg_table![ArgDef {
     key: 11,
     name: "task",
-    ..Arg::REQUIRED
-};
-static PASSTHROUGH: Arg = Arg {
-    key: 12,
-    name: "args",
-    double_dash: DoubleDash::Preserve,
-    ..Arg::VAR
-};
+    ..ArgDef::REQUIRED
+}];
+static RUN_ARGS: ArgTable = arg_table![
+    ArgDef {
+        key: 11,
+        name: "task",
+        ..ArgDef::REQUIRED
+    },
+    ArgDef {
+        key: 12,
+        name: "args",
+        double_dash: DoubleDash::Preserve,
+        ..ArgDef::VAR
+    },
+];
 static SET: Command = Command {
     name: "set",
-    flags: &[&FORCE],
-    args: &[&TASK],
+    flag_tables: &[&FORCE_FLAGS],
+    arg_tables: &[&TASK_ARGS],
     key: 200,
     ..Command::EMPTY
 };
@@ -138,20 +149,20 @@ static SETTINGS: Command = Command {
 static INSTALL: Command = Command {
     name: "install",
     aliases: &["i"],
-    flags: &[&FORCE],
-    args: &[&TOOL],
+    flag_tables: &[&FORCE_FLAGS],
+    arg_tables: &[&TOOL_ARGS],
     key: 202,
     ..Command::EMPTY
 };
 static RUN: Command = Command {
     name: "run",
-    args: &[&TASK, &PASSTHROUGH],
+    arg_tables: &[&RUN_ARGS],
     key: 203,
     ..Command::EMPTY
 };
 static ROOT: Command = Command {
     name: "ex",
-    flags: &[&QUIET, &JOBS, &COLOR],
+    flag_tables: &[&ROOT_FLAGS],
     subcommands: &[&INSTALL, &SETTINGS, &RUN],
     key: 204,
     ..Command::EMPTY

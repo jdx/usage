@@ -23,8 +23,10 @@ use crate::Command;
 use crate::DoubleDash;
 use crate::order::sort_by as sort_rows;
 use crate::spec::{
-    AdmonitionKind, AdmonitionMeta, ArgMeta, CommandMeta, Example, FlagMeta, Spec, ViewMeta,
+    AdmonitionKind, AdmonitionMeta, ArgMetaIter, ArgMetaRef, CommandMeta, Example, FM_REQUIRED,
+    FlagMeta, FlagMetaIter, FlagMetaRef, FlagMetaTable, Spec, ViewMeta,
 };
+use crate::strtab::{StrList, StrTableBuilder};
 use crate::text::char_count;
 
 mod template;
@@ -896,7 +898,7 @@ pub const fn __usage_advanced_help(enabled: bool) -> bool {
 }
 
 fn flatten_help(meta: &CommandMeta<'_>) -> bool {
-    __usage_advanced_help(meta.extra.flatten_help)
+    __usage_advanced_help(meta.flatten_help())
 }
 
 /// Marks a line the section writers have already coloured as structure: a heading or a line
@@ -1305,21 +1307,23 @@ fn assembled_help(
 ///
 /// ```
 /// use usage_argv::help::usage_line;
-/// use usage_argv::spec::{ArgMeta, CommandMeta, FlagMeta};
-/// use usage_argv::{Arg, Command, Flag};
+/// use usage_argv::spec::{ArgMetaDef, ArgMetaTable, CommandMeta, FlagMetaDef, FlagMetaTable};
+/// use usage_argv::{ArgDef, ArgTable, Command, FlagDef, FlagTable, arg_meta_table, arg_table, flag_meta_table, flag_table};
 ///
-/// static FORCE: Flag = Flag { name: "force", longs: &["force"], ..Flag::BOOL };
-/// static TOOL: Arg = Arg { name: "TOOL", ..Arg::REQUIRED };
+/// static FLAGS: FlagTable<'static> = flag_table![FlagDef { name: "force", longs: &["force"], ..FlagDef::BOOL }];
+/// static ARGS: ArgTable<'static> = arg_table![ArgDef { name: "TOOL", ..ArgDef::REQUIRED }];
+/// static FLAG_METAS: FlagMetaTable<'static> = flag_meta_table!(&FLAGS, [FlagMetaDef::EMPTY]);
+/// static ARG_METAS: ArgMetaTable<'static> = arg_meta_table!(&ARGS, [ArgMetaDef { required: true, ..ArgMetaDef::EMPTY }]);
 /// static CMD: Command = Command {
 ///     name: "use",
-///     flags: &[&FORCE],
-///     args: &[&TOOL],
+///     flag_tables: &[&FLAGS],
+///     arg_tables: &[&ARGS],
 ///     ..Command::EMPTY
 /// };
 /// static META: CommandMeta = CommandMeta {
 ///     cmd: &CMD,
-///     flags: &[FlagMeta { flag: &FORCE, ..FlagMeta::EMPTY }],
-///     args: &[ArgMeta { arg: &TOOL, required: true, ..ArgMeta::EMPTY }],
+///     flag_meta_tables: &[&FLAG_METAS],
+///     arg_meta_tables: &[&ARG_METAS],
 ///     ..CommandMeta::EMPTY
 /// };
 ///
@@ -1329,16 +1333,16 @@ pub fn usage_line(path: &[&str], meta: &CommandMeta<'_>) -> String {
     usage_line_with_subcommands(path, meta, true)
 }
 
-fn positional_args<'a>(meta: &'a CommandMeta<'a>) -> &'a [ArgMeta<'a>] {
-    meta.extra.clause.map_or(meta.args, |clause| clause.args)
+fn positional_args<'a>(meta: &'a CommandMeta<'a>) -> ArgMetaIter<'a> {
+    meta.clause()
+        .map_or_else(|| meta.args(), |clause| clause.args())
 }
 
-fn is_clause_flag(meta: &CommandMeta<'_>, flag: &FlagMeta<'_>) -> bool {
-    meta.extra.clause.is_some_and(|clause| {
+fn is_clause_flag(meta: &CommandMeta<'_>, flag: FlagMetaRef<'_>) -> bool {
+    meta.clause().is_some_and(|clause| {
         clause
-            .flags
-            .iter()
-            .any(|scoped| core::ptr::eq(scoped.flag, flag.flag))
+            .flags()
+            .any(|scoped| scoped.flag().ptr_eq(flag.flag()))
     })
 }
 
@@ -1357,16 +1361,16 @@ fn usage_line_with_subcommands(
 
     // Hidden entries are absent from the line as they are from the sections: help describes
     // what a user is invited to type.
-    let listed = |f: &&FlagMeta<'_>| !f.hide && !f.builtin && !is_clause_flag(meta, f);
+    let listed = |f: &FlagMetaRef<'_>| !f.hide() && !f.builtin() && !is_clause_flag(meta, *f);
     let mut flags = 0;
     let mut required = false;
-    for flag in meta.flags.iter().filter(listed) {
+    for flag in meta.flags().filter(listed) {
         flags += 1;
         required |= flag_demanded(flag);
     }
     if flags > 0 {
         if flags <= INLINE_LIMIT {
-            for flag in meta.flags.iter().filter(listed) {
+            for flag in meta.flags().filter(listed) {
                 // A required flag is angled, like a required argument: the brackets are what
                 // say whether leaving it out is allowed.
                 let (open, close) = if flag_demanded(flag) {
@@ -1389,14 +1393,14 @@ fn usage_line_with_subcommands(
     let positional_args = positional_args(meta);
     let mut args = 0;
     let mut required = false;
-    for arg in positional_args.iter().filter(|a| !a.hide) {
+    for arg in positional_args.filter(|a| !a.hide()) {
         args += 1;
         required |= demanded(arg);
     }
     if args > 0 {
-        if let Some(clause) = meta.extra.clause {
+        if let Some(clause) = meta.clause() {
             let mut inner = String::new();
-            for (index, arg) in positional_args.iter().filter(|a| !a.hide).enumerate() {
+            for (index, arg) in positional_args.filter(|a| !a.hide()).enumerate() {
                 if index > 0 {
                     inner.put_char(' ');
                 }
@@ -1411,18 +1415,18 @@ fn usage_line_with_subcommands(
                 }
                 None => {
                     // An implicit clause has one visible positional.
-                    if let Some(arg) = positional_args.iter().find(|arg| !arg.hide) {
-                        let separator = if arg.arg.double_dash == DoubleDash::Required {
+                    if let Some(arg) = positional_args.into_iter().find(|arg| !arg.hide()) {
+                        let separator = if arg.arg().double_dash() == DoubleDash::Required {
                             "-- "
                         } else {
                             ""
                         };
-                        put(&mut out, &[" [", separator, arg.arg.name, "]…"]);
+                        put(&mut out, &[" [", separator, arg.arg().name(), "]…"]);
                     }
                 }
             }
         } else if args <= INLINE_LIMIT {
-            for arg in positional_args.iter().filter(|a| !a.hide) {
+            for arg in positional_args.filter(|a| !a.hide()) {
                 out.put_char(' ');
                 out.put_str(&arg_usage(arg));
             }
@@ -1434,8 +1438,8 @@ fn usage_line_with_subcommands(
     }
 
     if include_subcommands && !meta.cmd.subcommands.is_empty() {
-        let name = meta.extra.subcommand_value_name.unwrap_or("SUBCOMMAND");
-        if meta.extra.subcommand_required {
+        let name = meta.subcommand_value_name().unwrap_or("SUBCOMMAND");
+        if meta.subcommand_required() {
             put(&mut out, &[" <", name, ">"]);
         } else {
             put(&mut out, &[" [", name, "]"]);
@@ -1456,17 +1460,17 @@ fn usage_section(out: &mut String, spec: &Spec<'_>, path: &[&str], meta: &Comman
         return;
     }
     // Only flattened help needs a synopsis for every visible child.
-    if !flatten_help(meta) || !meta.subcommands.iter().any(|sub| !sub.hide) {
+    if !flatten_help(meta) || !meta.subcommands.iter().any(|sub| !sub.hide()) {
         put(out, &["Usage: ", &usage_line(path, meta), "\n"]);
         return;
     }
-    let mut visible: Vec<_> = meta.subcommands.iter().filter(|sub| !sub.hide).collect();
+    let mut visible: Vec<_> = meta.subcommands.iter().filter(|sub| !sub.hide()).collect();
     fn compare_names(a: &CommandMeta<'_>, b: &CommandMeta<'_>) -> core::cmp::Ordering {
         a.cmd.name.cmp(b.cmd.name)
     }
     sort_rows(&mut visible, &mut |a, b| compare_names(a, b));
     let mut lines = Vec::new();
-    if !meta.extra.subcommand_required || meta.cmd.args_conflicts_with_subcommands {
+    if !meta.subcommand_required() || meta.cmd.args_conflicts_with_subcommands() {
         lines.push(usage_line_with_subcommands(path, meta, false));
     }
     for sub in visible {
@@ -1483,7 +1487,7 @@ fn usage_section(out: &mut String, spec: &Spec<'_>, path: &[&str], meta: &Comman
 }
 
 /// How one flag appears in the usage line: `-f --force`, plus its value if it takes one.
-fn flag_usage(meta: &FlagMeta<'_>) -> String {
+fn flag_usage(meta: FlagMetaRef<'_>) -> String {
     flag_usage_masked(meta, &Shown::all(meta))
 }
 
@@ -1502,11 +1506,12 @@ pub(crate) enum Form<'a> {
 /// Append every spelling `f` answers to. Out of line, so the chains that gather them are
 /// compiled once rather than at each of the places a page does.
 #[inline(never)]
-pub(crate) fn push_forms<'a>(out: &mut Vec<Form<'a>>, f: &'a FlagMeta<'a>) {
-    for long in f.flag.longs {
+pub(crate) fn push_forms<'a>(out: &mut Vec<Form<'a>>, f: FlagMetaRef<'a>) {
+    let flag = f.flag();
+    for long in flag.longs() {
         out.push(Form::Long(long));
     }
-    for short in f.flag.shorts {
+    for short in flag.shorts() {
         out.push(Form::Short(*short));
     }
 }
@@ -1530,8 +1535,8 @@ fn has_name(names: &[&str], name: &str) -> bool {
 
 /// The first long of `longs` that `keep` accepts.
 #[inline(never)]
-fn first_long<'a>(longs: &[&'a str], keep: &dyn Fn(&str) -> bool) -> Option<&'a str> {
-    longs.iter().copied().find(|long| keep(long))
+fn first_long<'a>(mut longs: StrList<'a>, keep: &dyn Fn(&str) -> bool) -> Option<&'a str> {
+    longs.find(|long| keep(long))
 }
 
 /// The first short of `shorts` that `keep` accepts.
@@ -1550,15 +1555,14 @@ struct Shown<'a> {
 
 impl<'a> Shown<'a> {
     /// Everything the flag has, for a command's own flags — nothing above them to claim any.
-    fn all(meta: &'a FlagMeta<'a>) -> Self {
+    fn all(meta: FlagMetaRef<'a>) -> Self {
+        let flag = meta.flag();
         Shown {
-            long: first_long(meta.flag.longs, &|long| {
-                !has_name(meta.extra.hidden_longs, long)
+            long: first_long(flag.longs(), &|long| !has_name(meta.hidden_longs(), long)),
+            short: first_short(flag.shorts(), &|short| {
+                !meta.hidden_shorts().contains(&short)
             }),
-            short: first_short(meta.flag.shorts, &|short| {
-                !meta.extra.hidden_shorts.contains(&short)
-            }),
-            negate: meta.flag.negate.is_some(),
+            negate: flag.negate().is_some(),
         }
     }
 
@@ -1568,23 +1572,24 @@ impl<'a> Shown<'a> {
     /// `every_form` every long and short in scope at any distance, because the parser resolves
     /// a word against all of those before it looks at a negation at all.
     fn surviving(
-        meta: &'a FlagMeta<'a>,
+        meta: FlagMetaRef<'a>,
         taken: &[Form<'_>],
         taken_negations: &[Form<'_>],
         every_form: &[Form<'_>],
     ) -> Self {
+        let flag = meta.flag();
         Shown {
-            long: first_long(meta.flag.longs, &|l| {
-                !has_name(meta.extra.hidden_longs, l) && !has_form(taken, Form::Long(l))
+            long: first_long(flag.longs(), &|l| {
+                !has_name(meta.hidden_longs(), l) && !has_form(taken, Form::Long(l))
             }),
-            short: first_short(meta.flag.shorts, &|s| {
-                !meta.extra.hidden_shorts.contains(&s) && !has_form(taken, Form::Short(s))
+            short: first_short(flag.shorts(), &|s| {
+                !meta.hidden_shorts().contains(&s) && !has_form(taken, Form::Short(s))
             }),
-            negate: meta.flag.negate.is_some_and(|n| {
+            negate: flag.negate().is_some_and(|n| {
                 let spelling = Form::Long(n);
                 // A long anywhere in scope wins over this, this flag's own excepted.
                 !has_form(taken_negations, spelling)
-                    && (!has_form(every_form, spelling) || has_name(meta.flag.longs, n))
+                    && (!has_form(every_form, spelling) || flag.longs().contains(n))
             }),
         }
     }
@@ -1599,8 +1604,8 @@ impl<'a> Shown<'a> {
 /// A descendant may take one of an ancestor's two spellings — its own `-v` beside the root's
 /// `-v, --verbose` — and the parser still accepts the other, so the page has to offer the other
 /// and not the one that now means something else.
-fn flag_usage_masked(meta: &FlagMeta<'_>, show: &Shown) -> String {
-    let flag = meta.flag;
+fn flag_usage_masked(meta: FlagMetaRef<'_>, show: &Shown) -> String {
+    let flag = meta.flag();
     let mut out = String::new();
 
     // The declared name, when it is not the one the forms would imply. A flag called
@@ -1614,18 +1619,18 @@ fn flag_usage_masked(meta: &FlagMeta<'_>, show: &Shown) -> String {
     let short = show.short.as_ref();
     let implied = long.or_else(|| short.map(|_| ""));
     let implied_matches = match (implied, short) {
-        (Some(long), _) if !long.is_empty() => long == flag.name,
+        (Some(long), _) if !long.is_empty() => long == flag.name(),
         (Some(_), Some(short)) => {
             let mut buf = [0u8; 4];
-            (*short as char).encode_utf8(&mut buf) == flag.name
+            (*short as char).encode_utf8(&mut buf) == flag.name()
         }
         // A flag whose only spelling is its negation — clap's `SetFalse`, tak's
         // `--no-credit` — is named after that spelling, so the prefix would repeat it:
         // `no-credit: --no-credit`.
-        _ => show.negate && flag.negate == Some(flag.name),
+        _ => show.negate && flag.negate() == Some(flag.name()),
     };
     if !implied_matches {
-        put(&mut out, &[flag.name, ":"]);
+        put(&mut out, &[flag.name(), ":"]);
     }
     if let Some(short) = short {
         if !out.is_empty() {
@@ -1641,11 +1646,11 @@ fn flag_usage_masked(meta: &FlagMeta<'_>, show: &Shown) -> String {
         put(&mut out, &["--", long]);
     }
 
-    if flag.takes_value {
+    if flag.takes_value() {
         // Angled where the value must be given, squared where it need not — the same brackets
         // an argument uses, and for the same reason. pitchfork's `--bump` is the fleet's case.
-        let exact = exact_arity(meta.extra.value_var_min, meta.extra.value_var_max);
-        let names = meta.extra.value_names;
+        let exact = exact_arity(meta.value_var_min(), meta.value_var_max());
+        let names = meta.value_names();
         let single = names.len() <= 1;
         // One name, written once or `exact` times, or one entry per declared name.
         let count = if !single {
@@ -1656,18 +1661,18 @@ fn flag_usage_masked(meta: &FlagMeta<'_>, show: &Shown) -> String {
         let only = names
             .first()
             .copied()
-            .or(meta.value_name)
-            .unwrap_or(flag.name);
+            .or(meta.value_name())
+            .unwrap_or(flag.name());
         for index in 0..count {
             append_flag_value(
                 &mut out,
                 names.get(index).copied().unwrap_or(only),
-                meta.value_optional,
-                flag.require_equals,
+                meta.value_optional(),
+                flag.require_equals(),
                 index == 0,
             );
         }
-        if flag.variadic && meta.extra.value_names.len() <= 1 && exact.is_none() {
+        if flag.variadic() && meta.value_names().len() <= 1 && exact.is_none() {
             out.put_char('…');
         }
     }
@@ -1699,8 +1704,8 @@ fn append_flag_value(
 /// Same rule as [`demanded`], for the same reason: usage-lib clears `required` on a flag that
 /// declares a default before rendering, so reading the flag alone printed `<--out>` for a flag
 /// the parser fills when it is left out.
-fn flag_demanded(meta: &FlagMeta<'_>) -> bool {
-    meta.required && meta.default.is_empty()
+fn flag_demanded(meta: FlagMetaRef<'_>) -> bool {
+    meta.required() && meta.default().is_empty()
 }
 
 /// Whether an argument must be given, which is not quite what `required` says.
@@ -1712,16 +1717,16 @@ fn flag_demanded(meta: &FlagMeta<'_>) -> bool {
 ///
 /// Applied here rather than by clearing the flag in the metadata, because the metadata is what
 /// the emitted spec is built from and `required` there means what the author wrote.
-fn demanded(meta: &ArgMeta<'_>) -> bool {
-    meta.required && meta.default.is_empty()
+fn demanded(meta: ArgMetaRef<'_>) -> bool {
+    meta.required() && meta.default().is_empty()
 }
 
 /// How a usage line writes an argument: `<TOOL>`, `[TOOL]`, `[TOOL]…`, `[-- COMMAND]…`.
 ///
 /// Shared with the diagnostics, which name the same argument in an error and must not spell it
 /// differently from the page above it.
-pub(crate) fn arg_usage(meta: &ArgMeta<'_>) -> String {
-    let arg = meta.arg;
+pub(crate) fn arg_usage(meta: ArgMetaRef<'_>) -> String {
+    let arg = meta.arg();
     let mut out = String::new();
     let (open, close) = if demanded(meta) {
         ('<', '>')
@@ -1732,14 +1737,14 @@ pub(crate) fn arg_usage(meta: &ArgMeta<'_>) -> String {
     // value without it does not reach this argument at all — and the brackets go *outside*
     // it, as usage-lib writes it: `[-- COMMAND]…`, one optional thing rather than a literal
     // `--` followed by an optional word.
-    let exact = exact_arity(meta.var_min, meta.var_max);
-    let single = meta.value_names.len() <= 1;
+    let exact = exact_arity(meta.var_min(), meta.var_max());
+    let single = meta.value_names().len() <= 1;
     let count = if !single {
-        meta.value_names.len()
+        meta.value_names().len()
     } else {
         exact.filter(|n| *n > 1).unwrap_or(1)
     };
-    let separator = arg.double_dash == DoubleDash::Required;
+    let separator = arg.double_dash() == DoubleDash::Required;
     if !single && separator {
         out.put_str("-- ");
     }
@@ -1748,13 +1753,16 @@ pub(crate) fn arg_usage(meta: &ArgMeta<'_>) -> String {
             out.put_char(' ');
         }
         let (name, prefix) = if single {
-            (arg.name, if separator && count == 1 { "-- " } else { "" })
+            (arg.name(), if separator && count == 1 { "-- " } else { "" })
         } else {
-            (meta.value_names.get(index).copied().unwrap_or_default(), "")
+            (
+                meta.value_names().get(index).copied().unwrap_or_default(),
+                "",
+            )
         };
         put_bracketed(&mut out, open, prefix, name, close);
     }
-    if arg.var && meta.value_names.len() <= 1 && exact.is_none() {
+    if arg.var() && meta.value_names().len() <= 1 && exact.is_none() {
         out.put_char('…');
     }
     out
@@ -1834,11 +1842,12 @@ fn page_sections(
         return Sections::default();
     };
     let (mut own, mut inherited) = own_and_global(chain, inherit_version_actions);
-    own.retain(|flag| !hidden_on(long, flag.hide_short_help, flag.hide_long_help));
+    own.retain(|flag| !hidden_on(long, flag.hide_short_help(), flag.hide_long_help()));
     if suppress_global {
         inherited.clear();
     } else {
-        inherited.retain(|(flag, _)| !hidden_on(long, flag.hide_short_help, flag.hide_long_help));
+        inherited
+            .retain(|(flag, _)| !hidden_on(long, flag.hide_short_help(), flag.hide_long_help()));
     }
     let mut sections = Sections::default();
     // The narrow page wraps too. Its descriptions used to run off the end of the terminal,
@@ -1850,9 +1859,9 @@ fn page_sections(
     // Text the command puts above everything else, and below it. The short form has only the
     // one pair; the long form prefers the long variants.
     let before = if long {
-        meta.extra.before_long_help.or(meta.extra.before_help)
+        meta.before_long_help().or(meta.before_help())
     } else {
-        meta.extra.before_help
+        meta.before_help()
     };
     if let Some(before) = before {
         write_wrapped_indented(out, before, width, 0);
@@ -1908,16 +1917,16 @@ fn page_sections(
     // computes, and separately, so a long flag does not push the arguments out. The short
     // page lines its columns up too: it did not, and nothing in `-h` lined up with anything.
     let positional_args = positional_args(meta);
-    let mut shown_args: Vec<&ArgMeta<'_>> = Vec::new();
+    let mut shown_args: Vec<ArgMetaRef<'_>> = Vec::new();
     for arg in positional_args {
-        if !arg.hide && !hidden_on(long, arg.hide_short_help, arg.hide_long_help) {
+        if !arg.hide() && !hidden_on(long, arg.hide_short_help(), arg.hide_long_help()) {
             shown_args.push(arg);
         }
     }
     order_args(&mut shown_args, positional_args);
     // Each row's usage once: it sizes the column, is the row's text, and is what colouring
     // looks for at the start of a row.
-    let mut args: Vec<(&ArgMeta<'_>, String)> = Vec::new();
+    let mut args: Vec<(ArgMetaRef<'_>, String)> = Vec::new();
     let mut arg_longest = None;
     for arg in shown_args {
         let usage = arg_usage(arg);
@@ -1925,7 +1934,7 @@ fn page_sections(
         args.push((arg, usage));
     }
     let mut flag_longest = None;
-    let mut own_rows: Vec<(&FlagMeta<'_>, String)> = Vec::new();
+    let mut own_rows: Vec<(FlagMetaRef<'_>, String)> = Vec::new();
     for flag in own {
         let usage = column_usage(flag);
         flag_longest = flag_longest.max(Some(char_count(&usage)));
@@ -1947,7 +1956,7 @@ fn page_sections(
     let layout = RowLayout {
         col: arg_col,
         width,
-        next_line: meta.extra.next_line_help,
+        next_line: meta.next_line_help(),
         long,
         aligned: true,
         style,
@@ -1962,9 +1971,9 @@ fn page_sections(
         "Arguments",
         width,
         &args,
-        |(a, _)| a.help_heading,
+        |(a, _)| a.help_heading(),
         prose_of,
-        |out, (a, usage)| write_row(out, &Row::arg(a, usage), layout),
+        |out, (a, usage)| write_row(out, &Row::arg(*a, usage), layout),
     );
 
     // One column over *both* lists, so the two sections read as one table with a rule through
@@ -1984,9 +1993,9 @@ fn page_sections(
         "Flags",
         width,
         &own,
-        |(f, _)| flag_help_heading(meta, f),
+        |(f, _)| flag_help_heading(meta, *f),
         prose_of,
-        |out, (f, usage)| write_row(out, &Row::flag(f, usage), layout),
+        |out, (f, usage)| write_row(out, &Row::flag(*f, usage), layout),
     );
     // After the command's own, and under a heading that says where they came from: `--config`
     // belongs to the program, not to this command, and a reader should be able to see that.
@@ -2005,7 +2014,7 @@ fn page_sections(
         &inherited,
         |_| None,
         |_| None,
-        |out, (f, usage)| write_row(out, &Row::flag(f, usage), layout),
+        |out, (f, usage)| write_row(out, &Row::flag(*f, usage), layout),
     );
     if flatten_help(meta) {
         flat_commands(
@@ -2019,11 +2028,11 @@ fn page_sections(
     }
 
     let out = &mut sections.after_help;
-    examples_section(out, meta.extra.examples, long, style);
+    examples_section(out, meta.examples(), long, style);
     let after = if long {
-        meta.extra.after_long_help.or(meta.extra.after_help)
+        meta.after_long_help().or(meta.after_help())
     } else {
-        meta.extra.after_help
+        meta.after_help()
     };
     if let Some(after) = after {
         out.put_char('\n');
@@ -2060,7 +2069,7 @@ struct Row<'a> {
     env: Option<&'a str>,
     env_fallback: &'a [&'a str],
     deprecated_env: &'a [&'a str],
-    default: &'a [&'a str],
+    default: StrList<'a>,
     admonitions: &'a [AdmonitionMeta<'a>],
     deprecated: Option<&'a str>,
     deprecated_warn_at: Option<&'a str>,
@@ -2068,70 +2077,69 @@ struct Row<'a> {
 }
 
 impl<'a> Row<'a> {
-    fn arg(meta: &'a ArgMeta<'a>, usage: &'a str) -> Self {
+    fn arg(meta: ArgMetaRef<'a>, usage: &'a str) -> Self {
         Row {
             usage,
-            help: meta.help,
-            long_help: meta.long_help,
-            choices: if meta.hide_possible_values {
+            help: meta.help(),
+            long_help: meta.long_help(),
+            choices: if meta.hide_possible_values() {
                 &[]
             } else {
-                meta.choices
+                meta.choices()
             },
-            env: if meta.hide_env { None } else { meta.env },
-            env_fallback: if meta.hide_env {
+            env: if meta.hide_env() { None } else { meta.env() },
+            env_fallback: if meta.hide_env() {
                 &[]
             } else {
-                meta.env_fallback
+                meta.env_fallback()
             },
-            deprecated_env: if meta.hide_env {
+            deprecated_env: if meta.hide_env() {
                 &[]
             } else {
-                meta.deprecated_env
+                meta.deprecated_env()
             },
-            default: if meta.hide_default_value {
-                &[]
+            default: if meta.hide_default_value() {
+                StrList::EMPTY
             } else {
-                meta.default
+                meta.default()
             },
-            admonitions: meta.admonitions,
+            admonitions: meta.admonitions(),
             deprecated: None,
             deprecated_warn_at: None,
             deprecated_remove_at: None,
         }
     }
 
-    fn flag(meta: &'a FlagMeta<'a>, usage: &'a str) -> Self {
-        let extra = meta.extra;
+    fn flag(meta: FlagMetaRef<'a>, usage: &'a str) -> Self {
         Row {
             usage,
-            help: meta.help,
-            long_help: meta.long_help,
-            choices: if meta.hide_possible_values {
+            help: meta.help(),
+            long_help: meta.long_help(),
+            choices: if meta.hide_possible_values() {
                 &[]
             } else {
-                meta.choices
+                meta.choices()
             },
-            env: if meta.hide_env { None } else { meta.env },
-            env_fallback: if meta.hide_env {
+            env: if meta.hide_env() { None } else { meta.env() },
+            env_fallback: if meta.hide_env() {
                 &[]
             } else {
-                extra.env_fallback
+                meta.env_fallback()
             },
-            deprecated_env: if meta.hide_env {
+            deprecated_env: if meta.hide_env() {
                 &[]
             } else {
-                extra.deprecated_env
+                meta.deprecated_env()
             },
-            default: if meta.hide_default_value {
-                &[]
+            default: if meta.hide_default_value() {
+                StrList::EMPTY
             } else {
-                meta.default
+                meta.default()
             },
-            admonitions: extra.admonitions,
-            deprecated: extra.deprecated,
-            deprecated_warn_at: extra.deprecated_warn_at,
-            deprecated_remove_at: extra.deprecated_remove_at,
+            admonitions: meta.admonitions(),
+            deprecated: meta.deprecated(),
+            deprecated_warn_at: meta.deprecated_warn_at(),
+            deprecated_remove_at: meta.deprecated_remove_at(),
         }
     }
 
@@ -2251,7 +2259,7 @@ fn default_visible_child<'a>(
                 .copied()
                 .find(|sub| sub.cmd.aliases.contains(&name))
         })
-        .filter(|sub| !sub.hide)
+        .filter(|sub| !sub.hide())
 }
 
 fn root_default_command_name<'a>(
@@ -2329,7 +2337,7 @@ fn commands_section(
 ) {
     let mut visible: Vec<&&CommandMeta<'_>> = Vec::new();
     for sub in meta.subcommands {
-        if !sub.hide {
+        if !sub.hide() {
             visible.push(sub);
         }
     }
@@ -2356,16 +2364,15 @@ fn commands_section(
         lines.push((usage_line(&sub_path, sub), sub));
     }
     sort_rows(&mut lines, &mut |a, b| {
-        a.1.extra
-            .display_order
+        a.1.display_order()
             .unwrap_or(999)
-            .cmp(&b.1.extra.display_order.unwrap_or(999))
+            .cmp(&b.1.display_order().unwrap_or(999))
             .then_with(|| a.0.cmp(&b.0))
     });
 
     // One column for the page, not for the section: a CLI that groups its commands reads as one
     // table with rules through it, which is what the flag list already does.
-    let show_help = !meta.cmd.disable_help_subcommand;
+    let show_help = !meta.cmd.disable_help_subcommand();
     let mut longest = if show_help {
         char_count(HELP_SUBCOMMAND)
     } else {
@@ -2380,7 +2387,7 @@ fn commands_section(
         usage_column_width(longest, width)
     };
 
-    let default_title = meta.extra.subcommand_help_heading.unwrap_or("Commands");
+    let default_title = meta.subcommand_help_heading().unwrap_or("Commands");
     let mut headings = vec![None];
     for (_, sub) in &lines {
         let heading = command_help_section(sub, default_title);
@@ -2395,7 +2402,7 @@ fn commands_section(
         lines
             .iter()
             .filter(|(_, sub)| command_help_section(sub, default_title) == *heading)
-            .map(|(_, sub)| sub.extra.display_order.unwrap_or(999))
+            .map(|(_, sub)| sub.display_order().unwrap_or(999))
             .min()
             .unwrap_or(999)
     });
@@ -2418,7 +2425,7 @@ fn commands_section(
                 command_row(sub, default_name == Some(sub.cmd.name)).as_deref(),
                 col,
                 width,
-                meta.extra.next_line_help,
+                meta.next_line_help(),
             );
         }
         if heading.is_none() && show_help {
@@ -2429,7 +2436,7 @@ fn commands_section(
                 Some(HELP_SUBCOMMAND_SUMMARY),
                 col,
                 width,
-                meta.extra.next_line_help,
+                meta.next_line_help(),
             );
         }
     }
@@ -2451,12 +2458,12 @@ fn command_row<'a>(sub: &'a CommandMeta<'a>, is_default: bool) -> Option<Cow<'a,
         .aliases
         .iter()
         .copied()
-        .filter(|a| !sub.extra.hidden_aliases.contains(a))
+        .filter(|a| !sub.hidden_aliases().contains(a))
         .peekable();
     let label = deprecation_label(
-        sub.extra.deprecated,
-        sub.extra.deprecated_warn_at,
-        sub.extra.deprecated_remove_at,
+        sub.deprecated(),
+        sub.deprecated_warn_at(),
+        sub.deprecated_remove_at(),
     );
     // A summary and nothing else is what almost every row is, and borrowing it there keeps the
     // whole list off the allocator — which `usage --help` notices, since it renders one.
@@ -2508,7 +2515,7 @@ fn flat_commands(
     long: bool,
     style: Style,
 ) {
-    let mut visible: Vec<_> = meta.subcommands.iter().filter(|sub| !sub.hide).collect();
+    let mut visible: Vec<_> = meta.subcommands.iter().filter(|sub| !sub.hide()).collect();
     order_commands(&mut visible);
     for sub in visible {
         let mut sub_path = path.to_vec();
@@ -2526,36 +2533,36 @@ fn flat_commands(
 
         let positional_args = positional_args(sub);
         let mut args: Vec<_> = positional_args
-            .iter()
-            .filter(|arg| !arg.hide && !hidden_on(long, arg.hide_short_help, arg.hide_long_help))
-            .collect();
-        order_args(&mut args, positional_args);
-        let mut flags: Vec<&FlagMeta<'_>> = sub
-            .flags
-            .iter()
-            .filter(|flag| {
-                !flag.flag.global
-                    && !flag.hide
-                    && !hidden_on(long, flag.hide_short_help, flag.hide_long_help)
+            .filter(|arg| {
+                !arg.hide() && !hidden_on(long, arg.hide_short_help(), arg.hide_long_help())
             })
             .collect();
-        order_flags(&mut flags, sub.flags);
+        order_args(&mut args, positional_args);
+        let mut flags: Vec<FlagMetaRef<'_>> = sub
+            .flags()
+            .filter(|flag| {
+                !flag.flag().global()
+                    && !flag.hide()
+                    && !hidden_on(long, flag.hide_short_help(), flag.hide_long_help())
+            })
+            .collect();
+        order_flags(&mut flags, sub.flags());
         let arg_col = args
             .iter()
-            .map(|arg| char_count(&arg_usage(arg)))
+            .map(|&arg| char_count(&arg_usage(arg)))
             .max()
             .map(|longest| usage_column_width(longest, width))
             .unwrap_or(0);
         let flag_col = flags
             .iter()
-            .map(|flag| char_count(&column_usage(flag)))
+            .map(|&flag| char_count(&column_usage(flag)))
             .max()
             .map(|longest| usage_column_width(longest, width))
             .unwrap_or(0);
         let layout = RowLayout {
             col: arg_col,
             width,
-            next_line: meta.extra.next_line_help,
+            next_line: meta.next_line_help(),
             long,
             aligned: false,
             style,
@@ -2579,21 +2586,20 @@ fn flat_commands(
 
 /// The section a flag appears under: its own heading, else the flatten site's
 /// `next_help_heading` when this flag arrived through that group.
-fn flag_help_heading<'a>(meta: &'a CommandMeta<'a>, flag: &'a FlagMeta<'a>) -> Option<&'a str> {
-    flag.help_heading
+fn flag_help_heading<'a>(meta: &'a CommandMeta<'a>, flag: FlagMetaRef<'a>) -> Option<&'a str> {
+    flag.help_heading()
         .or_else(|| flatten_site_heading(meta.flatten_groups, flag))
 }
 
 fn flatten_site_heading<'a>(
     groups: &'a [crate::spec::FlattenGroup<'a>],
-    flag: &FlagMeta<'_>,
+    flag: FlagMetaRef<'_>,
 ) -> Option<&'a str> {
     for group in groups {
         if group
             .meta
-            .flags
-            .iter()
-            .any(|candidate| core::ptr::eq(candidate.flag, flag.flag))
+            .flags()
+            .any(|candidate| candidate.flag().ptr_eq(flag.flag()))
         {
             return group
                 .help_heading
@@ -2610,8 +2616,7 @@ fn flatten_site_heading<'a>(
 /// flattened type that declared the text where it declared the group.
 fn heading_help<'a>(meta: &'a CommandMeta<'a>, title: &str) -> Option<&'a str> {
     if let Some(found) = meta
-        .extra
-        .headings
+        .headings()
         .iter()
         .find(|heading| heading.title == title)
         .map(|heading| heading.help)
@@ -2717,74 +2722,84 @@ fn grouped_sections<'m>(
     }
 }
 
-// Rows refer into their declaration slice. Compute the index without repeatedly scanning
-// that slice from inside the sort comparator. Check identity to preserve the fallback for
-// a row outside the slice; no pointer is dereferenced or offset outside its allocation.
-fn declaration_position<T>(item: &T, declared: &[T]) -> usize {
-    let offset = core::ptr::from_ref(item)
-        .addr()
-        .wrapping_sub(declared.as_ptr().addr());
-    let Some(index) = offset.checked_div(core::mem::size_of::<T>()) else {
-        return declared
-            .iter()
-            .position(|candidate| core::ptr::eq(candidate, item))
-            .unwrap_or(usize::MAX);
-    };
-    declared
-        .get(index)
-        .filter(|candidate| core::ptr::eq(*candidate, item))
-        .map_or(usize::MAX, |_| index)
+fn order_args<'a>(items: &mut Vec<ArgMetaRef<'a>>, declared: ArgMetaIter<'a>) {
+    let mut positions: Vec<(crate::spec::MetaIdentity, usize)> = declared
+        .enumerate()
+        .map(|(i, item)| (item.identity_key(), i))
+        .collect();
+    positions.sort_unstable_by_key(|&(k, i)| (k, i));
+    positions.dedup_by_key(|(k, _)| *k);
+    let mut keyed: Vec<((usize, usize), ArgMetaRef<'a>)> = items
+        .drain(..)
+        .map(|item| {
+            let position = positions
+                .binary_search_by_key(&item.identity_key(), |&(k, _)| k)
+                .map_or(usize::MAX, |idx| positions[idx].1);
+            (
+                (
+                    item.display_order()
+                        .map_or(position, |order| order as usize),
+                    position,
+                ),
+                item,
+            )
+        })
+        .collect();
+    sort_rows(&mut keyed, &mut |a, b| a.0.cmp(&b.0));
+    items.extend(keyed.into_iter().map(|(_, item)| item));
 }
 
-fn order_args<'a>(items: &mut Vec<&'a ArgMeta<'a>>, declared: &'a [ArgMeta<'a>]) {
-    fn compare(a: &ArgMeta<'_>, b: &ArgMeta<'_>, declared: &[ArgMeta<'_>]) -> core::cmp::Ordering {
-        let key = |item: &ArgMeta<'_>| {
-            let position = declaration_position(item, declared);
+fn order_flags<'a>(items: &mut Vec<FlagMetaRef<'a>>, declared: FlagMetaIter<'a>) {
+    let mut positions: Vec<(crate::spec::MetaIdentity, usize)> = declared
+        .enumerate()
+        .map(|(i, item)| (item.identity_key(), i))
+        .collect();
+    positions.sort_unstable_by_key(|&(k, i)| (k, i));
+    positions.dedup_by_key(|(k, _)| *k);
+    let mut keyed: Vec<((usize, usize), FlagMetaRef<'a>)> = items
+        .drain(..)
+        .map(|item| {
+            let position = positions
+                .binary_search_by_key(&item.identity_key(), |&(k, _)| k)
+                .map_or(usize::MAX, |idx| positions[idx].1);
             (
-                item.display_order.map_or(position, |order| order as usize),
-                position,
+                (
+                    item.display_order()
+                        .map_or(position, |order| order as usize),
+                    position,
+                ),
+                item,
             )
-        };
-        key(a).cmp(&key(b))
-    }
-    sort_rows(items, &mut |a, b| compare(a, b, declared));
-}
-
-fn order_flags<'a>(items: &mut Vec<&'a FlagMeta<'a>>, declared: &'a [FlagMeta<'a>]) {
-    fn compare(
-        a: &FlagMeta<'_>,
-        b: &FlagMeta<'_>,
-        declared: &[FlagMeta<'_>],
-    ) -> core::cmp::Ordering {
-        let key = |item: &FlagMeta<'_>| {
-            let position = declaration_position(item, declared);
-            (
-                item.extra
-                    .display_order
-                    .map_or(position, |order| order as usize),
-                position,
-            )
-        };
-        key(a).cmp(&key(b))
-    }
-    sort_rows(items, &mut |a, b| compare(a, b, declared));
+        })
+        .collect();
+    sort_rows(&mut keyed, &mut |a, b| a.0.cmp(&b.0));
+    items.extend(keyed.into_iter().map(|(_, item)| item));
 }
 
 fn order_commands(items: &mut Vec<&&CommandMeta<'_>>) {
     fn compare(a: &CommandMeta<'_>, b: &CommandMeta<'_>) -> core::cmp::Ordering {
-        a.extra
-            .display_order
+        a.display_order()
             .unwrap_or(999)
-            .cmp(&b.extra.display_order.unwrap_or(999))
+            .cmp(&b.display_order().unwrap_or(999))
             .then_with(|| a.cmd.name.cmp(b.cmd.name))
     }
     sort_rows(items, &mut |a, b| compare(a, b));
 }
 
 fn command_help_section<'a>(sub: &'a CommandMeta<'a>, default_title: &str) -> Option<&'a str> {
-    sub.extra
-        .help_heading
+    sub.help_heading()
         .filter(|heading| *heading != default_title)
+}
+
+fn joined_list(list: StrList<'_>, sep: &str) -> String {
+    let mut out = String::new();
+    for (i, item) in list.enumerate() {
+        if i > 0 {
+            out.put_str(sep);
+        }
+        out.put_str(item);
+    }
+    out
 }
 
 /// The bracketed notes after an entry's help, composed before the narrow layout wraps them.
@@ -2792,7 +2807,7 @@ fn inline_annotations(
     choices: &[&str],
     env: Option<&str>,
     environment: Option<&str>,
-    default: &[&str],
+    default: StrList<'_>,
     suffix: Option<&str>,
 ) -> Option<String> {
     let mut out = String::new();
@@ -2812,7 +2827,7 @@ fn inline_annotations(
         push(environment);
     }
     if !default.is_empty() {
-        push(&cat(&["(default: ", &joined(default, ", "), ")"]));
+        push(&cat(&["(default: ", &joined_list(default, ", "), ")"]));
     }
     if let Some(suffix) = suffix {
         push(suffix);
@@ -2846,26 +2861,24 @@ fn with_annotations<'a>(
 /// Shared with the diagnostics for the same reason as [`arg_usage`], and gated with them: under
 /// `spec` alone nothing calls it, and a `dead_code` warning is an error in this workspace.
 #[cfg(feature = "diagnostics")]
-pub(crate) fn flag_spelling(meta: &FlagMeta<'_>) -> String {
-    meta.flag
-        .longs
-        .iter()
-        .find(|long| !meta.extra.hidden_longs.contains(long))
-        .map(|long| long_form(long))
+pub(crate) fn flag_spelling(meta: FlagMetaRef<'_>) -> String {
+    let flag = meta.flag();
+    flag.longs()
+        .find(|long| !meta.hidden_longs().contains(long))
+        .map(long_form)
         .or_else(|| {
-            meta.flag
-                .shorts
+            flag.shorts()
                 .iter()
-                .find(|short| !meta.extra.hidden_shorts.contains(short))
+                .find(|short| !meta.hidden_shorts().contains(short))
                 .map(|short| short_form(*short))
         })
-        .or_else(|| meta.flag.negate.map(long_form))
-        .unwrap_or_else(|| meta.flag.name.to_string())
+        .or_else(|| flag.negate().map(long_form))
+        .unwrap_or_else(|| flag.name().to_string())
 }
 
-fn display_usage_masked(meta: &FlagMeta<'_>, show: &Shown) -> String {
+fn display_usage_masked(meta: FlagMetaRef<'_>, show: &Shown) -> String {
     let usage = flag_usage_masked(meta, show);
-    match meta.flag.negate.filter(|_| show.negate) {
+    match meta.flag().negate().filter(|_| show.negate) {
         // A flag whose only spelling is its negation has nothing before it: the name prefix
         // would repeat the spelling, so `flag_usage_masked` writes nothing and the negation
         // is the whole entry. Joining with a space put one at the front of the column.
@@ -2899,11 +2912,11 @@ const SHORT_COL: usize = 4;
 /// to line up *with*: a flag with no long one writes `-j <JOBS>` and does not pad, which is
 /// what clap does. And a flag with neither — usage can name one the forms do not imply,
 /// `verbose: -v`, which clap has no equivalent for — takes the same path as short-only.
-fn column_usage(meta: &FlagMeta<'_>) -> String {
+fn column_usage(meta: FlagMetaRef<'_>) -> String {
     column_usage_masked(meta, &Shown::all(meta))
 }
 
-fn column_usage_masked(meta: &FlagMeta<'_>, show: &Shown) -> String {
+fn column_usage_masked(meta: FlagMetaRef<'_>, show: &Shown) -> String {
     let rest = display_usage_masked(meta, show);
     let Some(long) = show.long else {
         return rest;
@@ -2969,7 +2982,7 @@ fn examples_section(out: &mut String, examples: &[Example<'_>], long: bool, styl
 /// log. `COLUMNS` alone used to be the whole rule, which meant almost every CLI wrapped at
 /// 80 on a terminal twice that wide, because no shell exports it.
 fn terminal_width(meta: &CommandMeta<'_>) -> usize {
-    if let Some(width) = meta.extra.term_width {
+    if let Some(width) = meta.term_width() {
         return if width == 0 {
             usize::MAX
         } else {
@@ -2982,7 +2995,7 @@ fn terminal_width(meta: &CommandMeta<'_>) -> usize {
         .filter(|columns| *columns > 0)
         .or_else(probed_width)
         .unwrap_or(80);
-    match meta.extra.max_term_width {
+    match meta.max_term_width() {
         Some(0) | None => detected,
         Some(max) => detected.min(usize::from(max)),
     }
@@ -3397,7 +3410,7 @@ fn long_annotations(out: &mut String, row: &Row<'_>, layout: AnnotationLayout) {
         note("[deprecated env: ", env, "]");
     }
     if !default.is_empty() {
-        note("(default: ", &joined(default, ", "), ")");
+        note("(default: ", &joined_list(default, ", "), ")");
     }
 }
 
@@ -3463,9 +3476,9 @@ fn deprecation_label(
 #[inline(never)]
 fn command_deprecation(out: &mut String, meta: &CommandMeta<'_>, indent: usize, width: usize) {
     if let Some(label) = deprecation_label(
-        meta.extra.deprecated,
-        meta.extra.deprecated_warn_at,
-        meta.extra.deprecated_remove_at,
+        meta.deprecated(),
+        meta.deprecated_warn_at(),
+        meta.deprecated_remove_at(),
     ) {
         write_wrapped_indented(out, &label, width, indent);
     }
@@ -3538,90 +3551,104 @@ pub fn find<'a>(
 /// yields to a declaration (`in_scope` looks a command's own flags up first), so a page that
 /// claimed otherwise would be describing a flag that never binds.
 mod supplied {
-    use crate::spec::FlagMeta;
-    use crate::{ArgAction, Flag};
+    use crate::spec::{FlagMetaDef, FlagMetaRef, FlagMetaTable};
+    use crate::{ArgAction, FlagDef, FlagTable};
 
-    macro_rules! entry {
-        ($name:ident, $flag:ident, $key:expr, $label:expr, $longs:expr, $shorts:expr, $help:expr, $action:expr) => {
-            static $flag: Flag<'static> = Flag {
-                key: $key,
-                name: $label,
-                longs: $longs,
-                shorts: $shorts,
-                action: $action,
-                ..Flag::BOOL
-            };
-            pub static $name: FlagMeta<'static> = FlagMeta {
-                flag: &$flag,
-                help: Some($help),
+    static FLAGS: FlagTable<'static> = crate::flag_table![
+        FlagDef {
+            key: crate::HELP_LONG_KEY,
+            name: "help",
+            longs: &["help"],
+            shorts: b"h",
+            action: ArgAction::Help,
+            ..FlagDef::BOOL
+        },
+        FlagDef {
+            key: crate::HELP_LONG_KEY,
+            name: "help",
+            longs: &["help"],
+            shorts: b"",
+            action: ArgAction::Help,
+            ..FlagDef::BOOL
+        },
+        // Named `h`, not `help`: the declared name is judged against the forms the entry shows,
+        // and a short-only entry called `help` reads as a renamed flag — it printed `help: -h`.
+        FlagDef {
+            key: crate::HELP_SHORT_KEY,
+            name: "h",
+            longs: &[],
+            shorts: b"h",
+            action: ArgAction::Help,
+            ..FlagDef::BOOL
+        },
+        FlagDef {
+            key: crate::VERSION_LONG_KEY,
+            name: "version",
+            longs: &["version"],
+            shorts: b"V",
+            action: ArgAction::Version,
+            ..FlagDef::BOOL
+        },
+        FlagDef {
+            key: crate::VERSION_LONG_KEY,
+            name: "version",
+            longs: &["version"],
+            shorts: b"",
+            action: ArgAction::Version,
+            ..FlagDef::BOOL
+        },
+        FlagDef {
+            key: crate::VERSION_SHORT_KEY,
+            name: "V",
+            longs: &[],
+            shorts: b"V",
+            action: ArgAction::Version,
+            ..FlagDef::BOOL
+        },
+    ];
+
+    static METAS: FlagMetaTable<'static> = crate::flag_meta_table!(
+        &FLAGS,
+        [
+            FlagMetaDef {
+                help: Some("Print help"),
                 builtin: true,
-                ..FlagMeta::EMPTY
-            };
-        };
-    }
+                ..FlagMetaDef::EMPTY
+            },
+            FlagMetaDef {
+                help: Some("Print help"),
+                builtin: true,
+                ..FlagMetaDef::EMPTY
+            },
+            FlagMetaDef {
+                help: Some("Print help"),
+                builtin: true,
+                ..FlagMetaDef::EMPTY
+            },
+            FlagMetaDef {
+                help: Some("Print version"),
+                builtin: true,
+                ..FlagMetaDef::EMPTY
+            },
+            FlagMetaDef {
+                help: Some("Print version"),
+                builtin: true,
+                ..FlagMetaDef::EMPTY
+            },
+            FlagMetaDef {
+                help: Some("Print version"),
+                builtin: true,
+                ..FlagMetaDef::EMPTY
+            },
+        ]
+    );
 
-    entry!(
-        HELP_BOTH,
-        HB,
-        crate::HELP_LONG_KEY,
-        "help",
-        &["help"],
-        b"h",
-        "Print help",
-        ArgAction::Help
-    );
-    entry!(
-        HELP_LONG_ONLY,
-        HL,
-        crate::HELP_LONG_KEY,
-        "help",
-        &["help"],
-        b"",
-        "Print help",
-        ArgAction::Help
-    );
-    // Named `h`, not `help`: the declared name is judged against the forms the entry shows,
-    // and a short-only entry called `help` reads as a renamed flag — it printed `help: -h`.
-    entry!(
-        HELP_SHORT_ONLY,
-        HS,
-        crate::HELP_SHORT_KEY,
-        "h",
-        &[],
-        b"h",
-        "Print help",
-        ArgAction::Help
-    );
-    entry!(
-        VERSION_BOTH,
-        VB,
-        crate::VERSION_LONG_KEY,
-        "version",
-        &["version"],
-        b"V",
-        "Print version",
-        ArgAction::Version
-    );
-    entry!(
-        VERSION_LONG_ONLY,
-        VL,
-        crate::VERSION_LONG_KEY,
-        "version",
-        &["version"],
-        b"",
-        "Print version",
-        ArgAction::Version
-    );
-    entry!(
-        VERSION_SHORT_ONLY,
-        VS,
-        crate::VERSION_SHORT_KEY,
-        "V",
-        &[],
-        b"V",
-        "Print version",
-        ArgAction::Version
-    );
+    pub const HELP_BOTH: FlagMetaRef<'static> = FlagMetaRef::new(&METAS, 0);
+    pub const HELP_LONG_ONLY: FlagMetaRef<'static> = FlagMetaRef::new(&METAS, 1);
+    pub const HELP_SHORT_ONLY: FlagMetaRef<'static> = FlagMetaRef::new(&METAS, 2);
+    pub const VERSION_BOTH: FlagMetaRef<'static> = FlagMetaRef::new(&METAS, 3);
+    pub const VERSION_LONG_ONLY: FlagMetaRef<'static> = FlagMetaRef::new(&METAS, 4);
+    pub const VERSION_SHORT_ONLY: FlagMetaRef<'static> = FlagMetaRef::new(&METAS, 5);
 }
 
 /// The supplied entries a page should list, given what the command already claims.
@@ -3629,10 +3656,7 @@ mod supplied {
 /// `--version` only where the parser actually accepts it: on a command whose table says so,
 /// which the derive sets on the root when a version is declared. A page offering one that the
 /// parser would refuse is worse than a page that stays quiet.
-pub(crate) fn supplied_entries(
-    cmd: &Command<'_>,
-    taken: &[Form<'_>],
-) -> Vec<&'static FlagMeta<'static>> {
+pub(crate) fn supplied_entries(cmd: &Command<'_>, taken: &[Form<'_>]) -> Vec<FlagMetaRef<'static>> {
     // Against the same set every other decision on this page uses, so a spelling claimed by a
     // hidden declaration or by a negation is claimed here too. Offering a `--help` that
     // something else binds is exactly the lie the model exists to prevent.
@@ -3647,23 +3671,23 @@ pub(crate) fn supplied_entries(
     };
 
     let mut out = Vec::new();
-    if !cmd.disable_help_flag {
+    if !cmd.disable_help_flag() {
         out.extend(pick(
             "help",
             b'h',
-            &supplied::HELP_BOTH,
-            &supplied::HELP_LONG_ONLY,
-            &supplied::HELP_SHORT_ONLY,
+            supplied::HELP_BOTH,
+            supplied::HELP_LONG_ONLY,
+            supplied::HELP_SHORT_ONLY,
         ));
     }
     // Only where the parser accepts one, which is the root of a CLI that declared a version.
-    if cmd.version && !cmd.disable_version_flag {
+    if cmd.version() && !cmd.disable_version_flag() {
         out.extend(pick(
             "version",
             b'V',
-            &supplied::VERSION_BOTH,
-            &supplied::VERSION_LONG_ONLY,
-            &supplied::VERSION_SHORT_ONLY,
+            supplied::VERSION_BOTH,
+            supplied::VERSION_LONG_ONLY,
+            supplied::VERSION_SHORT_ONLY,
         ));
     }
     out
@@ -3680,35 +3704,19 @@ pub(crate) fn supplied_entries(
 fn own_and_global<'a>(
     chain: &[&'a CommandMeta<'a>],
     inherit_version_actions: bool,
-) -> (Vec<&'a FlagMeta<'a>>, Vec<(&'a FlagMeta<'a>, String)>) {
+) -> (Vec<FlagMetaRef<'a>>, Vec<(FlagMetaRef<'a>, String)>) {
     let Some((here, ancestors)) = chain.split_last() else {
         return (Vec::new(), Vec::new());
     };
-    let own: Vec<&FlagMeta<'_>> = here.flags.iter().filter(|f| !f.hide).collect();
+    let own: Vec<FlagMetaRef<'_>> = here.flags().filter(|f| !f.hide()).collect();
 
-    // Which spellings are already spoken for at this command, and by whom.
-    //
-    // The parser's rule, exactly: `in_scope` chains a command's own flags before its
-    // ancestors' — nearest first — and takes the first match. So a page offers a spelling only
-    // where the flag it is describing is the one that would bind it.
-    //
-    // Three things this counts that an earlier version did not. **Hidden flags**, which `hide`
-    // keeps off the page while the parser still binds them — on the command *and* on an
-    // ancestor, or a farther global gets advertised while a nearer hidden one answers.
-    // **Negations**, which are spellings like any other and can be claimed. And **every** long
-    // and short a flag answers to rather than only its first: a descendant taking `--jobs`
-    // leaves an inherited `--workers` working, and it should still be findable.
-    // Two sets, because the parser has two passes. `long_flag` asks `find_long` over the whole
-    // scope before it asks `find_negation`, so *any* long beats *any* negation — a nearer
-    // command's `--cache` negation does not take the spelling from a farther command's `--cache`
-    // long, and reading them as one set said it did.
-    fn negation<'f>(f: &'f FlagMeta<'f>) -> Option<Form<'f>> {
-        f.flag.negate.map(Form::Long)
+    fn negation<'f>(f: FlagMetaRef<'f>) -> Option<Form<'f>> {
+        f.flag().negate().map(Form::Long)
     }
 
     let mut taken: Vec<Form<'_>> = Vec::new();
     let mut taken_negations: Vec<Form<'_>> = Vec::new();
-    for f in here.flags {
+    for f in here.flags() {
         push_forms(&mut taken, f);
         if let Some(form) = negation(f) {
             taken_negations.push(form);
@@ -3721,19 +3729,19 @@ fn own_and_global<'a>(
     } else {
         // Every long and short anything in scope answers to, near or far: one of these always
         // beats a negation, so a negation survives only where none of them is the same word.
-        let visits = |f: &FlagMeta<'_>| {
-            f.flag.global || (inherit_version_actions && crate::is_version_flag(f.flag))
+        let visits = |f: FlagMetaRef<'_>| {
+            f.flag().global() || (inherit_version_actions && crate::is_version_flag(f.flag()))
         };
         let mut every_form: Vec<Form<'_>> = taken.clone();
         for meta in ancestors {
-            for f in meta.flags.iter().filter(|f| visits(f)) {
+            for f in meta.flags().filter(|&f| visits(f)) {
                 push_forms(&mut every_form, f);
             }
         }
 
-        let mut keep: Vec<(*const FlagMeta<'_>, Shown<'_>)> = Vec::new();
-        for meta in ancestors.iter().rev() {
-            for f in meta.flags.iter().filter(|f| visits(f)) {
+        let mut keep: Vec<(usize, crate::spec::MetaIdentity, Shown<'_>)> = Vec::new();
+        for (anc_idx, meta) in ancestors.iter().enumerate().rev() {
+            for f in meta.flags().filter(|&f| visits(f)) {
                 let show = Shown::surviving(f, &taken, &taken_negations, &every_form);
                 // Reserved whether or not it is shown: a hidden one still binds, and so does one
                 // whose every spelling something nearer already took.
@@ -3741,35 +3749,31 @@ fn own_and_global<'a>(
                 if let Some(form) = negation(f) {
                     taken_negations.push(form);
                 }
-                if f.hide || show.nothing() {
+                if f.hide() || show.nothing() {
                     continue;
                 }
-                keep.push((f as *const _, show));
+                keep.push((anc_idx, f.identity_key(), show));
             }
         }
-        let mut inherited: Vec<(&FlagMeta<'_>, String)> = Vec::new();
-        let mut inherited_positions: Vec<*const FlagMeta<'_>> = Vec::new();
-        for f in ancestors.iter().flat_map(|meta| meta.flags.iter()) {
-            if let Some((_, show)) = keep.iter().find(|(p, _)| core::ptr::eq(*p, f as *const _)) {
-                inherited.push((f, column_usage_masked(f, show)));
-                inherited_positions.push(f as *const _);
+        let mut keyed: Vec<((usize, usize), (FlagMetaRef<'_>, String))> = Vec::new();
+        for (anc_idx, meta) in ancestors.iter().enumerate() {
+            for f in meta.flags() {
+                if let Some((_, _, show)) = keep
+                    .iter()
+                    .find(|(a, id, _)| *a == anc_idx && *id == f.identity_key())
+                {
+                    let position = keyed.len();
+                    let sort_key = (
+                        f.display_order().map_or(position, |order| order as usize),
+                        position,
+                    );
+                    keyed.push((sort_key, (f, column_usage_masked(f, show))));
+                }
             }
         }
-        let key = |flag: &FlagMeta<'_>| {
-            let position = inherited_positions
-                .iter()
-                .position(|candidate| core::ptr::eq(*candidate, flag))
-                .unwrap_or(usize::MAX);
-            (
-                flag.extra
-                    .display_order
-                    .map_or(position, |order| order as usize),
-                position,
-            )
-        };
-        sort_rows(&mut inherited, &mut |a, b| key(a.0).cmp(&key(b.0)));
+        sort_rows(&mut keyed, &mut |a, b| a.0.cmp(&b.0));
 
-        inherited
+        keyed.into_iter().map(|(_, row)| row).collect()
     };
 
     // Last in the command's own section, which is where clap has them: they carry no
@@ -3780,7 +3784,7 @@ fn own_and_global<'a>(
     // negations, and a `--help` the page offers while something else binds it is exactly the
     // lie this whole model exists to prevent.
     let mut own = own;
-    order_flags(&mut own, here.flags);
+    order_flags(&mut own, here.flags());
     // Forms *and* negations: `long_flag` asks `find_negation` before it offers `--version`,
     // so a declared negation beats a supplied flag even though it loses to a long.
     let claimed: Vec<Form<'_>> = taken.iter().chain(&taken_negations).copied().collect();
@@ -3790,7 +3794,7 @@ fn own_and_global<'a>(
                 .into_iter()
                 .filter(|flag| {
                     matches!(
-                        flag.flag.key,
+                        flag.flag().key(),
                         crate::VERSION_LONG_KEY | crate::VERSION_SHORT_KEY
                     )
                 })
@@ -4165,17 +4169,26 @@ pub fn render_view_at_styled(
     let depth = view.root.split_ascii_whitespace().count();
     let promoted = *canonical_chain.get(depth)?;
 
-    let (root_flags, root_groups) = view_root_fields(spec, promoted, view);
+    let (carried, root_groups) = view_root_fields(spec, promoted, view);
+    let carried_flag_table = carried.flag_table();
+    let carried_meta_table = carried.meta_table(&carried_flag_table);
+    let mut root_meta_tables: Vec<&FlagMetaTable<'_>> =
+        Vec::with_capacity(1 + promoted.flag_meta_tables.len());
+    if !carried.is_empty() {
+        root_meta_tables.push(&carried_meta_table);
+    }
+    root_meta_tables.extend_from_slice(promoted.flag_meta_tables);
+    let version_bits = spec.root.cmd.bits & (crate::CMD_VERSION | crate::CMD_DISABLE_VERSION_FLAG);
     let root_command = Command {
         // Version actions belong to the executable, not to the promoted command. The parser
         // retains that host policy before projection, so help must synthesize the same flag.
-        version: spec.root.cmd.version,
-        disable_version_flag: spec.root.cmd.disable_version_flag,
+        bits: (promoted.cmd.bits & !(crate::CMD_VERSION | crate::CMD_DISABLE_VERSION_FLAG))
+            | version_bits,
         ..*promoted.cmd
     };
     let root = CommandMeta {
         cmd: &root_command,
-        flags: &root_flags,
+        flag_meta_tables: &root_meta_tables,
         groups: &root_groups,
         ..*promoted
     };
@@ -4237,15 +4250,24 @@ pub fn render_all_view_at_styled(
     let (canonical_path, canonical_chain) = route_context(spec, route)?;
     let depth = view.root.split_ascii_whitespace().count();
     let promoted = *canonical_chain.get(depth)?;
-    let (root_flags, root_groups) = view_root_fields(spec, promoted, view);
+    let (carried, root_groups) = view_root_fields(spec, promoted, view);
+    let carried_flag_table = carried.flag_table();
+    let carried_meta_table = carried.meta_table(&carried_flag_table);
+    let mut root_meta_tables: Vec<&FlagMetaTable<'_>> =
+        Vec::with_capacity(1 + promoted.flag_meta_tables.len());
+    if !carried.is_empty() {
+        root_meta_tables.push(&carried_meta_table);
+    }
+    root_meta_tables.extend_from_slice(promoted.flag_meta_tables);
+    let version_bits = spec.root.cmd.bits & (crate::CMD_VERSION | crate::CMD_DISABLE_VERSION_FLAG);
     let root_command = Command {
-        version: spec.root.cmd.version,
-        disable_version_flag: spec.root.cmd.disable_version_flag,
+        bits: (promoted.cmd.bits & !(crate::CMD_VERSION | crate::CMD_DISABLE_VERSION_FLAG))
+            | version_bits,
         ..*promoted.cmd
     };
     let root = CommandMeta {
         cmd: &root_command,
-        flags: &root_flags,
+        flag_meta_tables: &root_meta_tables,
         groups: &root_groups,
         ..*promoted
     };
@@ -4412,52 +4434,114 @@ pub fn page_view_with_features<const FEATURES: u32>(
     }
 }
 
-pub(crate) fn view_root_flags<'a>(
-    spec: &'a Spec<'a>,
-    promoted: &CommandMeta<'a>,
-    view: &ViewMeta<'a>,
-) -> Vec<FlagMeta<'a>> {
-    let selected = |flag: &&FlagMeta<'a>| {
-        let carried = crate::is_version_flag(flag.flag)
-            || (flag.flag.global
-                && (view.all_globals
-                    || view.globals.iter().any(|selector| {
-                        selector
-                            .strip_prefix("--")
-                            .is_some_and(|long| flag.flag.longs.contains(&long))
-                            || selector
-                                .strip_prefix('-')
-                                .filter(|short| short.len() == 1)
-                                .and_then(|short| short.as_bytes().first().copied())
-                                .is_some_and(|short| flag.flag.shorts.contains(&short))
-                    })));
-        carried
-            && !promoted
-                .flags
-                .iter()
-                .any(|local| crate::spec::flag_forms_overlap(flag.flag, local.flag))
-    };
-    let mut flags: Vec<FlagMeta<'a>> = spec.root.flags.iter().filter(selected).copied().collect();
-    flags.extend_from_slice(promoted.flags);
-    flags
+/// Owned compact tables for the root globals carried into an executable view.
+pub(crate) struct CarriedViewFlags<'a> {
+    flag_strings: String,
+    flag_bytes: Vec<u8>,
+    flags: Vec<crate::Flag>,
+    meta_strings: String,
+    metas: Vec<FlagMeta<'a>>,
+}
+
+impl<'a> CarriedViewFlags<'a> {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.metas.is_empty()
+    }
+
+    pub(crate) fn flag_table(&self) -> crate::FlagTable<'_> {
+        crate::FlagTable {
+            strings: &self.flag_strings,
+            bytes: &self.flag_bytes,
+            flags: &self.flags,
+        }
+    }
+
+    pub(crate) fn meta_table<'b>(&'b self, flags: &'b crate::FlagTable<'b>) -> FlagMetaTable<'b> {
+        FlagMetaTable {
+            flags,
+            strings: &self.meta_strings,
+            metas: &self.metas,
+        }
+    }
 }
 
 pub(crate) fn view_root_fields<'a>(
     spec: &'a Spec<'a>,
     promoted: &CommandMeta<'a>,
     view: &ViewMeta<'a>,
-) -> (Vec<FlagMeta<'a>>, Vec<crate::spec::GroupMeta<'a>>) {
-    let mut flags = view_root_flags(spec, promoted, view);
-    let carried = flags.len().saturating_sub(promoted.flags.len());
-    let matches = |flag: &FlagMeta<'_>, selector: &str| {
+) -> (CarriedViewFlags<'a>, Vec<crate::spec::GroupMeta<'a>>) {
+    let selected = |flag: &FlagMetaRef<'a>| {
+        let f = flag.flag();
+        let carried = crate::is_version_flag(f)
+            || (f.global()
+                && (view.all_globals
+                    || view.globals.iter().any(|selector| {
+                        selector
+                            .strip_prefix("--")
+                            .is_some_and(|long| f.longs().contains(long))
+                            || selector
+                                .strip_prefix('-')
+                                .filter(|short| short.len() == 1)
+                                .and_then(|short| short.as_bytes().first().copied())
+                                .is_some_and(|short| crate::has_byte(f.shorts(), short))
+                    })));
+        carried
+            && !promoted
+                .flags()
+                .any(|local| crate::spec::flag_forms_overlap(f, local.flag()))
+    };
+    let carried_refs: Vec<FlagMetaRef<'a>> = spec.root.flags().filter(selected).collect();
+    let mut flag_str = StrTableBuilder::new();
+    let mut flag_bytes = crate::strtab::ByteTableBuilder::new();
+    let mut meta_str = StrTableBuilder::new();
+    let mut flags = Vec::with_capacity(carried_refs.len());
+    let mut metas = Vec::with_capacity(carried_refs.len());
+    for m in &carried_refs {
+        let f = m.flag();
+        let raw_f = f.raw();
+        let longs: Vec<&str> = f.longs().collect();
+        let name_span = if f.name().is_empty() || longs.first().copied() == Some(f.name()) {
+            crate::strtab::StrSpan::NONE
+        } else {
+            flag_str.push(f.name())
+        };
+        flags.push(crate::Flag {
+            key: raw_f.key,
+            binding_key: raw_f.binding_key,
+            name: name_span,
+            longs: flag_str.push_list(&longs),
+            shorts: flag_bytes.push(f.shorts()),
+            negate: flag_str.push_opt(f.negate()),
+            value_terminator: flag_bytes.push_opt(f.value_terminator()),
+            default_missing: flag_bytes.push_opt(f.default_missing()),
+            var_max: raw_f.var_max,
+            bits: raw_f.bits,
+            delimiter: raw_f.delimiter,
+            action: raw_f.action,
+        });
+        let raw_m = m.raw();
+        let defaults: Vec<&str> = m.default().collect();
+        metas.push(FlagMeta {
+            help: meta_str.push_opt(m.help()),
+            long_help: meta_str.push_opt(m.long_help()),
+            value_name: meta_str.push_opt(m.value_name()),
+            env: meta_str.push_opt(m.env()),
+            default: meta_str.push_list(&defaults),
+            help_heading: meta_str.push_opt(m.help_heading()),
+            bits: raw_m.bits,
+            extra: raw_m.extra,
+        });
+    }
+    let matches = |flag: FlagMetaRef<'_>, selector: &str| {
+        let f = flag.flag();
         selector
             .strip_prefix("--")
-            .is_some_and(|long| flag.flag.longs.contains(&long))
+            .is_some_and(|long| f.longs().contains(long))
             || selector
                 .strip_prefix('-')
                 .filter(|short| short.len() == 1)
                 .and_then(|short| short.as_bytes().first().copied())
-                .is_some_and(|short| flag.flag.shorts.contains(&short))
+                .is_some_and(|short| crate::has_byte(f.shorts(), short))
     };
     let mut groups = Vec::new();
     for group in spec.root.groups {
@@ -4465,13 +4549,13 @@ pub(crate) fn view_root_fields<'a>(
             .members
             .iter()
             .filter_map(|selector| {
-                flags[..carried]
+                carried_refs
                     .iter()
-                    .position(|flag| matches(flag, selector))
+                    .position(|&flag| matches(flag, selector))
             })
             .collect();
         match members.as_slice() {
-            [only] if group.required => flags[*only].required = true,
+            [only] if group.required => metas[*only].bits |= FM_REQUIRED,
             [_, _, ..] => {
                 // Help and diagnostics only need the relationship and its requiredness; the
                 // parser continues to enforce the canonical group. Retaining the original
@@ -4482,7 +4566,16 @@ pub(crate) fn view_root_fields<'a>(
         }
     }
     groups.extend_from_slice(promoted.groups);
-    (flags, groups)
+    (
+        CarriedViewFlags {
+            flag_strings: flag_str.finish(),
+            flag_bytes: flag_bytes.finish(),
+            flags,
+            meta_strings: meta_str.finish(),
+            metas,
+        },
+        groups,
+    )
 }
 
 fn recursive_help<'a>(
@@ -4515,7 +4608,11 @@ fn recursive_help<'a>(
         ));
 
         let current = *chain.last().expect("a recursive page has a command");
-        let mut children: Vec<_> = current.subcommands.iter().filter(|cmd| !cmd.hide).collect();
+        let mut children: Vec<_> = current
+            .subcommands
+            .iter()
+            .filter(|cmd| !cmd.hide())
+            .collect();
         order_commands(&mut children);
         for child in children {
             path.push(child.cmd.name);
@@ -4549,140 +4646,189 @@ mod style_tests {
         render_view_at_styled, styled_flag_usage, styled_inline, usage_line, wrap, write_heading,
     };
     use crate::spec::{
-        ArgMeta, ClauseMeta, CommandExtra, CommandMeta, Example, FlagExtra, FlagMeta, Spec,
-        ViewMeta,
+        ArgExtra, ArgMetaDef, ArgMetaIter, ArgMetaTable, ClauseMeta, CommandExtra, CommandMeta,
+        Example, FlagExtra, FlagMetaDef, FlagMetaIter, FlagMetaRef, FlagMetaTable, Spec, ViewMeta,
     };
-    use crate::{Arg, ArgAction, Clause, Command, Flag};
-
-    #[test]
-    fn declaration_positions_match_identity_search() {
-        let values = [11_u32, 22, 11, 44];
-        let other = 11;
-        for declared in [&values[..], &values[1..3], &values[..0]] {
-            for item in values.iter().chain([&other]) {
-                let expected = declared
-                    .iter()
-                    .position(|candidate| core::ptr::eq(candidate, item))
-                    .unwrap_or(usize::MAX);
-                assert_eq!(super::declaration_position(item, declared), expected);
-            }
-        }
-        // The helper is generic, even though help metadata is never zero-sized.
-        let values = [(); 3];
-        for declared in [&values[..], &values[..0]] {
-            for item in &values {
-                let expected = declared
-                    .iter()
-                    .position(|candidate| core::ptr::eq(candidate, item))
-                    .unwrap_or(usize::MAX);
-                assert_eq!(super::declaration_position(item, declared), expected);
-            }
-        }
-    }
+    use crate::{ArgAction, ArgDef, ArgTable, CMD_VERSION, Clause, Command, FlagDef, FlagTable};
 
     #[test]
     fn filtered_help_rows_keep_declaration_order_as_the_tie_breaker() {
-        macro_rules! check {
-            ($order:ident, $row:expr) => {{
-                let row = $row;
-                let declared = [
-                    row(None),
-                    row(Some(1)),
-                    row(None),
-                    row(Some(0)),
-                    row(Some(1)),
-                ];
-                // Filtering out a row must not renumber the remaining defaults. Shuffle rows
-                // so equal explicit orders must use declaration position.
-                let mut rows = vec![&declared[4], &declared[2], &declared[3], &declared[1]];
-                super::$order(&mut rows, &declared);
-                for (row, expected) in rows.iter().zip([3, 1, 4, 2]) {
-                    assert!(core::ptr::eq(*row, &declared[expected]));
-                }
-            }};
+        static ARGS: ArgTable<'static> = crate::arg_table![
+            ArgDef::REQUIRED,
+            ArgDef::REQUIRED,
+            ArgDef::REQUIRED,
+            ArgDef::REQUIRED,
+            ArgDef::REQUIRED,
+        ];
+        static ORDER_0: ArgExtra<'static> = ArgExtra {
+            display_order: Some(0),
+            ..ArgExtra::EMPTY
+        };
+        static ORDER_1: ArgExtra<'static> = ArgExtra {
+            display_order: Some(1),
+            ..ArgExtra::EMPTY
+        };
+        static ARG_METAS: ArgMetaTable<'static> = crate::arg_meta_table!(
+            &ARGS,
+            [
+                ArgMetaDef::EMPTY,
+                ArgMetaDef {
+                    extra: Some(&ORDER_1),
+                    ..ArgMetaDef::EMPTY
+                },
+                ArgMetaDef::EMPTY,
+                ArgMetaDef {
+                    extra: Some(&ORDER_0),
+                    ..ArgMetaDef::EMPTY
+                },
+                ArgMetaDef {
+                    extra: Some(&ORDER_1),
+                    ..ArgMetaDef::EMPTY
+                },
+            ]
+        );
+        let arg_tables = [&ARG_METAS];
+        let declared_args: Vec<_> = ArgMetaIter::new(&arg_tables).collect();
+        let mut arg_rows = vec![
+            declared_args[4],
+            declared_args[2],
+            declared_args[3],
+            declared_args[1],
+        ];
+        super::order_args(&mut arg_rows, ArgMetaIter::new(&arg_tables));
+        for (row, expected) in arg_rows.iter().zip([3, 1, 4, 2]) {
+            assert!(core::ptr::eq(
+                row.as_ptr(),
+                declared_args[expected].as_ptr()
+            ));
         }
-        check!(order_args, |display_order| ArgMeta {
-            display_order,
-            ..ArgMeta::EMPTY
-        });
-        let extras = [None, Some(0), Some(1)].map(|display_order| FlagExtra {
-            display_order,
+
+        static FLAGS: FlagTable<'static> = crate::flag_table![
+            FlagDef::BOOL,
+            FlagDef::BOOL,
+            FlagDef::BOOL,
+            FlagDef::BOOL,
+            FlagDef::BOOL,
+        ];
+        static FLAG_ORDER_0: FlagExtra<'static> = FlagExtra {
+            display_order: Some(0),
             ..FlagExtra::EMPTY
-        });
-        check!(order_flags, |display_order: Option<usize>| FlagMeta {
-            extra: &extras[display_order.map_or(0, |order| order + 1)],
-            ..FlagMeta::EMPTY
-        });
+        };
+        static FLAG_ORDER_1: FlagExtra<'static> = FlagExtra {
+            display_order: Some(1),
+            ..FlagExtra::EMPTY
+        };
+        static FLAG_METAS: FlagMetaTable<'static> = crate::flag_meta_table!(
+            &FLAGS,
+            [
+                FlagMetaDef::EMPTY,
+                FlagMetaDef {
+                    extra: Some(&FLAG_ORDER_1),
+                    ..FlagMetaDef::EMPTY
+                },
+                FlagMetaDef::EMPTY,
+                FlagMetaDef {
+                    extra: Some(&FLAG_ORDER_0),
+                    ..FlagMetaDef::EMPTY
+                },
+                FlagMetaDef {
+                    extra: Some(&FLAG_ORDER_1),
+                    ..FlagMetaDef::EMPTY
+                },
+            ]
+        );
+        let flag_tables = [&FLAG_METAS];
+        let declared_flags: Vec<_> = FlagMetaIter::new(&flag_tables).collect();
+        let mut flag_rows = vec![
+            declared_flags[4],
+            declared_flags[2],
+            declared_flags[3],
+            declared_flags[1],
+        ];
+        super::order_flags(&mut flag_rows, FlagMetaIter::new(&flag_tables));
+        for (row, expected) in flag_rows.iter().zip([3, 1, 4, 2]) {
+            assert!(core::ptr::eq(
+                row.as_ptr(),
+                declared_flags[expected].as_ptr()
+            ));
+        }
     }
 
     #[test]
     fn compiled_clause_arguments_appear_in_usage_and_help() {
-        let postinstall = Flag {
+        static POSTINSTALL: FlagTable<'static> = crate::flag_table![FlagDef {
             key: 4,
             name: "postinstall",
             longs: &["postinstall"],
-            ..Flag::VALUE
+            ..FlagDef::VALUE
+        }];
+        static CLAUSE_ARGS: ArgTable<'static> = crate::arg_table![
+            ArgDef {
+                name: "TASK",
+                ..ArgDef::REQUIRED
+            },
+            ArgDef {
+                name: "ARGS",
+                required: false,
+                var: true,
+                ..ArgDef::REQUIRED
+            },
+        ];
+        static POSTINSTALL_META: FlagMetaTable<'static> = crate::flag_meta_table!(
+            &POSTINSTALL,
+            [FlagMetaDef {
+                required: true,
+                help: Some("Command to run after install"),
+                ..FlagMetaDef::EMPTY
+            }]
+        );
+        static ARGS_EXTRA: ArgExtra<'static> = ArgExtra {
+            var_min: Some(0),
+            ..ArgExtra::EMPTY
         };
-        let task = Arg {
-            name: "TASK",
-            ..Arg::REQUIRED
-        };
-        let args = Arg {
-            name: "ARGS",
-            required: false,
-            var: true,
-            ..Arg::REQUIRED
-        };
+        static CLAUSE_ARG_METAS: ArgMetaTable<'static> = crate::arg_meta_table!(
+            &CLAUSE_ARGS,
+            [
+                ArgMetaDef {
+                    required: true,
+                    help: Some("Task to run"),
+                    ..ArgMetaDef::EMPTY
+                },
+                ArgMetaDef {
+                    required: false,
+                    help: Some("Arguments for the task"),
+                    extra: Some(&ARGS_EXTRA),
+                    ..ArgMetaDef::EMPTY
+                },
+            ]
+        );
         let command = Command {
             name: "run",
-            flags: &[&postinstall],
+            flag_tables: &[&POSTINSTALL],
             clause: Some(&Clause {
                 key: 0,
                 name: "tasks",
                 separator: Some(b":::"),
-                flags: &[&postinstall],
-                args: &[&task, &args],
+                flag_tables: &[&POSTINSTALL],
+                arg_tables: &[&CLAUSE_ARGS],
             }),
             ..Command::EMPTY
         };
-        let task_meta = ArgMeta {
-            arg: &task,
-            required: true,
-            help: Some("Task to run"),
-            ..ArgMeta::EMPTY
-        };
-        let args_meta = ArgMeta {
-            arg: &args,
-            required: false,
-            var_min: Some(0),
-            help: Some("Arguments for the task"),
-            ..ArgMeta::EMPTY
-        };
         let meta = CommandMeta {
             cmd: &command,
-            flags: &[FlagMeta {
-                flag: &postinstall,
-                required: true,
-                help: Some("Command to run after install"),
-                ..FlagMeta::EMPTY
-            }],
-            extra: &CommandExtra {
+            flag_meta_tables: &[&POSTINSTALL_META],
+            extra: Some(&CommandExtra {
                 clause: Some(&ClauseMeta {
                     name: "tasks",
                     separator: Some(":::"),
-                    flags: &[FlagMeta {
-                        flag: &postinstall,
-                        required: true,
-                        help: Some("Command to run after install"),
-                        ..FlagMeta::EMPTY
-                    }],
+                    flag_meta_tables: &[&POSTINSTALL_META],
                     help: None,
                     long_help: None,
                     canonical_selector: |_| None,
-                    args: &[task_meta, args_meta],
+                    arg_meta_tables: &[&CLAUSE_ARG_METAS],
                 }),
                 ..CommandExtra::EMPTY
-            },
+            }),
             ..CommandMeta::EMPTY
         };
         let spec = Spec {
@@ -4744,12 +4890,12 @@ mod style_tests {
             cmd: &sub_cmd,
             about: Some("run it"),
             subcommands: &sub_subcommands,
-            extra: &CommandExtra {
+            extra: Some(&CommandExtra {
                 after_help: Some("run after"),
                 after_long_help: Some("run after long"),
                 examples: &sub_examples,
                 ..CommandExtra::EMPTY
-            },
+            }),
             ..CommandMeta::EMPTY
         };
         let root_commands = [&sub_cmd];
@@ -4767,14 +4913,14 @@ mod style_tests {
         let root_meta = CommandMeta {
             cmd: &root_cmd,
             subcommands: &root_subcommands,
-            extra: &CommandExtra {
+            extra: Some(&CommandExtra {
                 before_help: Some("root before"),
                 before_long_help: Some("root before long"),
                 after_help: Some("root after"),
                 after_long_help: Some("root after long"),
                 examples: &examples,
                 ..CommandExtra::EMPTY
-            },
+            }),
             ..CommandMeta::EMPTY
         };
         let spec = Spec {
@@ -4834,42 +4980,45 @@ mod style_tests {
 
     #[test]
     fn optional_equals_values_put_the_equals_inside_the_brackets() {
-        let flag = Flag {
+        static FLAGS: FlagTable<'static> = crate::flag_table![FlagDef {
             name: "color",
             longs: &["color"],
             require_equals: true,
-            ..Flag::VALUE
-        };
-        let meta = FlagMeta {
-            flag: &flag,
-            value_name: Some("WHEN"),
-            value_optional: true,
-            ..FlagMeta::EMPTY
-        };
+            ..FlagDef::VALUE
+        }];
+        static METAS: FlagMetaTable<'static> = crate::flag_meta_table!(
+            &FLAGS,
+            [FlagMetaDef {
+                value_name: Some("WHEN"),
+                value_optional: true,
+                ..FlagMetaDef::EMPTY
+            }]
+        );
 
-        assert_eq!(flag_usage(&meta), "--color[=WHEN]");
+        assert_eq!(flag_usage(FlagMetaRef::new(&METAS, 0)), "--color[=WHEN]");
     }
 
     #[test]
     fn a_negation_left_after_positive_spellings_are_masked_keeps_its_flag_name() {
-        let flag = Flag {
+        static FLAGS: FlagTable<'static> = crate::flag_table![FlagDef {
             name: "color",
             shorts: b"c",
             longs: &["color"],
             negate: Some("no-color"),
-            ..Flag::BOOL
-        };
-        let meta = FlagMeta {
-            flag: &flag,
-            ..FlagMeta::EMPTY
-        };
+            ..FlagDef::BOOL
+        }];
+        static METAS: FlagMetaTable<'static> =
+            crate::flag_meta_table!(&FLAGS, [FlagMetaDef::EMPTY]);
         let shown = Shown {
             long: None,
             short: None,
             negate: true,
         };
 
-        assert_eq!(display_usage_masked(&meta, &shown), "color: --no-color");
+        assert_eq!(
+            display_usage_masked(FlagMetaRef::new(&METAS, 0), &shown),
+            "color: --no-color"
+        );
     }
 
     #[test]
@@ -4878,56 +5027,60 @@ mod style_tests {
         // the `name:` prefix would repeat the spelling and there is no positive form to join
         // it to. Both halves wrote nothing, and the join put a space at the front of the
         // column: `" --no-credit"`.
-        let flag = Flag {
+        static FLAGS: FlagTable<'static> = crate::flag_table![FlagDef {
             name: "no-credit",
             negate: Some("no-credit"),
-            ..Flag::BOOL
-        };
-        let meta = FlagMeta {
-            flag: &flag,
-            ..FlagMeta::EMPTY
-        };
+            ..FlagDef::BOOL
+        }];
+        static METAS: FlagMetaTable<'static> =
+            crate::flag_meta_table!(&FLAGS, [FlagMetaDef::EMPTY]);
         let shown = Shown {
             long: None,
             short: None,
             negate: true,
         };
 
-        assert_eq!(display_usage_masked(&meta, &shown), "--no-credit");
+        assert_eq!(
+            display_usage_masked(FlagMetaRef::new(&METAS, 0), &shown),
+            "--no-credit"
+        );
     }
 
     #[test]
     fn flattened_next_line_deprecation_follows_help_without_a_blank_row() {
-        let flag = Flag {
+        static FLAGS: FlagTable<'static> = crate::flag_table![FlagDef {
             name: "old",
             longs: &["old"],
-            ..Flag::BOOL
+            ..FlagDef::BOOL
+        }];
+        static OLD_EXTRA: FlagExtra<'static> = FlagExtra {
+            deprecated: Some("use --new"),
+            ..FlagExtra::EMPTY
         };
-        let flag_meta = FlagMeta {
-            flag: &flag,
-            help: Some("Use the old mode"),
-            extra: &FlagExtra {
-                deprecated: Some("use --new"),
-                ..FlagExtra::EMPTY
-            },
-            ..FlagMeta::EMPTY
-        };
+        static FLAG_METAS: FlagMetaTable<'static> = crate::flag_meta_table!(
+            &FLAGS,
+            [FlagMetaDef {
+                help: Some("Use the old mode"),
+                extra: Some(&OLD_EXTRA),
+                ..FlagMetaDef::EMPTY
+            }]
+        );
         let sub_cmd = Command {
             name: "run",
             ..Command::EMPTY
         };
         let sub_meta = CommandMeta {
             cmd: &sub_cmd,
-            flags: &[flag_meta],
+            flag_meta_tables: &[&FLAG_METAS],
             ..CommandMeta::EMPTY
         };
         let subcommands = [&sub_meta];
         let root_meta = CommandMeta {
             subcommands: &subcommands,
-            extra: &CommandExtra {
+            extra: Some(&CommandExtra {
                 next_line_help: true,
                 ..CommandExtra::EMPTY
-            },
+            }),
             ..CommandMeta::EMPTY
         };
         let mut page = String::new();
@@ -4943,46 +5096,48 @@ mod style_tests {
 
     #[test]
     fn flattened_next_line_flags_without_help_still_end_their_usage_rows() {
-        let old = Flag {
-            name: "old",
-            longs: &["old"],
-            ..Flag::BOOL
-        };
-        let new = Flag {
-            name: "new",
-            longs: &["new"],
-            ..Flag::BOOL
-        };
-        let flags = [
-            FlagMeta {
-                flag: &old,
-                extra: &FlagExtra {
-                    deprecated: Some("use --new"),
-                    ..FlagExtra::EMPTY
-                },
-                ..FlagMeta::EMPTY
+        static FLAGS: FlagTable<'static> = crate::flag_table![
+            FlagDef {
+                name: "old",
+                longs: &["old"],
+                ..FlagDef::BOOL
             },
-            FlagMeta {
-                flag: &new,
-                ..FlagMeta::EMPTY
+            FlagDef {
+                name: "new",
+                longs: &["new"],
+                ..FlagDef::BOOL
             },
         ];
+        static OLD_EXTRA: FlagExtra<'static> = FlagExtra {
+            deprecated: Some("use --new"),
+            ..FlagExtra::EMPTY
+        };
+        static FLAG_METAS: FlagMetaTable<'static> = crate::flag_meta_table!(
+            &FLAGS,
+            [
+                FlagMetaDef {
+                    extra: Some(&OLD_EXTRA),
+                    ..FlagMetaDef::EMPTY
+                },
+                FlagMetaDef::EMPTY,
+            ]
+        );
         let sub_cmd = Command {
             name: "run",
             ..Command::EMPTY
         };
         let sub_meta = CommandMeta {
             cmd: &sub_cmd,
-            flags: &flags,
+            flag_meta_tables: &[&FLAG_METAS],
             ..CommandMeta::EMPTY
         };
         let subcommands = [&sub_meta];
         let root_meta = CommandMeta {
             subcommands: &subcommands,
-            extra: &CommandExtra {
+            extra: Some(&CommandExtra {
                 next_line_help: true,
                 ..CommandExtra::EMPTY
-            },
+            }),
             ..CommandMeta::EMPTY
         };
         let mut page = String::new();
@@ -4997,21 +5152,24 @@ mod style_tests {
 
     #[test]
     fn hidden_environment_names_include_fallbacks_and_deprecated_aliases() {
-        let flag = Flag {
+        static FLAGS: FlagTable<'static> = crate::flag_table![FlagDef {
             name: "token",
-            ..Flag::BOOL
+            ..FlagDef::BOOL
+        }];
+        static TOKEN_EXTRA: FlagExtra<'static> = FlagExtra {
+            env_fallback: &["OLD_TOKEN"],
+            deprecated_env: &["LEGACY_TOKEN"],
+            ..FlagExtra::EMPTY
         };
-        let meta = FlagMeta {
-            flag: &flag,
-            hide_env: true,
-            extra: &FlagExtra {
-                env_fallback: &["OLD_TOKEN"],
-                deprecated_env: &["LEGACY_TOKEN"],
-                ..FlagExtra::EMPTY
-            },
-            ..FlagMeta::EMPTY
-        };
-        let row = Row::flag(&meta, "--token");
+        static FLAG_METAS: FlagMetaTable<'static> = crate::flag_meta_table!(
+            &FLAGS,
+            [FlagMetaDef {
+                hide_env: true,
+                extra: Some(&TOKEN_EXTRA),
+                ..FlagMetaDef::EMPTY
+            }]
+        );
+        let row = Row::flag(FlagMetaRef::new(&FLAG_METAS, 0), "--token");
         let mut page = String::new();
 
         long_annotations(
@@ -5064,10 +5222,10 @@ mod style_tests {
         };
         let root = CommandMeta {
             cmd: &command,
-            extra: &CommandExtra {
+            extra: Some(&CommandExtra {
                 after_help: Some("More help.\n"),
                 ..CommandExtra::EMPTY
-            },
+            }),
             ..CommandMeta::EMPTY
         };
         let spec = Spec {
@@ -5087,12 +5245,19 @@ mod style_tests {
 
     #[test]
     fn view_help_keeps_declared_and_synthesized_host_version_actions() {
-        let build_info = Flag {
+        static BUILD_INFO: FlagTable<'static> = crate::flag_table![FlagDef {
             name: "build-info",
             longs: &["build-info"],
             action: ArgAction::Version,
-            ..Flag::BOOL
-        };
+            ..FlagDef::BOOL
+        }];
+        static BUILD_INFO_META: FlagMetaTable<'static> = crate::flag_meta_table!(
+            &BUILD_INFO,
+            [FlagMetaDef {
+                help: Some("Print build information"),
+                ..FlagMetaDef::EMPTY
+            }]
+        );
         let nested_command = Command {
             name: "status",
             ..Command::EMPTY
@@ -5104,15 +5269,10 @@ mod style_tests {
         };
         let root_command = Command {
             name: "host",
-            flags: &[&build_info],
+            flag_tables: &[&BUILD_INFO],
             subcommands: &[&child_command],
-            version: true,
+            bits: CMD_VERSION,
             ..Command::EMPTY
-        };
-        let build_info_meta = FlagMeta {
-            flag: &build_info,
-            help: Some("Print build information"),
-            ..FlagMeta::EMPTY
         };
         let nested_meta = CommandMeta {
             cmd: &nested_command,
@@ -5125,7 +5285,7 @@ mod style_tests {
         };
         let root_meta = CommandMeta {
             cmd: &root_command,
-            flags: &[build_info_meta],
+            flag_meta_tables: &[&BUILD_INFO_META],
             subcommands: &[&child_meta],
             ..CommandMeta::EMPTY
         };
@@ -5232,23 +5392,26 @@ mod style_tests {
 
     #[test]
     fn a_help_template_can_style_its_own_text_without_styling_plain_output() {
-        let force = Flag {
+        static FORCE: FlagTable<'static> = crate::flag_table![FlagDef {
             name: "force",
             longs: &["force"],
-            ..Flag::BOOL
-        };
+            ..FlagDef::BOOL
+        }];
+        static FORCE_META: FlagMetaTable<'static> = crate::flag_meta_table!(
+            &FORCE,
+            [FlagMetaDef {
+                help: Some("Do it anyway"),
+                ..FlagMetaDef::EMPTY
+            }]
+        );
         let command = Command {
             name: "ex",
-            flags: &[&force],
+            flag_tables: &[&FORCE],
             ..Command::EMPTY
         };
         let root = CommandMeta {
             cmd: &command,
-            flags: &[FlagMeta {
-                flag: &force,
-                help: Some("Do it anyway"),
-                ..FlagMeta::EMPTY
-            }],
+            flag_meta_tables: &[&FORCE_META],
             ..CommandMeta::EMPTY
         };
         let spec = Spec {
@@ -5286,12 +5449,12 @@ mod style_tests {
         };
         let root = CommandMeta {
             cmd: &command,
-            extra: &CommandExtra {
+            extra: Some(&CommandExtra {
                 after_long_help: Some(
                     "\u{1b}[1m\u{1b}[4mExamples:\u{1b}[22m\u{1b}[24m\n\n    \u{1b}[1mex run\u{1b}[22m",
                 ),
                 ..CommandExtra::EMPTY
-            },
+            }),
             ..CommandMeta::EMPTY
         };
         let spec = Spec {
@@ -5393,19 +5556,34 @@ mod style_tests {
     #[test]
     #[cfg(feature = "help-advanced")]
     fn flattened_descendant_rows_receive_argument_and_flag_styles() {
-        let file = Arg {
+        static FILE: ArgTable<'static> = crate::arg_table![ArgDef {
             name: "file",
-            ..Arg::REQUIRED
-        };
-        let force = Flag {
+            ..ArgDef::REQUIRED
+        }];
+        static FORCE: FlagTable<'static> = crate::flag_table![FlagDef {
             name: "force",
             longs: &["force"],
-            ..Flag::BOOL
-        };
+            ..FlagDef::BOOL
+        }];
+        static FILE_META: ArgMetaTable<'static> = crate::arg_meta_table!(
+            &FILE,
+            [ArgMetaDef {
+                help: Some("A file"),
+                required: false,
+                ..ArgMetaDef::EMPTY
+            }]
+        );
+        static FORCE_META: FlagMetaTable<'static> = crate::flag_meta_table!(
+            &FORCE,
+            [FlagMetaDef {
+                help: Some("Force it"),
+                ..FlagMetaDef::EMPTY
+            }]
+        );
         let run = Command {
             name: "run",
-            args: &[&file],
-            flags: &[&force],
+            arg_tables: &[&FILE],
+            flag_tables: &[&FORCE],
             ..Command::EMPTY
         };
         let root_command = Command {
@@ -5415,26 +5593,17 @@ mod style_tests {
         };
         let run_meta = CommandMeta {
             cmd: &run,
-            args: &[ArgMeta {
-                arg: &file,
-                help: Some("A file"),
-                required: false,
-                ..ArgMeta::EMPTY
-            }],
-            flags: &[FlagMeta {
-                flag: &force,
-                help: Some("Force it"),
-                ..FlagMeta::EMPTY
-            }],
+            arg_meta_tables: &[&FILE_META],
+            flag_meta_tables: &[&FORCE_META],
             ..CommandMeta::EMPTY
         };
         let root_meta = CommandMeta {
             cmd: &root_command,
             subcommands: &[&run_meta],
-            extra: &CommandExtra {
+            extra: Some(&CommandExtra {
                 flatten_help: true,
                 ..CommandExtra::EMPTY
-            },
+            }),
             ..CommandMeta::EMPTY
         };
         let spec = Spec {
@@ -5609,13 +5778,13 @@ mod style_tests {
 
     #[test]
     fn route_to_view_respects_view_global_filter() {
-        let root_config = Flag {
+        static ROOT_FLAGS: crate::FlagTable<'static> = crate::flag_table![crate::FlagDef {
             key: 1,
             name: "config",
             longs: &["config"],
             global: true,
-            ..Flag::VALUE
-        };
+            ..crate::FlagDef::VALUE
+        }];
         let run = Command {
             name: "run",
             ..Command::EMPTY
@@ -5627,7 +5796,7 @@ mod style_tests {
         };
         let root = Command {
             name: "app",
-            flags: &[&root_config],
+            flag_tables: &[&ROOT_FLAGS],
             subcommands: &[&tool],
             ..Command::EMPTY
         };
@@ -5656,10 +5825,8 @@ mod style_tests {
             ["app", "tool", "run"]
         );
 
-        let root_config_meta = FlagMeta {
-            flag: &root_config,
-            ..FlagMeta::EMPTY
-        };
+        static ROOT_FLAG_METAS: FlagMetaTable<'static> =
+            crate::flag_meta_table!(&ROOT_FLAGS, [FlagMetaDef::EMPTY]);
         let run_meta = CommandMeta {
             cmd: &run,
             ..CommandMeta::EMPTY
@@ -5671,7 +5838,7 @@ mod style_tests {
         };
         let root_meta = CommandMeta {
             cmd: &root,
-            flags: &[root_config_meta],
+            flag_meta_tables: &[&ROOT_FLAG_METAS],
             subcommands: &[&tool_meta],
             ..CommandMeta::EMPTY
         };
@@ -5696,6 +5863,125 @@ mod style_tests {
         assert!(
             !page.contains("--config"),
             "fallback must not leak omitted root global: {page}"
+        );
+    }
+
+    #[test]
+    fn shared_flattened_global_table_renders_once_in_leaf_help() {
+        static SHARED_FLAGS: crate::FlagTable<'static> = crate::flag_table![crate::FlagDef {
+            key: 7,
+            name: "verbose",
+            longs: &["verbose"],
+            global: true,
+            ..crate::FlagDef::BOOL
+        }];
+        static SHARED_METAS: FlagMetaTable<'static> = crate::flag_meta_table!(
+            &SHARED_FLAGS,
+            [FlagMetaDef {
+                help: Some("Verbose output"),
+                ..FlagMetaDef::EMPTY
+            }]
+        );
+        let leaf = Command {
+            name: "leaf",
+            ..Command::EMPTY
+        };
+        let mid = Command {
+            name: "mid",
+            flag_tables: &[&SHARED_FLAGS],
+            subcommands: &[&leaf],
+            ..Command::EMPTY
+        };
+        let root = Command {
+            name: "app",
+            flag_tables: &[&SHARED_FLAGS],
+            subcommands: &[&mid],
+            ..Command::EMPTY
+        };
+        let leaf_meta = CommandMeta {
+            cmd: &leaf,
+            ..CommandMeta::EMPTY
+        };
+        let mid_meta = CommandMeta {
+            cmd: &mid,
+            flag_meta_tables: &[&SHARED_METAS],
+            subcommands: &[&leaf_meta],
+            ..CommandMeta::EMPTY
+        };
+        let root_meta = CommandMeta {
+            cmd: &root,
+            flag_meta_tables: &[&SHARED_METAS],
+            subcommands: &[&mid_meta],
+            ..CommandMeta::EMPTY
+        };
+        let spec = Spec {
+            root: &root_meta,
+            ..Spec::EMPTY
+        };
+        let page = super::render_styled(&spec, &leaf, false, super::Style::PLAIN)
+            .expect("leaf help renders");
+        assert_eq!(
+            page.matches("--verbose").count(),
+            1,
+            "shared flattened global must appear only once in leaf help:\n{page}"
+        );
+    }
+
+    #[test]
+    fn distinct_tables_sharing_meta_slice_preserve_help_identity_and_order() {
+        static FLAGS_A: crate::FlagTable<'static> = crate::flag_table![crate::FlagDef {
+            name: "aaa",
+            longs: &["aaa"],
+            global: true,
+            ..crate::FlagDef::BOOL
+        }];
+        static FLAGS_B: crate::FlagTable<'static> = crate::flag_table![crate::FlagDef {
+            name: "bbb",
+            longs: &["bbb"],
+            global: true,
+            ..crate::FlagDef::BOOL
+        }];
+        static SHARED_META_SLICE: [crate::spec::FlagMeta<'static>; 1] =
+            [crate::spec::FlagMeta::EMPTY];
+        static META_A: FlagMetaTable<'static> = FlagMetaTable {
+            flags: &FLAGS_A,
+            strings: "\0",
+            metas: &SHARED_META_SLICE,
+        };
+        static META_B: FlagMetaTable<'static> = FlagMetaTable {
+            flags: &FLAGS_B,
+            strings: "\0",
+            metas: &SHARED_META_SLICE,
+        };
+        let leaf = Command {
+            name: "leaf",
+            ..Command::EMPTY
+        };
+        let root = Command {
+            name: "app",
+            flag_tables: &[&FLAGS_A, &FLAGS_B],
+            subcommands: &[&leaf],
+            ..Command::EMPTY
+        };
+        let leaf_meta = CommandMeta {
+            cmd: &leaf,
+            ..CommandMeta::EMPTY
+        };
+        let root_meta = CommandMeta {
+            cmd: &root,
+            flag_meta_tables: &[&META_A, &META_B],
+            subcommands: &[&leaf_meta],
+            ..CommandMeta::EMPTY
+        };
+        let spec = Spec {
+            root: &root_meta,
+            ..Spec::EMPTY
+        };
+        let page = super::render_styled(&spec, &leaf, false, super::Style::PLAIN)
+            .expect("leaf help renders");
+        assert!(
+            page.contains("--aaa") && page.contains("--bbb"),
+            "shared metas slice across distinct FlagTables must render both flags:\n{page}"
         );
     }
 }

@@ -45,20 +45,16 @@ fn collect<'a>(
         return;
     }
     seen.push(ptr);
-    let clause = meta.extra.clause;
+    let clause = meta.clause();
     let flags = meta
-        .flags
-        .iter()
-        .chain(clause.into_iter().flat_map(|c| c.flags.iter()));
+        .flags()
+        .chain(clause.into_iter().flat_map(|c| c.flags()));
     for flag in flags {
         names.extend(flag.env());
         names.extend_from_slice(flag.env_fallback());
         names.extend_from_slice(flag.deprecated_env());
     }
-    let args = meta
-        .args
-        .iter()
-        .chain(clause.into_iter().flat_map(|c| c.args.iter()));
+    let args = meta.args().chain(clause.into_iter().flat_map(|c| c.args()));
     for arg in args {
         names.extend(arg.env());
         names.extend_from_slice(arg.env_fallback());

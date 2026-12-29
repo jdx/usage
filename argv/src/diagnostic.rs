@@ -21,9 +21,9 @@
 //! worse than one that disagrees with clap. And which errors carry a usage block follows clap:
 //! the ones about the shape of the command line do, the ones about a single value do not.
 
-use crate::spec::{CommandMeta, FlagMeta, Spec, ViewMeta};
+use crate::spec::{CommandMeta, FlagMetaTable, Spec, ViewMeta};
 use crate::text::push_all;
-use crate::{Command, DoubleDash, Error};
+use crate::{Command, DoubleDash, Error, FlagRef};
 
 /// A stable machine-readable category for one parse outcome.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -243,10 +243,11 @@ fn long_names_in_scope<'a>(chain: &[&'a CommandMeta<'a>]) -> Vec<&'a str> {
     let mut names = Vec::new();
     for (i, meta) in chain.iter().enumerate() {
         let own = i + 1 == chain.len();
-        for f in meta.flags {
-            if !f.hide && (own || f.flag.global) {
-                names.extend_from_slice(f.flag.longs);
-                if let Some(negation) = f.flag.negate {
+        for f in meta.flags() {
+            let flag = f.flag();
+            if !f.hide() && (own || flag.global()) {
+                names.extend(flag.longs());
+                if let Some(negation) = flag.negate() {
                     names.push(negation);
                 }
             }
@@ -462,13 +463,16 @@ fn value_capture(
     let Some(meta) = here else {
         return ValueCapture::default();
     };
-    let clause_args = meta.cmd.clause.map(|clause| clause.args).unwrap_or(&[]);
-    let positionals = || meta.cmd.args.iter().chain(clause_args.iter());
+    let positionals = || {
+        meta.cmd
+            .args()
+            .chain(meta.cmd.clause.into_iter().flat_map(|clause| clause.args()))
+    };
     ValueCapture {
         takes_positionals: positionals().next().is_some(),
         captures_trailing: positionals().any(|arg| {
             matches!(
-                arg.double_dash,
+                arg.double_dash(),
                 DoubleDash::Required | DoubleDash::Automatic
             )
         }),
@@ -537,15 +541,14 @@ fn shown<'a>(meta: Option<&'a CommandMeta<'a>>, name: &str) -> String {
     let Some(meta) = meta else {
         return owned(name);
     };
-    if let Some(arg) = meta.args.iter().find(|a| a.arg.name == name) {
+    if let Some(arg) = meta.args().find(|a| a.arg().name() == name) {
         return crate::help::arg_usage(arg);
     }
     // A flag can be named by an error too — a missing required one, or a value that is not among
     // its choices — and the spec's name for it has no dashes.
     if let Some(flag) = meta
-        .flags
-        .iter()
-        .find(|f| f.flag.name == name || f.value_name == Some(name))
+        .flags()
+        .find(|f| f.flag().name() == name || f.value_name() == Some(name))
     {
         return crate::help::flag_spelling(flag);
     }
@@ -566,22 +569,22 @@ fn group_member_shown(meta: Option<&CommandMeta<'_>>, selector: &str) -> String 
         (Some(only), None) => u8::try_from(only).ok(),
         _ => None,
     };
-    let found = meta.flags.iter().find(|flag| {
-        long.is_some_and(|long| {
-            crate::has_str(flag.flag.longs, long) || flag.flag.negate == Some(long)
-        }) || short.is_some_and(|short| crate::has_byte(flag.flag.shorts, short))
+    let found = meta.flags().find(|flag| {
+        let f = flag.flag();
+        long.is_some_and(|long| f.longs().contains(long) || f.negate() == Some(long))
+            || short.is_some_and(|short| crate::has_byte(f.shorts(), short))
     });
     let Some(flag) = found else {
         return owned(selector);
     };
     let mut shown = crate::help::flag_spelling(flag);
-    if flag.flag.takes_value {
+    if flag.flag().takes_value() {
         push_all(
             &mut shown,
             &[
                 " <",
-                flag.value_name.unwrap_or(flag.flag.name),
-                if flag.flag.variadic { ">…" } else { ">" },
+                flag.value_name().unwrap_or(flag.flag().name()),
+                if flag.flag().variadic() { ">…" } else { ">" },
             ],
         );
     }
@@ -608,12 +611,12 @@ fn value_bound_to<const FEATURES: u32>(
     let mut last = None;
     while let Some(event) = parser.next_event() {
         let value = match event {
-            Ok(crate::Event::Arg { arg, value, .. }) if arg.name == name => value,
+            Ok(crate::Event::Arg { arg, value, .. }) if arg.name() == name => value,
             Ok(crate::Event::Flag {
                 flag,
                 value: Some(value),
                 ..
-            }) if flag.name == name => value,
+            }) if flag.name() == name => value,
             Ok(_) => continue,
             Err(_) => break,
         };
@@ -714,12 +717,12 @@ fn value_span(
     }
     while let Some(event) = parser.next_event() {
         let value = match event {
-            Ok(crate::Event::Arg { arg, value, .. }) if arg.name == name => value,
+            Ok(crate::Event::Arg { arg, value, .. }) if arg.name() == name => value,
             Ok(crate::Event::Flag {
                 flag,
                 value: Some(value),
                 ..
-            }) if flag.name == name => value,
+            }) if flag.name() == name => value,
             Ok(_) => continue,
             Err(_) => break,
         };
@@ -733,7 +736,7 @@ fn value_span(
 fn flag_span(
     root: &Command<'_>,
     argv: &[&std::ffi::OsStr],
-    flag: &crate::Flag<'_>,
+    flag: FlagRef<'_>,
     view: Option<&ViewMeta<'_>>,
 ) -> Option<ArgvSpan> {
     let mut parser = crate::Parser::new(root, argv);
@@ -744,14 +747,14 @@ fn flag_span(
         let Err(Error::MissingFlagValue { flag: missing }) = event else {
             continue;
         };
-        if !core::ptr::eq(missing, flag) {
+        if !missing.ptr_eq(flag) {
             return None;
         }
         let index = parser.pos.checked_sub(1)?;
         let bytes = argv.get(index)?.as_encoded_bytes();
         if let Some(long) = bytes.strip_prefix(b"--") {
             let name = long.split(|byte| *byte == b'=').next().unwrap_or(long);
-            return flag.longs.iter().find_map(|candidate| {
+            return flag.longs().find_map(|candidate| {
                 (name == candidate.as_bytes()).then_some(ArgvSpan {
                     index,
                     start: 0,
@@ -761,7 +764,7 @@ fn flag_span(
         }
         let shorts = bytes.strip_prefix(b"-")?;
         return shorts.iter().enumerate().find_map(|(offset, short)| {
-            crate::has_byte(flag.shorts, *short).then_some(ArgvSpan {
+            crate::has_byte(flag.shorts(), *short).then_some(ArgvSpan {
                 index,
                 start: offset + 1,
                 end: offset + 2,
@@ -801,8 +804,8 @@ fn subject(error: &Error<'_, '_>) -> Option<String> {
         Error::UnknownFlag { token } | Error::UnexpectedArg { token } => {
             Some(String::from_utf8_lossy(token).into_owned())
         }
-        Error::MissingFlagValue { flag } => Some(flag.name.to_string()),
-        Error::ArgRequiresDoubleDash { arg } => Some(arg.name.to_string()),
+        Error::MissingFlagValue { flag } => Some(flag.name().to_string()),
+        Error::ArgRequiresDoubleDash { arg } => Some(arg.name().to_string()),
         Error::SubcommandConflict { subcommand } => Some(subcommand.name.to_string()),
         Error::MissingRequired { name }
         | Error::DuplicateFlag { name }
@@ -830,7 +833,7 @@ fn location(
 ) -> Option<ArgvSpan> {
     match error {
         Error::UnknownFlag { token } | Error::UnexpectedArg { token } => span_of_slice(argv, token),
-        Error::MissingFlagValue { flag } => flag_span(spec.root.cmd, argv, flag, view),
+        Error::MissingFlagValue { flag } => flag_span(spec.root.cmd, argv, *flag, view),
         Error::InvalidChoice { name, choices } => value_span(
             spec.root.cmd,
             argv,
@@ -1030,20 +1033,27 @@ fn render_projected<'a, const FEATURES: u32>(
     let cmd = taken.last().copied().unwrap_or(spec.root.cmd);
     let mut resolved = resolve(spec, &taken);
     let mut projected_spec = None;
-    let mut projected_flags: Vec<FlagMeta<'_>> = Vec::new();
-    let mut projected_groups = Vec::new();
     let depth = view.root.split_ascii_whitespace().count();
     let promoted = resolved
         .as_ref()
         .and_then(|(_, chain)| chain.get(depth).copied());
+    let carried = promoted.map(|promoted| crate::help::view_root_fields(spec, promoted, view));
+    let carried_flag_table = carried.as_ref().map(|(c, _)| c.flag_table());
+    let carried_meta_table = carried
+        .as_ref()
+        .zip(carried_flag_table.as_ref())
+        .map(|((c, _), ft)| c.meta_table(ft));
+    let mut projected_meta_tables: Vec<&FlagMetaTable<'_>> = Vec::new();
     if let Some(promoted) = promoted {
-        let (flags, groups) = crate::help::view_root_fields(spec, promoted, view);
-        projected_flags = flags;
-        projected_groups = groups;
+        if let Some(cmt) = carried_meta_table.as_ref().filter(|t| !t.metas.is_empty()) {
+            projected_meta_tables.push(cmt);
+        }
+        projected_meta_tables.extend_from_slice(promoted.flag_meta_tables);
     }
+    let projected_groups = carried.as_ref().map(|(_, g)| g.as_slice()).unwrap_or(&[]);
     let projected_root = promoted.map(|promoted| CommandMeta {
-        flags: &projected_flags,
-        groups: &projected_groups,
+        flag_meta_tables: &projected_meta_tables,
+        groups: projected_groups,
         ..*promoted
     });
     if let (Some(promoted), Some(root), Some((names, chain))) =
@@ -1146,7 +1156,7 @@ fn describe(
         | Error::VarTooFew { name, .. }
         | Error::VarTooMany { name, .. } => shown(here, name),
         Error::InvalidValue(invalid) => shown(here, invalid.name),
-        Error::ArgRequiresDoubleDash { arg } => shown(here, arg.name),
+        Error::ArgRequiresDoubleDash { arg } => shown(here, arg.name()),
         _ => String::new(),
     };
 
@@ -1244,22 +1254,32 @@ fn describe(
         Error::MissingFlagValue { flag } => {
             with_usage = false;
             let mut short = [0; 4];
-            let (dashes, spelled): (&str, &str) = if let Some(long) = flag.longs.first() {
+            let (dashes, spelled): (&str, &str) = if let Some(long) = flag.longs().first() {
                 ("--", long)
-            } else if let Some(first) = flag.shorts.first() {
+            } else if let Some(first) = flag.shorts().first() {
                 ("-", (*first as char).encode_utf8(&mut short))
             } else {
-                ("", flag.name)
+                ("", flag.name())
             };
-            let value = here
-                .and_then(|meta| {
-                    meta.flags
-                        .iter()
-                        .find(|m| core::ptr::eq(m.flag, *flag))
-                        .and_then(|m| m.value_name)
+            let value = chain
+                .iter()
+                .rev()
+                .find_map(|meta| meta.flags().find(|m| m.flag().ptr_eq(*flag)))
+                .or_else(|| {
+                    // For an executable view, carried root globals live in a copied table on
+                    // `spec.root` rather than the canonical static `FlagTable`, so match on
+                    // `spec.root` using full flag identity (not `key` alone, which can repeat
+                    // across separate commands).
+                    spec.root.flags().find(|m| {
+                        m.flag().key() == flag.key()
+                            && m.flag().name() == flag.name()
+                            && m.flag().longs() == flag.longs()
+                            && m.flag().shorts() == flag.shorts()
+                    })
                 })
-                .unwrap_or(flag.name);
-            let (template, joint) = if flag.require_equals {
+                .and_then(|m| m.value_name())
+                .unwrap_or(flag.name());
+            let (template, joint) = if flag.require_equals() {
                 (
                     "equal sign is needed when assigning values to '\u{1}'",
                     "=<",
@@ -1426,10 +1446,10 @@ fn describe(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::spec::{ArgMeta, FlagMeta};
-    use crate::{Arg, Flag};
+    use crate::spec::{ArgExtra, ArgMetaDef, ArgMetaTable, FlagMetaDef, FlagMetaTable};
+    use crate::{ArgDef, ArgRef, ArgTable, FlagDef, FlagRef, FlagTable};
 
-    static FORCE: Flag = Flag {
+    static FORCE_TABLE: FlagTable<'static> = crate::flag_table![FlagDef {
         key: 1,
         name: "force",
         longs: &["force"],
@@ -1437,76 +1457,153 @@ mod tests {
         // A negation, because a flag's spellings are not only its `longs` and the parser takes
         // this one — so a suggestion that cannot offer it is offering less than the CLI accepts.
         negate: Some("no-force"),
-        ..Flag::BOOL
-    };
-    static JOBS: Flag = Flag {
+        ..FlagDef::BOOL
+    }];
+    static FORCE: FlagRef<'static> = FlagRef::new(&FORCE_TABLE, 0);
+    static FORCE_META: FlagMetaTable<'static> = crate::flag_meta_table!(
+        &FORCE_TABLE,
+        [FlagMetaDef {
+            help: Some("Force it"),
+            ..FlagMetaDef::EMPTY
+        }]
+    );
+
+    static JOBS_TABLE: FlagTable<'static> = crate::flag_table![FlagDef {
         key: 2,
         name: "jobs",
         longs: &["jobs"],
-        ..Flag::VALUE
+        ..FlagDef::VALUE
+    }];
+    static JOBS: FlagRef<'static> = FlagRef::new(&JOBS_TABLE, 0);
+    static JOBS_META: FlagMetaTable<'static> = crate::flag_meta_table!(
+        &JOBS_TABLE,
+        [FlagMetaDef {
+            help: Some("How many"),
+            value_name: Some("JOBS"),
+            ..FlagMetaDef::EMPTY
+        }]
+    );
+
+    static USE_ARGS: ArgTable<'static> = crate::arg_table![
+        ArgDef {
+            key: 3,
+            name: "TOOL",
+            ..ArgDef::REQUIRED
+        },
+        // Variadic and choice-bearing, so "which value was refused" has a wrong answer available.
+        ArgDef {
+            key: 7,
+            name: "SHELLS",
+            ..ArgDef::VAR
+        },
+    ];
+    static SHELLS: ArgRef<'static> = ArgRef::new(&USE_ARGS, 1);
+    static SHELLS_EXTRA: ArgExtra<'static> = ArgExtra {
+        choices: &["bash", "zsh"],
+        ..ArgExtra::EMPTY
     };
-    static TOOL: Arg = Arg {
-        key: 3,
-        name: "TOOL",
-        ..Arg::REQUIRED
-    };
-    /// Variadic and choice-bearing, so "which value was refused" has a wrong answer available.
-    static SHELLS: Arg = Arg {
-        key: 7,
-        name: "SHELLS",
-        ..Arg::VAR
-    };
+    static USE_ARG_METAS: ArgMetaTable<'static> = crate::arg_meta_table!(
+        &USE_ARGS,
+        [
+            ArgMetaDef {
+                help: Some("Which tool"),
+                required: true,
+                ..ArgMetaDef::EMPTY
+            },
+            ArgMetaDef {
+                help: Some("Which shells"),
+                required: false,
+                extra: Some(&SHELLS_EXTRA),
+                ..ArgMetaDef::EMPTY
+            },
+        ]
+    );
+
     static USE: Command = Command {
         name: "use",
-        flags: &[&FORCE, &JOBS],
-        args: &[&TOOL, &SHELLS],
+        flag_tables: &[&FORCE_TABLE, &JOBS_TABLE],
+        arg_tables: &[&USE_ARGS],
         ..Command::EMPTY
     };
-    static QUIET: Flag = Flag {
-        key: 4,
-        name: "quiet",
-        longs: &["quiet"],
-        global: true,
-        ..Flag::BOOL
-    };
+
     /// A second command close to the same typo, so the plural wording is reachable.
-    static LOCAL: Flag = Flag {
+    static LOCAL_TABLE: FlagTable<'static> = crate::flag_table![FlagDef {
         key: 5,
         name: "local",
         longs: &["local"],
         global: true,
-        ..Flag::BOOL
-    };
+        ..FlagDef::BOOL
+    }];
+    static LOCAL_META: FlagMetaTable<'static> = crate::flag_meta_table!(
+        &LOCAL_TABLE,
+        [FlagMetaDef {
+            help: Some("Only this checkout"),
+            ..FlagMetaDef::EMPTY
+        }]
+    );
     static USER: Command = Command {
         name: "user",
-        flags: &[&LOCAL],
+        flag_tables: &[&LOCAL_TABLE],
         ..Command::EMPTY
     };
-    /// Declared on the root and *not* global, so it belongs to the root alone.
-    static SETUP: Flag = Flag {
-        key: 6,
-        name: "setup",
-        longs: &["setup"],
-        ..Flag::BOOL
-    };
+
     /// `--`-only, the shape of `mise exec -- <command>`. A command whose job is to collect a
     /// command line is the one case where a flag it does not know may still have been meant as
     /// a value, which is what makes the separator tip worth printing next to a spelling.
-    static CMDLINE: Arg = Arg {
+    static CMDLINE_TABLE: ArgTable<'static> = crate::arg_table![ArgDef {
         key: 8,
         name: "COMMAND",
         double_dash: DoubleDash::Required,
-        ..Arg::VAR
-    };
+        ..ArgDef::VAR
+    }];
+    static CMDLINE: ArgRef<'static> = ArgRef::new(&CMDLINE_TABLE, 0);
+    static CMDLINE_META: ArgMetaTable<'static> = crate::arg_meta_table!(
+        &CMDLINE_TABLE,
+        [ArgMetaDef {
+            help: Some("What to run"),
+            required: true,
+            ..ArgMetaDef::EMPTY
+        }]
+    );
     static EXEC: Command = Command {
         name: "exec",
-        flags: &[&FORCE],
-        args: &[&CMDLINE],
+        flag_tables: &[&FORCE_TABLE],
+        arg_tables: &[&CMDLINE_TABLE],
         ..Command::EMPTY
     };
+
+    static ROOT_FLAGS: FlagTable<'static> = crate::flag_table![
+        FlagDef {
+            key: 4,
+            name: "quiet",
+            longs: &["quiet"],
+            global: true,
+            ..FlagDef::BOOL
+        },
+        // Declared on the root and *not* global, so it belongs to the root alone.
+        FlagDef {
+            key: 6,
+            name: "setup",
+            longs: &["setup"],
+            ..FlagDef::BOOL
+        },
+    ];
+    static ROOT_FLAG_METAS: FlagMetaTable<'static> = crate::flag_meta_table!(
+        &ROOT_FLAGS,
+        [
+            FlagMetaDef {
+                help: Some("Say less"),
+                ..FlagMetaDef::EMPTY
+            },
+            FlagMetaDef {
+                help: Some("Set things up"),
+                ..FlagMetaDef::EMPTY
+            },
+        ]
+    );
     static ROOT: Command = Command {
         name: "ex",
-        flags: &[&QUIET, &SETUP],
+        flag_tables: &[&ROOT_FLAGS],
         // `user` first, so the walk to `use` passes through it: a sibling that is visited on the
         // way is exactly what leaked into scope before.
         subcommands: &[&USER, &USE, &EXEC],
@@ -1515,76 +1612,26 @@ mod tests {
     static USE_META: CommandMeta = CommandMeta {
         cmd: &USE,
         about: Some("Use a tool"),
-        flags: &[
-            FlagMeta {
-                flag: &FORCE,
-                help: Some("Force it"),
-                ..FlagMeta::EMPTY
-            },
-            FlagMeta {
-                flag: &JOBS,
-                help: Some("How many"),
-                value_name: Some("JOBS"),
-                ..FlagMeta::EMPTY
-            },
-        ],
-        args: &[
-            ArgMeta {
-                arg: &TOOL,
-                help: Some("Which tool"),
-                required: true,
-                ..ArgMeta::EMPTY
-            },
-            ArgMeta {
-                arg: &SHELLS,
-                help: Some("Which shells"),
-                choices: &["bash", "zsh"],
-                required: false,
-                ..ArgMeta::EMPTY
-            },
-        ],
+        flag_meta_tables: &[&FORCE_META, &JOBS_META],
+        arg_meta_tables: &[&USE_ARG_METAS],
         ..CommandMeta::EMPTY
     };
     static USER_META: CommandMeta = CommandMeta {
         cmd: &USER,
         about: Some("Manage users"),
-        flags: &[FlagMeta {
-            flag: &LOCAL,
-            help: Some("Only this checkout"),
-            ..FlagMeta::EMPTY
-        }],
+        flag_meta_tables: &[&LOCAL_META],
         ..CommandMeta::EMPTY
     };
     static EXEC_META: CommandMeta = CommandMeta {
         cmd: &EXEC,
         about: Some("Run a command"),
-        flags: &[FlagMeta {
-            flag: &FORCE,
-            help: Some("Force it"),
-            ..FlagMeta::EMPTY
-        }],
-        args: &[ArgMeta {
-            arg: &CMDLINE,
-            help: Some("What to run"),
-            required: true,
-            ..ArgMeta::EMPTY
-        }],
+        flag_meta_tables: &[&FORCE_META],
+        arg_meta_tables: &[&CMDLINE_META],
         ..CommandMeta::EMPTY
     };
     static ROOT_META: CommandMeta = CommandMeta {
         cmd: &ROOT,
-        flags: &[
-            FlagMeta {
-                flag: &QUIET,
-                help: Some("Say less"),
-                ..FlagMeta::EMPTY
-            },
-            FlagMeta {
-                flag: &SETUP,
-                help: Some("Set things up"),
-                ..FlagMeta::EMPTY
-            },
-        ],
+        flag_meta_tables: &[&ROOT_FLAG_METAS],
         subcommands: &[&USER_META, &USE_META, &EXEC_META],
         ..CommandMeta::EMPTY
     };
@@ -1693,7 +1740,7 @@ mod tests {
             .iter()
             .map(|word| word.as_os_str())
             .collect::<Vec<_>>();
-        let error = Error::MissingFlagValue { flag: &JOBS };
+        let error = Error::MissingFlagValue { flag: JOBS };
         assert_eq!(
             report(&SPEC, &argv, &error).location,
             Some(ArgvSpan {
@@ -1716,7 +1763,7 @@ mod tests {
             .iter()
             .map(|word| word.as_os_str())
             .collect::<Vec<_>>();
-        let error = Error::MissingFlagValue { flag: &JOBS };
+        let error = Error::MissingFlagValue { flag: JOBS };
         assert_eq!(
             report(&SPEC, &argv, &error).location,
             Some(ArgvSpan {
@@ -1797,24 +1844,27 @@ mod tests {
 
     #[test]
     fn a_missing_group_lists_value_taking_members_completely() {
-        static FILE: Flag = Flag {
+        static FILE_TABLE: FlagTable<'static> = crate::flag_table![FlagDef {
             name: "file",
             longs: &["file"],
             takes_value: true,
-            ..Flag::BOOL
-        };
+            ..FlagDef::BOOL
+        }];
+        static FILE_META: FlagMetaTable<'static> = crate::flag_meta_table!(
+            &FILE_TABLE,
+            [FlagMetaDef {
+                value_name: Some("PATH"),
+                ..FlagMetaDef::EMPTY
+            }]
+        );
         static ROOT: Command = Command {
             name: "grouped",
-            flags: &[&FILE],
+            flag_tables: &[&FILE_TABLE],
             ..Command::EMPTY
         };
         static META: CommandMeta = CommandMeta {
             cmd: &ROOT,
-            flags: &[FlagMeta {
-                flag: &FILE,
-                value_name: Some("PATH"),
-                ..FlagMeta::EMPTY
-            }],
+            flag_meta_tables: &[&FILE_META],
             ..CommandMeta::EMPTY
         };
         static SPEC: Spec = Spec {
@@ -1915,7 +1965,7 @@ mod tests {
         // No usage block: the shape of the command line was right, one value was missing — which
         // is the distinction clap draws too.
         assert_eq!(
-            rendered(&["use"], Error::MissingFlagValue { flag: &JOBS }),
+            rendered(&["use"], Error::MissingFlagValue { flag: JOBS }),
             "error: a value is required for '--jobs <JOBS>' but none was supplied\n\
              \n\
              For more information, try '--help'.\n"
@@ -2037,7 +2087,7 @@ mod tests {
             "{message}"
         );
 
-        let message = rendered(&["use"], Error::ArgRequiresDoubleDash { arg: &SHELLS });
+        let message = rendered(&["use"], Error::ArgRequiresDoubleDash { arg: SHELLS });
         assert!(
             message.contains("'[SHELLS]…' can only be given"),
             "{message}"
@@ -2477,13 +2527,14 @@ mod tests {
     /// whole of each, so a change to how the text is assembled cannot move a space, a newline, or
     /// an escape code without failing. Escapes are shown as `^[` to keep the expectation readable.
     fn every_shape(style: Style) -> String {
-        static EQUALS: Flag = Flag {
+        static EQUALS_TABLE: FlagTable<'static> = crate::flag_table![FlagDef {
             key: 9,
             name: "mode",
             longs: &["mode"],
             require_equals: true,
-            ..Flag::VALUE
-        };
+            ..FlagDef::VALUE
+        }];
+        let equals = FlagRef::new(&EQUALS_TABLE, 0);
         let cases: Vec<(&[&str], Error<'static, 'static>)> = vec![
             (&["use"], Error::UnknownFlag { token: b"--fore" }),
             (&["use"], Error::UnknownFlag { token: b"--zzz" }),
@@ -2497,9 +2548,9 @@ mod tests {
             (&["use"], Error::SubcommandConflict { subcommand: &USE }),
             (&["use"], Error::MissingRequired { name: "TOOL" }),
             (&["use"], Error::DuplicateFlag { name: "jobs" }),
-            (&["use"], Error::MissingFlagValue { flag: &JOBS }),
-            (&["use"], Error::MissingFlagValue { flag: &FORCE }),
-            (&["use"], Error::MissingFlagValue { flag: &EQUALS }),
+            (&["use"], Error::MissingFlagValue { flag: JOBS }),
+            (&["use"], Error::MissingFlagValue { flag: FORCE }),
+            (&["use"], Error::MissingFlagValue { flag: equals }),
             (
                 &["use", "tool", "bash", "zssh"],
                 Error::InvalidChoice {
@@ -2552,7 +2603,7 @@ mod tests {
                     got: 3,
                 },
             ),
-            (&["exec"], Error::ArgRequiresDoubleDash { arg: &CMDLINE }),
+            (&["exec"], Error::ArgRequiresDoubleDash { arg: CMDLINE }),
             (&["use"], Error::TooDeep),
         ];
         let mut all = String::new();
@@ -2996,4 +3047,94 @@ For more information, try '^[[1m--help^[[0m'.
 For more information, try '^[[1m--help^[[0m'.
 ----
 "#;
+
+    #[test]
+    fn view_missing_flag_value_preserves_custom_value_name() {
+        static ROOT_FLAGS: FlagTable<'static> = crate::flag_table![FlagDef {
+            key: 42,
+            name: "config",
+            longs: &["config"],
+            global: true,
+            ..FlagDef::VALUE
+        }];
+        static ROOT_FLAG_METAS: FlagMetaTable<'static> = crate::flag_meta_table!(
+            &ROOT_FLAGS,
+            [FlagMetaDef {
+                value_name: Some("PATH"),
+                ..FlagMetaDef::EMPTY
+            }]
+        );
+        static SUB_FLAGS: FlagTable<'static> = crate::flag_table![FlagDef {
+            key: 42,
+            name: "format",
+            longs: &["format"],
+            ..FlagDef::VALUE
+        }];
+        static SUB_FLAG_METAS: FlagMetaTable<'static> = crate::flag_meta_table!(
+            &SUB_FLAGS,
+            [FlagMetaDef {
+                value_name: Some("FMT"),
+                ..FlagMetaDef::EMPTY
+            }]
+        );
+        static SUB: Command<'static> = Command {
+            name: "sub",
+            flag_tables: &[&SUB_FLAGS],
+            ..Command::EMPTY
+        };
+        static TOOL: Command<'static> = Command {
+            name: "tool",
+            subcommands: &[&SUB],
+            ..Command::EMPTY
+        };
+        static ROOT: Command<'static> = Command {
+            name: "app",
+            flag_tables: &[&ROOT_FLAGS],
+            subcommands: &[&TOOL],
+            ..Command::EMPTY
+        };
+        static SUB_META: CommandMeta<'static> = CommandMeta {
+            cmd: &SUB,
+            flag_meta_tables: &[&SUB_FLAG_METAS],
+            ..CommandMeta::EMPTY
+        };
+        static TOOL_META: CommandMeta<'static> = CommandMeta {
+            cmd: &TOOL,
+            subcommands: &[&SUB_META],
+            ..CommandMeta::EMPTY
+        };
+        static ROOT_META: CommandMeta<'static> = CommandMeta {
+            cmd: &ROOT,
+            flag_meta_tables: &[&ROOT_FLAG_METAS],
+            subcommands: &[&TOOL_META],
+            ..CommandMeta::EMPTY
+        };
+        static SPEC: Spec<'static> = Spec {
+            root: &ROOT_META,
+            ..Spec::EMPTY
+        };
+        let view = ViewMeta {
+            id: "tool-view",
+            name: "tool-view",
+            bin: "tool-view",
+            root: "tool",
+            all_globals: false,
+            globals: &["--config"],
+        };
+        let argv = ["tool", "--config"].map(std::ffi::OsStr::new);
+        let err = Error::MissingFlagValue {
+            flag: ROOT.flags().next().expect("root flag"),
+        };
+        let rendered = render_view(&SPEC, &argv, &err, Style::PLAIN, &view);
+        assert!(
+            rendered.contains("--config <PATH>"),
+            "view error should preserve value_name <PATH>, got:\n{rendered}"
+        );
+        let sub_argv = ["tool", "sub", "--config"].map(std::ffi::OsStr::new);
+        let sub_rendered = render_view(&SPEC, &sub_argv, &err, Style::PLAIN, &view);
+        assert!(
+            sub_rendered.contains("--config <PATH>"),
+            "nested view subcommand must not steal value_name from reused key <FMT>, got:\n{sub_rendered}"
+        );
+    }
 }
