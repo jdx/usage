@@ -5060,8 +5060,18 @@ pub fn parse_args_from<'v, T>(argv: &[&'v OsStr]) -> Result<T, crate::Error<'sta
 where
     T: CommandArgs,
 {
+    T::parse_args_from(argv)
+}
+
+#[doc(hidden)]
+pub fn parse_args_from_with_features<'v, T, const FEATURES: u32>(
+    argv: &[&'v OsStr],
+) -> Result<T, crate::Error<'static, 'v>>
+where
+    T: CommandArgs,
+{
     let mut partial = T::start();
-    let mut parser = crate::Parser::new(T::COMMAND, argv);
+    let mut parser = crate::Parser::<FEATURES>::with_features(T::COMMAND, argv);
     while let Some(event) = parser.next_event() {
         let event = event?;
         if let crate::Event::Flag { flag, .. } = &event {
@@ -5132,6 +5142,14 @@ pub trait CommandArgs: Sized {
 
     /// The metadata for this command.
     const META: &'static CommandMeta<'static>;
+
+    /// Compile-time [`Parser`](crate::Parser) feature mask needed by this command tree.
+    const PARSER_FEATURES: u32 = crate::PARSER_FEATURES_ALL;
+
+    #[doc(hidden)]
+    fn parse_args_from<'v>(argv: &[&'v OsStr]) -> Result<Self, crate::Error<'static, 'v>> {
+        parse_args_from_with_features::<Self, { crate::PARSER_FEATURES_ALL }>(argv)
+    }
 
     /// A partial with any declared defaults already in place.
     ///
@@ -5577,6 +5595,9 @@ pub trait Subcommands: Sized {
 
     /// The metadata for the variants, in the same order.
     const METAS: &'static [&'static CommandMeta<'static>];
+
+    /// Compile-time [`Parser`](crate::Parser) feature mask needed across all variants.
+    const PARSER_FEATURES: u32 = crate::PARSER_FEATURES_ALL;
 
     /// Whether one of these variants is an [`external_subcommand`](Command::external_subcommand).
     const HAS_EXTERNAL: bool = false;

@@ -275,6 +275,20 @@ pub mod warn;
 
 pub use run::{Run, RunAsync, RunAsyncWith, RunWith};
 
+/// Enable [`Command::default_subcommand_flags`] lookahead routing in [`Parser`].
+pub const PARSER_FEATURE_DEFAULT_FLAG_ROUTE: u32 = 1 << 0;
+/// Enable sigil-prefixed positional argument matching in [`Parser`].
+pub const PARSER_FEATURE_SIGIL_ARGS: u32 = 1 << 1;
+/// Enable repeatable [`Clause`] parsing in [`Parser`].
+pub const PARSER_FEATURE_CLAUSES: u32 = 1 << 2;
+/// Enable [`Command::allow_missing_positional`] lookahead in [`Parser`].
+pub const PARSER_FEATURE_ALLOW_MISSING_POSITIONAL: u32 = 1 << 3;
+/// Every compile-time [`Parser`] behaviour enabled — the default parameter for [`Parser`].
+pub const PARSER_FEATURES_ALL: u32 = PARSER_FEATURE_DEFAULT_FLAG_ROUTE
+    | PARSER_FEATURE_SIGIL_ARGS
+    | PARSER_FEATURE_CLAUSES
+    | PARSER_FEATURE_ALLOW_MISSING_POSITIONAL;
+
 /// How deep a command tree this parser will descend.
 ///
 /// The ancestor chain is kept in a fixed-size array so that a parse allocates
@@ -1160,7 +1174,17 @@ pub(crate) fn find_named<'t>(cmd: &'t Command<'t>, name: &[u8]) -> Option<&'t Co
 /// [`Error::Help`] and [`Error::Version`] are not failures and must be handled before this.
 #[cfg(feature = "diagnostics")]
 pub fn render_failure(spec: &spec::Spec<'_>, argv: &[&OsStr], error: &Error<'_, '_>) -> String {
-    diagnostic::render(spec, argv, error, diagnostic::Style::auto())
+    __usage_render_failure::<PARSER_FEATURES_ALL>(spec, argv, error)
+}
+
+#[cfg(feature = "diagnostics")]
+#[doc(hidden)]
+pub fn __usage_render_failure<const FEATURES: u32>(
+    spec: &spec::Spec<'_>,
+    argv: &[&OsStr],
+    error: &Error<'_, '_>,
+) -> String {
+    diagnostic::render_with_features::<FEATURES>(spec, argv, error, diagnostic::Style::auto())
 }
 
 /// A parse failure, never coloured.
@@ -1188,7 +1212,24 @@ pub fn render_failure_view<'a>(
     error: &Error<'_, '_>,
     view: &'a spec::ViewMeta<'a>,
 ) -> String {
-    diagnostic::render_view(spec, argv, error, diagnostic::Style::auto(), view)
+    __usage_render_failure_view::<PARSER_FEATURES_ALL>(spec, argv, error, view)
+}
+
+#[cfg(feature = "diagnostics")]
+#[doc(hidden)]
+pub fn __usage_render_failure_view<'a, const FEATURES: u32>(
+    spec: &'a spec::Spec<'a>,
+    argv: &[&OsStr],
+    error: &Error<'_, '_>,
+    view: &'a spec::ViewMeta<'a>,
+) -> String {
+    diagnostic::render_view_with_features::<FEATURES>(
+        spec,
+        argv,
+        error,
+        diagnostic::Style::auto(),
+        view,
+    )
 }
 
 /// What a caller should print for a parse failure, without the renderer that makes it readable.
@@ -1197,6 +1238,16 @@ pub fn render_failure_view<'a>(
 /// this is what a parser-only build asked for, and it still says which error it was.
 #[cfg(all(feature = "spec", not(feature = "diagnostics")))]
 pub fn render_failure(spec: &spec::Spec<'_>, argv: &[&OsStr], error: &Error<'_, '_>) -> String {
+    __usage_render_failure::<PARSER_FEATURES_ALL>(spec, argv, error)
+}
+
+#[cfg(all(feature = "spec", not(feature = "diagnostics")))]
+#[doc(hidden)]
+pub fn __usage_render_failure<const FEATURES: u32>(
+    spec: &spec::Spec<'_>,
+    argv: &[&OsStr],
+    error: &Error<'_, '_>,
+) -> String {
     let _ = (spec, argv);
     ::std::format!("error: {error:?}\n")
 }
@@ -1219,6 +1270,17 @@ pub fn render_failure_view(
     error: &Error<'_, '_>,
     view: &spec::ViewMeta<'_>,
 ) -> String {
+    __usage_render_failure_view::<PARSER_FEATURES_ALL>(spec, argv, error, view)
+}
+
+#[cfg(all(feature = "spec", not(feature = "diagnostics")))]
+#[doc(hidden)]
+pub fn __usage_render_failure_view<const FEATURES: u32>(
+    spec: &spec::Spec<'_>,
+    argv: &[&OsStr],
+    error: &Error<'_, '_>,
+    view: &spec::ViewMeta<'_>,
+) -> String {
     let _ = (spec, argv, view);
     ::std::format!("error: {error:?}\n")
 }
@@ -1235,7 +1297,7 @@ pub fn render_failure_view(
 /// the tables differ. `all_argv` includes argv0, which a view's route needs; `argv` does not.
 #[cfg(feature = "spec")]
 #[doc(hidden)]
-pub fn __usage_exit_on_error(
+pub fn __usage_exit_on_error<const FEATURES: u32>(
     error: Error<'_, '_>,
     spec: &spec::Spec<'_>,
     root: &Command<'_>,
@@ -1256,8 +1318,8 @@ pub fn __usage_exit_on_error(
         Error::HelpAll { cmd } => (help::Page::All, false, cmd),
         error => {
             let failure = match view {
-                Some(view) => render_failure_view(spec, all_argv, &error, view),
-                None => render_failure(spec, argv, &error),
+                Some(view) => __usage_render_failure_view::<FEATURES>(spec, all_argv, &error, view),
+                None => __usage_render_failure::<FEATURES>(spec, argv, &error),
             };
             __usage_eprint(format_args!("{failure}"));
             __usage_process_exit(2);
@@ -1269,8 +1331,10 @@ pub fn __usage_exit_on_error(
         help::Style::auto()
     };
     let page = match view {
-        Some(view) => help::page_view(spec, root, all_argv, cmd, view, want, style),
-        None => help::page(spec, root, argv, cmd, want, style),
+        Some(view) => {
+            help::page_view_with_features::<FEATURES>(spec, root, all_argv, cmd, view, want, style)
+        }
+        None => help::page_with_features::<FEATURES>(spec, root, argv, cmd, want, style),
     };
     // `None` is only reachable if the command came from another CLI's tables.
     if let Some(page) = page {
@@ -1863,8 +1927,9 @@ pub fn bind_push_split(slot: &mut Vec<Vec<u8>>, value: Option<&[u8]>, delimiter:
 /// [`Command::default_subcommand_flags`] adds a read-only lookahead before binding
 /// to choose an implicit command boundary.
 ///
-/// Created with [`Parser::new`] and driven with [`Parser::next_event`].
-pub struct Parser<'t, 'a, 'v> {
+/// Created with [`Parser::new`] (or [`Parser::with_features`] to strip unused grammar paths at
+/// compile time) and driven with [`Parser::next_event`].
+pub struct Parser<'t, 'a, 'v, const FEATURES: u32 = PARSER_FEATURES_ALL> {
     argv: &'a [&'v OsStr],
     /// Index of the next token to read.
     pos: usize,
@@ -1875,7 +1940,7 @@ pub struct Parser<'t, 'a, 'v> {
     root: &'t Command<'t>,
     /// The executable projection being parsed, if argv0 selected one.
     #[cfg(feature = "spec")]
-    view: Option<&'t spec::ViewMeta<'t>>,
+    view: Option<&'a spec::ViewMeta<'a>>,
     /// What an unrecognized flag-like token means in the command currently in scope.
     ///
     /// Carried rather than looked up, because it is inherited: a command that states
@@ -1958,17 +2023,29 @@ pub struct Parser<'t, 'a, 'v> {
     pending_clause_boundary: ::core::option::Option<&'t Clause<'t>>,
 }
 
-impl<'t: 'v, 'a, 'v> Parser<'t, 'a, 'v> {
+impl<'t: 'v, 'a, 'v> Parser<'t, 'a, 'v, PARSER_FEATURES_ALL> {
     /// Begin parsing `argv` against `root`.
     ///
     /// `argv` excludes the program name.
     pub fn new(root: &'t Command<'t>, argv: &'a [&'v OsStr]) -> Self {
+        Self::with_features(root, argv)
+    }
+}
+
+impl<'t: 'v, 'a, 'v, const FEATURES: u32> Parser<'t, 'a, 'v, FEATURES> {
+    /// Begin parsing `argv` against `root` with a compile-time feature mask (`PARSER_FEATURE_*`).
+    ///
+    /// `argv` excludes the program name. Features whose bit is clear are constant-folded away.
+    pub fn with_features(root: &'t Command<'t>, argv: &'a [&'v OsStr]) -> Self {
         Self::with_action_errors(root, argv, true)
     }
 
-    /// Begin a non-executing parse for completion walking.
+    /// Begin a non-executing parse for completion walking with a compile-time feature mask.
     #[cfg(feature = "complete")]
-    pub(crate) fn for_completion(root: &'t Command<'t>, argv: &'a [&'v OsStr]) -> Self {
+    pub(crate) fn for_completion_with_features(
+        root: &'t Command<'t>,
+        argv: &'a [&'v OsStr],
+    ) -> Self {
         let mut parser = Self::with_action_errors(root, argv, false);
         parser.completing = true;
         parser
@@ -2018,7 +2095,7 @@ impl<'t: 'v, 'a, 'v> Parser<'t, 'a, 'v> {
             help_span: (0, 0),
             pending_clause_boundary: ::core::option::Option::None,
         };
-        if root.default_subcommand_flags {
+        if (FEATURES & PARSER_FEATURE_DEFAULT_FLAG_ROUTE) != 0 && root.default_subcommand_flags {
             parser.default_flag_at = parser.default_flag_route();
         }
         parser
@@ -2035,7 +2112,8 @@ impl<'t: 'v, 'a, 'v> Parser<'t, 'a, 'v> {
             let scope = if at.is_some() { default } else { self.cmd };
             if token == b"--"
                 || token == b"-"
-                || scope.clause.is_some_and(|c| c.separator == Some(token))
+                || ((FEATURES & PARSER_FEATURE_CLAUSES) != 0
+                    && scope.clause.is_some_and(|c| c.separator == Some(token)))
             {
                 return at;
             }
@@ -2109,8 +2187,10 @@ impl<'t: 'v, 'a, 'v> Parser<'t, 'a, 'v> {
             i += 1;
             if let Some(flag) = value_flag {
                 let scope = if at.is_some() { default } else { self.cmd };
-                let is_separator =
-                    |next: &[u8]| scope.clause.is_some_and(|c| c.separator == Some(next));
+                let is_separator = |next: &[u8]| {
+                    (FEATURES & PARSER_FEATURE_CLAUSES) != 0
+                        && scope.clause.is_some_and(|c| c.separator == Some(next))
+                };
                 let first = if let Some(value) = attached {
                     Some(value)
                 } else if !flag.require_equals {
@@ -2166,7 +2246,7 @@ impl<'t: 'v, 'a, 'v> Parser<'t, 'a, 'v> {
 
     /// Restrict inherited root globals to those carried by an executable view.
     #[cfg(feature = "spec")]
-    pub fn with_view(mut self, view: &'t spec::ViewMeta<'t>) -> Self {
+    pub fn with_view(mut self, view: &'a spec::ViewMeta<'a>) -> Self {
         self.view = Some(view);
         self
     }
@@ -2335,7 +2415,10 @@ impl<'t: 'v, 'a, 'v> Parser<'t, 'a, 'v> {
     }
 
     fn step(&mut self) -> Option<Result<Event<'t, 'a, 'v>, Error<'t, 'v>>> {
-        if self.default_flag_at == Some(self.pos) && self.bundle.is_empty() {
+        if (FEATURES & PARSER_FEATURE_DEFAULT_FLAG_ROUTE) != 0
+            && self.default_flag_at == Some(self.pos)
+            && self.bundle.is_empty()
+        {
             self.default_flag_at = None;
             if let Some(default) = self.cmd.default_subcommand {
                 if self.cmd.args_conflicts_with_subcommands
@@ -2355,7 +2438,9 @@ impl<'t: 'v, 'a, 'v> Parser<'t, 'a, 'v> {
                 return Some(self.descend(default).map(|()| Event::Command(default)));
             }
         }
-        if let Some(clause) = self.pending_clause_boundary.take() {
+        if (FEATURES & PARSER_FEATURE_CLAUSES) != 0
+            && let Some(clause) = self.pending_clause_boundary.take()
+        {
             self.arg_pos = 0;
             self.arg_taken = 0;
             self.arg_filled = false;
@@ -2438,7 +2523,9 @@ impl<'t: 'v, 'a, 'v> Parser<'t, 'a, 'v> {
 
         // A clause separator remains syntax after an automatic positional stopped flags.
         // Only an explicit `--` protects a literal separator.
-        if let Some(clause) = self.clause_separator(token) {
+        if (FEATURES & PARSER_FEATURE_CLAUSES) != 0
+            && let Some(clause) = self.clause_separator(token)
+        {
             self.arg_pos = 0;
             self.arg_taken = 0;
             self.arg_filled = false;
@@ -2748,8 +2835,10 @@ impl<'t: 'v, 'a, 'v> Parser<'t, 'a, 'v> {
         }
     }
 
-    #[inline(never)]
     fn clause_separator(&self, token: &[u8]) -> Option<&'t Clause<'t>> {
+        if (FEATURES & PARSER_FEATURE_CLAUSES) == 0 {
+            return None;
+        }
         (!self.separator_seen)
             .then_some(self.cmd.clause)
             .flatten()
@@ -2925,10 +3014,11 @@ impl<'t: 'v, 'a, 'v> Parser<'t, 'a, 'v> {
         } else {
             self.advance_arg();
         }
-        if self
-            .cmd
-            .clause
-            .is_some_and(|clause| clause.separator.is_none() && self.next_arg().is_none())
+        if (FEATURES & PARSER_FEATURE_CLAUSES) != 0
+            && self
+                .cmd
+                .clause
+                .is_some_and(|clause| clause.separator.is_none() && self.next_arg().is_none())
         {
             self.pending_clause_boundary = self.cmd.clause;
         }
@@ -2997,13 +3087,20 @@ impl<'t: 'v, 'a, 'v> Parser<'t, 'a, 'v> {
 
     #[inline(never)]
     fn next_arg(&self) -> Option<&'t Arg<'t>> {
+        if (FEATURES & PARSER_FEATURE_SIGIL_ARGS) == 0 {
+            return self.current_args().get(self.arg_pos).copied();
+        }
         slice::after(self.current_args(), self.arg_pos)
             .iter()
             .find(|arg| arg.sigil.is_none())
             .copied()
     }
 
+    #[inline]
     fn skip_sigil_args(&mut self) {
+        if (FEATURES & PARSER_FEATURE_SIGIL_ARGS) == 0 {
+            return;
+        }
         while self
             .current_args()
             .get(self.arg_pos)
@@ -3013,8 +3110,9 @@ impl<'t: 'v, 'a, 'v> Parser<'t, 'a, 'v> {
         }
     }
 
+    #[inline]
     fn match_sigil_arg(&self, token: &[u8]) -> Option<(&'t Arg<'t>, &'t [u8])> {
-        if self.flags_stopped {
+        if (FEATURES & PARSER_FEATURE_SIGIL_ARGS) == 0 || self.flags_stopped {
             return None;
         }
         // The longest sigil that fits, the later declaration winning a tie, as `max_by_key`
@@ -3042,7 +3140,11 @@ impl<'t: 'v, 'a, 'v> Parser<'t, 'a, 'v> {
         best
     }
 
+    #[inline]
     fn current_args(&self) -> &'t [&'t Arg<'t>] {
+        if (FEATURES & PARSER_FEATURE_CLAUSES) == 0 {
+            return self.cmd.args;
+        }
         self.cmd
             .clause
             .map(|clause| clause.args)
@@ -3051,8 +3153,12 @@ impl<'t: 'v, 'a, 'v> Parser<'t, 'a, 'v> {
 
     /// Skip empty optional positionals when every remaining value is needed by a later
     /// required positional. This is clap's opt-in `allow_missing_positional` policy.
+    #[inline]
     fn reserve_for_required_positionals(&mut self) {
-        if !self.cmd.allow_missing_positional || self.arg_taken != 0 {
+        if (FEATURES & PARSER_FEATURE_ALLOW_MISSING_POSITIONAL) == 0
+            || !self.cmd.allow_missing_positional
+            || self.arg_taken != 0
+        {
             return;
         }
         loop {
@@ -3064,7 +3170,10 @@ impl<'t: 'v, 'a, 'v> Parser<'t, 'a, 'v> {
             }
             let required_after = slice::after(self.current_args(), self.arg_pos + 1)
                 .iter()
-                .filter(|arg| arg.required && arg.sigil.is_none())
+                .filter(|arg| {
+                    arg.required
+                        && ((FEATURES & PARSER_FEATURE_SIGIL_ARGS) == 0 || arg.sigil.is_none())
+                })
                 .count();
             if required_after == 0 {
                 return;
@@ -3177,7 +3286,8 @@ impl<'t: 'v, 'a, 'v> Parser<'t, 'a, 'v> {
 
     fn find_short(&self, byte: u8) -> Option<&'t Flag<'t>> {
         // Only the boundary token is shared. Later tokens use ordinary child/global scope.
-        if self.default_taken
+        if (FEATURES & PARSER_FEATURE_DEFAULT_FLAG_ROUTE) != 0
+            && self.default_taken
             && self.pos == self.default_bundle_end
             && let Some(flag) = self.ancestors[0].and_then(|parent| {
                 parent
@@ -5344,5 +5454,68 @@ mod tests {
         assert!(!is_spec_request(&DECLARES_IT, &request));
         // An alias selects a command just as its name does, so it wins here too.
         assert!(!is_spec_request(&ALIASES_IT, &request));
+    }
+
+    #[test]
+    fn parser_with_features_zero_parses_ordinary_flags_and_args() {
+        static FORCE: Flag = Flag {
+            key: 1,
+            name: "force",
+            longs: &["force"],
+            shorts: b"f",
+            ..Flag::BOOL
+        };
+        static FILE: Arg = Arg {
+            key: 2,
+            name: "file",
+            ..Arg::REQUIRED
+        };
+        static CMD: Command = Command {
+            name: "ex",
+            flags: &[&FORCE],
+            args: &[&FILE],
+            ..Command::EMPTY
+        };
+        let argv = ["-f", "a.txt"].map(OsStr::new);
+        let mut parser = Parser::<0>::with_features(&CMD, &argv);
+        assert!(matches!(
+            parser.next_event(),
+            Some(Ok(Event::Flag { flag, .. })) if flag.key == 1
+        ));
+        assert!(matches!(
+            parser.next_event(),
+            Some(Ok(Event::Arg { arg, value, .. })) if arg.key == 2 && value == b"a.txt"
+        ));
+        assert!(parser.next_event().is_none());
+    }
+
+    #[test]
+    fn parser_without_clauses_feature_accepts_separator_token_as_flag_value() {
+        static VALUE: Flag = Flag {
+            key: 1,
+            name: "value",
+            longs: &["value"],
+            ..Flag::VALUE
+        };
+        static CLAUSE: Clause = Clause {
+            key: 2,
+            name: "tasks",
+            separator: Some(b":::"),
+            flags: &[],
+            args: &[],
+        };
+        static CMD: Command = Command {
+            name: "ex",
+            flags: &[&VALUE],
+            clause: Some(&CLAUSE),
+            ..Command::EMPTY
+        };
+        let argv = ["--value", ":::"].map(OsStr::new);
+        let mut parser = Parser::<0>::with_features(&CMD, &argv);
+        assert!(matches!(
+            parser.next_event(),
+            Some(Ok(Event::Flag { flag, value: Some(b":::"), .. })) if flag.key == 1
+        ));
+        assert!(parser.next_event().is_none());
     }
 }

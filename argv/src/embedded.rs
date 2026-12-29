@@ -82,7 +82,17 @@ pub fn outcome<'v, T>(
     argv: &[&'v OsStr],
     parse_from: impl FnOnce(&[&'v OsStr]) -> Result<T, Error<'static, 'v>>,
 ) -> Outcome<T> {
-    outcome_with_styles(
+    __usage_outcome::<{ crate::PARSER_FEATURES_ALL }, T>(spec, root, argv, parse_from)
+}
+
+#[doc(hidden)]
+pub fn __usage_outcome<'v, const FEATURES: u32, T>(
+    spec: &Spec<'_>,
+    root: &Command<'_>,
+    argv: &[&'v OsStr],
+    parse_from: impl FnOnce(&[&'v OsStr]) -> Result<T, Error<'static, 'v>>,
+) -> Outcome<T> {
+    outcome_with_styles_and_features::<FEATURES, T>(
         spec,
         root,
         argv,
@@ -102,7 +112,20 @@ pub fn outcome_paletted<'v, T>(
     parse_from: impl FnOnce(&[&'v OsStr]) -> Result<T, Error<'static, 'v>>,
     palette: &'static Palette,
 ) -> Outcome<T> {
-    outcome_with_styles(
+    __usage_outcome_paletted::<{ crate::PARSER_FEATURES_ALL }, T>(
+        spec, root, argv, parse_from, palette,
+    )
+}
+
+#[doc(hidden)]
+pub fn __usage_outcome_paletted<'v, const FEATURES: u32, T>(
+    spec: &Spec<'_>,
+    root: &Command<'_>,
+    argv: &[&'v OsStr],
+    parse_from: impl FnOnce(&[&'v OsStr]) -> Result<T, Error<'static, 'v>>,
+    palette: &'static Palette,
+) -> Outcome<T> {
+    outcome_with_styles_and_features::<FEATURES, T>(
         spec,
         root,
         argv,
@@ -112,7 +135,26 @@ pub fn outcome_paletted<'v, T>(
     )
 }
 
+#[cfg(test)]
 fn outcome_with_styles<'v, T>(
+    spec: &Spec<'_>,
+    root: &Command<'_>,
+    argv: &[&'v OsStr],
+    parse_from: impl FnOnce(&[&'v OsStr]) -> Result<T, Error<'static, 'v>>,
+    stdout_style: Style,
+    stderr_style: Style,
+) -> Outcome<T> {
+    outcome_with_styles_and_features::<{ crate::PARSER_FEATURES_ALL }, T>(
+        spec,
+        root,
+        argv,
+        parse_from,
+        stdout_style,
+        stderr_style,
+    )
+}
+
+fn outcome_with_styles_and_features<'v, const FEATURES: u32, T>(
     spec: &Spec<'_>,
     root: &Command<'_>,
     argv: &[&'v OsStr],
@@ -136,7 +178,7 @@ fn outcome_with_styles<'v, T>(
             })
         }
         Err(Error::Help { cmd, long }) => Outcome::Exit(Exit {
-            text: help::page(
+            text: help::page_with_features::<FEATURES>(
                 spec,
                 root,
                 argv,
@@ -149,17 +191,33 @@ fn outcome_with_styles<'v, T>(
             code: 0,
         }),
         Err(Error::HelpAll { cmd }) => Outcome::Exit(Exit {
-            text: help::page(spec, root, argv, cmd, Page::All, stdout_style).unwrap_or_default(),
+            text: help::page_with_features::<FEATURES>(
+                spec,
+                root,
+                argv,
+                cmd,
+                Page::All,
+                stdout_style,
+            )
+            .unwrap_or_default(),
             stderr: false,
             code: 0,
         }),
         Err(Error::MissingArgsHelp { cmd }) => Outcome::Exit(Exit {
-            text: help::page(spec, root, argv, cmd, Page::Short, stderr_style).unwrap_or_default(),
+            text: help::page_with_features::<FEATURES>(
+                spec,
+                root,
+                argv,
+                cmd,
+                Page::Short,
+                stderr_style,
+            )
+            .unwrap_or_default(),
             stderr: true,
             code: 2,
         }),
         Err(error) => Outcome::Exit(Exit {
-            text: crate::render_failure(spec, argv, &error),
+            text: crate::__usage_render_failure::<FEATURES>(spec, argv, &error),
             stderr: true,
             code: 2,
         }),

@@ -1006,7 +1006,7 @@ pub fn emit(cli: &Cli) -> TokenStream {
                 #embedded_spec_request
                 #embedded_completion_request
                 #effective_spec
-                usage_argv::embedded::outcome(
+                usage_argv::embedded::__usage_outcome::<PARSER_FEATURES, _>(
                     __usage_spec,
                     Self::command(),
                     &__usage_refs,
@@ -1024,7 +1024,7 @@ pub fn emit(cli: &Cli) -> TokenStream {
                 #embedded_spec_request
                 #embedded_completion_request
                 #effective_spec
-                usage_argv::embedded::outcome_paletted(
+                usage_argv::embedded::__usage_outcome_paletted::<PARSER_FEATURES, _>(
                     __usage_spec,
                     Self::command(),
                     &__usage_refs,
@@ -1065,6 +1065,7 @@ pub fn emit(cli: &Cli) -> TokenStream {
             }
         }
     });
+    let parser_features = parser_features_expr(cli);
     quote! {
         #[doc(hidden)]
         #[allow(
@@ -1079,6 +1080,8 @@ pub fn emit(cli: &Cli) -> TokenStream {
         const _: () = {
             use #runtime as usage_argv;
             #validation_import
+
+            const PARSER_FEATURES: u32 = #parser_features;
 
             #flatten_checks
             #keys
@@ -1278,7 +1281,8 @@ pub fn emit(cli: &Cli) -> TokenStream {
                 partial: &mut Partial,
                 view: ::std::option::Option<&'static usage_argv::spec::ViewMeta<'static>>,
             ) -> ::std::result::Result<(), usage_argv::Error<'static, 'v>> {
-                let mut __usage_parser = usage_argv::Parser::new(command, argv);
+                let mut __usage_parser =
+                    usage_argv::Parser::<PARSER_FEATURES>::with_features(command, argv);
                 if let ::std::option::Option::Some(view) = view {
                     __usage_parser = __usage_parser.with_view(view);
                 }
@@ -1457,7 +1461,7 @@ pub fn emit(cli: &Cli) -> TokenStream {
                     error: &usage_argv::Error<'static, 'v>,
                 ) -> ::std::string::String {
                     #effective_spec
-                    usage_argv::render_failure(__usage_spec, argv, error)
+                    usage_argv::__usage_render_failure::<PARSER_FEATURES>(__usage_spec, argv, error)
                 }
 
                 /// This CLI's spec as KDL, which is what `usage g markdown|manpage`
@@ -1486,7 +1490,7 @@ pub fn emit(cli: &Cli) -> TokenStream {
                     #embedded_spec_request
                     #embedded_completion_request
                     #effective_spec
-                    usage_argv::embedded::outcome(
+                    usage_argv::embedded::__usage_outcome::<PARSER_FEATURES, _>(
                         __usage_spec,
                         Self::command(),
                         &__usage_refs,
@@ -1504,7 +1508,7 @@ pub fn emit(cli: &Cli) -> TokenStream {
                     #embedded_spec_request
                     #embedded_completion_request
                     #effective_spec
-                    usage_argv::embedded::outcome_paletted(
+                    usage_argv::embedded::__usage_outcome_paletted::<PARSER_FEATURES, _>(
                         __usage_spec,
                         Self::command(),
                         &__usage_refs,
@@ -1892,7 +1896,7 @@ pub fn emit(cli: &Cli) -> TokenStream {
                         );
                     }
                     #effective_spec
-                    usage_argv::__usage_exit_on_error(
+                    usage_argv::__usage_exit_on_error::<PARSER_FEATURES>(
                         __usage_error,
                         __usage_spec,
                         Self::command(),
@@ -2202,7 +2206,9 @@ fn completion_fns(cli: &Cli) -> (TokenStream, TokenStream) {
                         ::std::ffi::OsStr::new(__usage_program),
                     )
                 });
-            ::std::option::Option::Some(usage_argv::complete::__usage_answer_request(
+            ::std::option::Option::Some(usage_argv::complete::__usage_answer_request::<
+                PARSER_FEATURES,
+            >(
                 Self::spec(),
                 &request,
                 __usage_selected_view,
@@ -2307,6 +2313,48 @@ fn flag_table(i: usize, field: &Field) -> TokenStream {
             global: #global,
             action: #action,
         };
+    }
+}
+
+/// Compile-time [`usage_argv::Parser`] feature mask needed for a command and everything
+/// flattened or mounted beneath it.
+fn parser_features_expr(cli: &Cli) -> TokenStream {
+    let mut parts: Vec<TokenStream> = Vec::new();
+    if cli.default_subcommand_flags {
+        parts.push(quote!(usage_argv::PARSER_FEATURE_DEFAULT_FLAG_ROUTE));
+    }
+    if cli.allow_missing_positional {
+        parts.push(quote!(usage_argv::PARSER_FEATURE_ALLOW_MISSING_POSITIONAL));
+    }
+    if cli
+        .fields
+        .iter()
+        .any(|f| matches!(f.kind, Kind::Arg { sigil: Some(_), .. }))
+    {
+        parts.push(quote!(usage_argv::PARSER_FEATURE_SIGIL_ARGS));
+    }
+    if cli
+        .fields
+        .iter()
+        .any(|f| matches!(f.kind, Kind::Clause { .. }))
+    {
+        parts.push(quote!(usage_argv::PARSER_FEATURE_CLAUSES));
+    }
+    for field in &cli.fields {
+        match &field.kind {
+            Kind::Flatten { ty, .. } | Kind::Clause { ty, .. } => {
+                parts.push(quote!(<#ty as usage_argv::spec::CommandArgs>::PARSER_FEATURES));
+            }
+            Kind::Subcommand { ty, .. } => {
+                parts.push(quote!(<#ty as usage_argv::spec::Subcommands>::PARSER_FEATURES));
+            }
+            _ => {}
+        }
+    }
+    if parts.is_empty() {
+        quote!(0u32)
+    } else {
+        quote!(0u32 #(| #parts)*)
     }
 }
 
@@ -2523,10 +2571,10 @@ fn completer_tokens(
             let __usage_argv: ::std::vec::Vec<&::std::ffi::OsStr> =
                 usage_argv::__usage_borrow_words(&__usage_owned);
             let mut partial = <#owner as usage_argv::spec::CommandArgs>::start();
-            let mut parser = usage_argv::Parser::new(
-                __usage_command,
-                &__usage_argv,
-            );
+            // Keep all parser features enabled here: `command_for` can return a containing
+            // command that flattened this `Args` group and uses grammar features (such as
+            // clauses or sigils) not present on the declaring group alone.
+            let mut parser = usage_argv::Parser::new(__usage_command, &__usage_argv);
             // A line being completed is unfinished by definition, so an error means the grammar
             // ran out — the partial holds what was understood before that, which is the point.
             while let ::std::option::Option::Some(event) = parser.next_event() {
@@ -7143,6 +7191,7 @@ pub fn emit_args(cli: &Cli) -> TokenStream {
         .clone()
         .unwrap_or_else(|| quote!(::core::option::Option::None));
     let hide = cli.hide;
+    let parser_features = parser_features_expr(cli);
     quote! {
         #[doc(hidden)]
         #[allow(
@@ -7157,6 +7206,8 @@ pub fn emit_args(cli: &Cli) -> TokenStream {
         const _: () = {
             use #runtime as usage_argv;
             #validation_import
+
+            const PARSER_FEATURES: u32 = #parser_features;
 
             #flatten_checks
             #keys
@@ -7376,6 +7427,13 @@ pub fn emit_args(cli: &Cli) -> TokenStream {
                 const COMMAND: &'static usage_argv::Command<'static> = &COMMAND;
                 const META: &'static usage_argv::spec::CommandMeta<'static> =
                     &COMMAND_META;
+                const PARSER_FEATURES: u32 = PARSER_FEATURES;
+
+                fn parse_args_from<'v>(
+                    argv: &[&'v ::std::ffi::OsStr],
+                ) -> ::std::result::Result<Self, usage_argv::Error<'static, 'v>> {
+                    usage_argv::spec::parse_args_from_with_features::<Self, PARSER_FEATURES>(argv)
+                }
 
                 fn start() -> Self::Partial {
                     start()
@@ -8949,6 +9007,10 @@ pub fn emit_subcommands(subs: &Subcommands) -> TokenStream {
             }
         }
     });
+    let variant_parser_features = subs.variants.iter().filter(|v| !v.external).map(|v| {
+        let ty = &v.ty;
+        quote!(| <#ty as usage_argv::spec::CommandArgs>::PARSER_FEATURES)
+    });
     let view_bounds: Vec<_> = subs
         .variants
         .iter()
@@ -9002,6 +9064,7 @@ pub fn emit_subcommands(subs: &Subcommands) -> TokenStream {
                     &[#(#commands),*];
                 const METAS: &'static [&'static usage_argv::spec::CommandMeta<'static>] =
                     &[#(#metas),*];
+                const PARSER_FEATURES: u32 = 0 #(#variant_parser_features)*;
                 const HAS_EXTERNAL: bool = #has_external;
                 const EXTERNAL: ::std::option::Option<usize> = #external_const;
                 const VARIANT_OF: &'static [usize] = &[#(#variant_of),*];
