@@ -49,6 +49,16 @@ impl Display for KdlError {
 
 impl Error for KdlError {}
 
+#[cfg(feature = "jdx-err")]
+impl ::jdx_err::Diagnostic for KdlError {
+    fn related(&self) -> Vec<&dyn ::jdx_err::Diagnostic> {
+        self.diagnostics
+            .iter()
+            .map(|diagnostic| diagnostic as &dyn ::jdx_err::Diagnostic)
+            .collect()
+    }
+}
+
 #[cfg(feature = "miette")]
 impl ::miette::Diagnostic for KdlError {
     fn related<'a>(
@@ -87,6 +97,31 @@ impl Display for KdlDiagnostic {
 }
 
 impl Error for KdlDiagnostic {}
+
+#[cfg(feature = "jdx-err")]
+impl ::jdx_err::Diagnostic for KdlDiagnostic {
+    fn severity(&self) -> ::jdx_err::Severity {
+        match self.severity {
+            Severity::Error => ::jdx_err::Severity::Error,
+            Severity::Warning => ::jdx_err::Severity::Warning,
+            Severity::Advice => ::jdx_err::Severity::Advice,
+        }
+    }
+
+    fn help(&self) -> Option<std::borrow::Cow<'_, str>> {
+        self.help.as_deref().map(std::borrow::Cow::Borrowed)
+    }
+
+    fn labels(&self) -> Vec<::jdx_err::Label> {
+        vec![
+            ::jdx_err::Label::primary(
+                ::jdx_err::Span::new(self.span.offset(), self.span.len()),
+                self.label.as_deref().unwrap_or("here"),
+            )
+            .with_source(::jdx_err::Source::new("", self.input.as_str())),
+        ]
+    }
+}
 
 #[cfg(feature = "miette")]
 impl ::miette::Diagnostic for KdlDiagnostic {

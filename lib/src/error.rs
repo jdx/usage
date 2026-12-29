@@ -13,8 +13,9 @@ pub struct EnumParseError(pub String);
 /// arrived with groups, `ArgRequiresDoubleDash` with `double_dash` — and without this
 /// each one is a major release for everyone downstream.
 ///
-/// With the `miette` feature enabled, this implements `miette::Diagnostic` so applications can
-/// pass it directly to their existing miette reporter. The feature is disabled by default.
+/// With the `jdx-err` feature enabled, this implements `jdx_err::Diagnostic` so applications can
+/// pass it directly to their jdx-err reporter. With the `miette` feature enabled, this implements
+/// `miette::Diagnostic` for legacy miette reporters. Both features are disabled by default.
 #[derive(Error, Debug)]
 #[non_exhaustive]
 pub enum UsageErr {
@@ -205,6 +206,52 @@ impl UsageErr {
     }
 }
 
+#[cfg(feature = "jdx-err")]
+impl ::jdx_err::Diagnostic for UsageErr {
+    fn code(&self) -> Option<std::borrow::Cow<'_, str>> {
+        self.code_name().map(std::borrow::Cow::Borrowed)
+    }
+
+    fn labels(&self) -> Vec<::jdx_err::Label> {
+        match self {
+            Self::InvalidInput(message, span, source) => vec![
+                ::jdx_err::Label::primary(
+                    ::jdx_err::Span::new(span.offset(), span.len()),
+                    message.as_str(),
+                )
+                .with_source(::jdx_err::Source::new(
+                    source.name(),
+                    source.inner().as_str(),
+                )),
+            ],
+            Self::InvalidFlag {
+                reason,
+                span,
+                input,
+                ..
+            } => vec![
+                ::jdx_err::Label::primary(
+                    ::jdx_err::Span::new(span.offset(), span.len()),
+                    reason.as_str(),
+                )
+                .with_source(::jdx_err::Source::new("", input.as_str())),
+            ],
+            _ => Vec::new(),
+        }
+    }
+
+    fn related(&self) -> Vec<&dyn ::jdx_err::Diagnostic> {
+        match self {
+            Self::KdlError(error) => error
+                .diagnostics
+                .iter()
+                .map(|diagnostic| diagnostic as &dyn ::jdx_err::Diagnostic)
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+}
+
 #[cfg(feature = "miette")]
 impl ::miette::Diagnostic for UsageErr {
     fn code<'a>(&'a self) -> Option<Box<dyn std::fmt::Display + 'a>> {
@@ -277,6 +324,82 @@ mod tests {
                 .render()
                 .contains("usage::shell")
         );
+    }
+
+    #[cfg(feature = "jdx-err")]
+    #[test]
+    fn jdx_err_interop_preserves_diagnostic_metadata() {
+        use ::jdx_err::{Diagnostic, DiagnosticExt};
+
+        let shell_err = UsageErr::ShellError("failed".into());
+        assert_eq!(shell_err.code().as_deref(), Some("usage::shell"));
+        let report = shell_err.into_report();
+        assert_eq!(report.get_code(), Some("usage::shell"));
+
+        let file_err = UsageErr::FileError(
+            std::io::Error::new(std::io::ErrorKind::NotFound, "missing"),
+            "missing.kdl".into(),
+        );
+        assert_eq!(file_err.code().as_deref(), Some("usage::file"));
+
+        let invalid_input = UsageErr::InvalidInput(
+            "expected string".into(),
+            crate::miette::SourceSpan::from(5..10),
+            crate::miette::NamedSource::new("spec.kdl", "name 12345".into()),
+        );
+        let labels = invalid_input.labels();
+        assert_eq!(labels.len(), 1);
+        assert_eq!(labels[0].span, ::jdx_err::Span::new(5, 5));
+        assert_eq!(labels[0].message.as_deref(), Some("expected string"));
+        let src = labels[0].source.as_ref().expect("source attached");
+        assert_eq!(src.name(), "spec.kdl");
+        assert_eq!(src.text(), "name 12345");
+
+        let invalid_flag = UsageErr::InvalidFlag {
+            token: "--bad".into(),
+            reason: "unknown flag".into(),
+            span: crate::miette::SourceSpan::from(0..5),
+            input: "--bad".into(),
+        };
+        let labels = invalid_flag.labels();
+        assert_eq!(labels.len(), 1);
+        assert_eq!(labels[0].span, ::jdx_err::Span::new(0, 5));
+        assert_eq!(labels[0].message.as_deref(), Some("unknown flag"));
+        assert_eq!(
+            labels[0].source.as_ref().expect("source attached").text(),
+            "--bad"
+        );
+    }
+
+    #[cfg(feature = "jdx-err")]
+    #[test]
+    fn jdx_err_interop_preserves_kdl_syntax_diagnostics() {
+        use ::jdx_err::{Diagnostic, DiagnosticExt};
+
+        let source = "name broken\nflag --output {\n  arg \"unterminated\n}\n";
+        let error = source.parse::<crate::Spec>().unwrap_err();
+
+        let related = error.related();
+        assert!(!related.is_empty());
+        let first = related[0];
+        assert_eq!(first.severity(), ::jdx_err::Severity::Error);
+        assert!(
+            first
+                .help()
+                .as_deref()
+                .is_some_and(|h| h.contains("You can make a string multi-line"))
+        );
+        let labels = first.labels();
+        assert_eq!(labels.len(), 1);
+        assert_eq!(labels[0].message.as_deref(), Some("not quoted string"));
+        let src = labels[0].source.as_ref().expect("source attached");
+        assert_eq!(src.text(), source);
+        let loc = src.line_col(labels[0].span.offset);
+        assert_eq!(loc.line, 3);
+        assert_eq!(loc.column, 7);
+
+        let report = error.into_report();
+        assert!(!report.related_diagnostics().is_empty());
     }
 
     #[cfg(feature = "miette")]
