@@ -28,6 +28,7 @@ type Preprocess = Box<dyn Fn(&str) -> Result<String, String> + Send + Sync>;
 
 /// How to read a file's bytes into keys and values.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Format {
     #[cfg(feature = "toml")]
     Toml,
@@ -35,27 +36,8 @@ pub enum Format {
     Json,
     #[cfg(feature = "yaml")]
     Yaml,
-}
-
-/// The syntax a layer reads, which is a [`Format`] or one that enum has no variant for.
-///
-/// `Format` is public and exhaustive, so a variant added to it breaks a caller's `match`. KDL
-/// is named here until the next major release can add it there.
-#[derive(Debug, Copy, Clone)]
-enum Syntax {
-    Format(Format),
     #[cfg(feature = "kdl")]
     Kdl,
-}
-
-impl Syntax {
-    fn of(path: &Path) -> Option<Self> {
-        #[cfg(feature = "kdl")]
-        if path.extension().is_some_and(|extension| extension == "kdl") {
-            return Some(Self::Kdl);
-        }
-        Format::of(path).map(Self::Format)
-    }
 }
 
 /// Which XDG base directory a file lives under.
@@ -132,9 +114,6 @@ impl Format {
     /// A path with no extension, or one nobody claims, returns `None` — the caller names the
     /// format itself rather than a guess being made on its behalf. `.myclirc` is TOML in one
     /// CLI and YAML in another, and neither is discoverable from the name.
-    ///
-    /// `.kdl` returns `None` as well: [`FileLayer`] reads it with the `kdl` feature, but this
-    /// enum has no variant for it until the next major release.
     pub fn of(path: &Path) -> Option<Self> {
         match path.extension().and_then(|e| e.to_str()) {
             #[cfg(feature = "toml")]
@@ -145,6 +124,8 @@ impl Format {
             // file is `.yml` and the config next to it is `.yaml` as often as not.
             #[cfg(feature = "yaml")]
             Some("yaml") | Some("yml") => Some(Self::Yaml),
+            #[cfg(feature = "kdl")]
+            Some("kdl") => Some(Self::Kdl),
             _ => None,
         }
     }
@@ -158,7 +139,7 @@ impl Format {
 pub struct FileLayer {
     paths: Vec<PathBuf>,
     scopes: Vec<FileScope>,
-    syntax: Option<Syntax>,
+    format: Option<Format>,
     prefix: Option<String>,
     preprocess: Option<Preprocess>,
 }
@@ -169,7 +150,7 @@ impl FileLayer {
         Self {
             paths: vec![path.into()],
             scopes: vec![scope],
-            syntax: None,
+            format: None,
             prefix: None,
             preprocess: None,
         }
@@ -265,7 +246,7 @@ impl FileLayer {
         Self {
             paths,
             scopes,
-            syntax: None,
+            format: None,
             prefix: None,
             preprocess: None,
         }
@@ -341,7 +322,7 @@ impl FileLayer {
         Self {
             paths: found,
             scopes: vec![scope; found_len],
-            syntax: None,
+            format: None,
             prefix: None,
             preprocess: None,
         }
@@ -349,17 +330,7 @@ impl FileLayer {
 
     /// Read these files as `format`, whatever their names say.
     pub fn as_format(mut self, format: Format) -> Self {
-        self.syntax = Some(Syntax::Format(format));
-        self
-    }
-
-    /// Read these files as KDL, whatever their names say.
-    ///
-    /// A name ending in `.kdl` is read as KDL without this. It is a method of its own, rather
-    /// than a [`Format`] for [`as_format`](Self::as_format), until the next major release.
-    #[cfg(feature = "kdl")]
-    pub fn as_kdl(mut self) -> Self {
-        self.syntax = Some(Syntax::Kdl);
+        self.format = Some(format);
         self
     }
 
@@ -433,9 +404,9 @@ impl FileLayer {
             })?,
             None => text,
         };
-        let syntax =
-            self.syntax
-                .or_else(|| Syntax::of(path))
+        let format =
+            self.format
+                .or_else(|| Format::of(path))
                 .ok_or_else(|| LayerError::Unreadable {
                     source: path.display().to_string(),
                     why: "cannot tell what format this is; name it with `as_format`".to_string(),
@@ -454,18 +425,11 @@ impl FileLayer {
         // takes it, a union takes it, a `uint` refuses it and that refusal is the warning.
         let names_a_setting = |key: &str| ctx.registry().names_file_value(key);
         let prefix = self.prefix.as_deref();
-        let flat = match syntax {
-            #[cfg(any(feature = "toml", feature = "json", feature = "yaml"))]
-            Syntax::Format(format) => parse(format, &text, prefix, &names_a_setting),
-            // With only `kdl` there is no `Format` to have been given.
-            #[cfg(not(any(feature = "toml", feature = "json", feature = "yaml")))]
-            Syntax::Format(format) => match format {},
-            #[cfg(feature = "kdl")]
-            Syntax::Kdl => parse_kdl(&text, prefix, &names_a_setting),
-        }
-        .map_err(|why| LayerError::Unreadable {
-            source: path.display().to_string(),
-            why,
+        let flat = parse(format, &text, prefix, &names_a_setting).map_err(|why| {
+            LayerError::Unreadable {
+                source: path.display().to_string(),
+                why,
+            }
         })?;
         for (key, found) in flat {
             let origin = Origin::file(format!("{}#{key}", path.display()), scope);
@@ -561,7 +525,6 @@ enum Read {
 /// `parse="list_by_comma"` reads `"a,b"` as two items whether the file said so or not, and a
 /// layer that pre-decided would disagree with the environment about the same setting. Nested
 /// tables become dotted keys, which is the shape the registry is keyed by.
-#[cfg(any(feature = "toml", feature = "json", feature = "yaml"))]
 fn parse(
     format: Format,
     text: &str,
@@ -675,6 +638,8 @@ fn parse(
             flatten_yaml(String::new(), value, names_a_setting, &mut flat)?;
             Ok(flat)
         }
+        #[cfg(feature = "kdl")]
+        Format::Kdl => parse_kdl(text, prefix, names_a_setting),
     }
 }
 
@@ -2715,9 +2680,10 @@ mod tests {
     #[cfg(feature = "kdl")]
     #[test]
     fn a_kdl_file_by_another_name_is_named_as_kdl() {
+        assert_eq!(Format::of(Path::new("config.kdl")), Some(Format::Kdl));
         let tree = Tree::new("kdl_rc");
         let path = tree.write(".hkrc", "jobs 5\n");
-        let layer = FileLayer::at(&path, FileScope::Project).as_kdl();
+        let layer = FileLayer::at(&path, FileScope::Project).as_format(Format::Kdl);
         let resolved = resolve(REGISTRY, Layers::new().then(&layer)).expect("should resolve");
         assert_eq!(resolved.get_key("jobs"), Some(&Value::Int(5)));
     }
