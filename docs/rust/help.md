@@ -87,8 +87,8 @@ roles with a `Palette` — still the `{$…}` tag vocabulary, still SGR. Colour 
 destination stream the way `embedded_outcome` already does:
 
 ```rust
-let palette = usage_rs::help::Palette::DEFAULT.metavar("cyan+bold");
-match Ex::embedded_outcome_paletted(&argv, palette) {
+const PALETTE: usage_rs::help::Palette = usage_rs::help::Palette::DEFAULT.metavar("cyan+bold");
+match Ex::embedded_outcome_paletted(&argv, &PALETTE) {
     usage_rs::embedded::Outcome::Parsed(cli) => run(cli),
     usage_rs::embedded::Outcome::Exit(exit) => host.respond(exit),
 }

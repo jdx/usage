@@ -100,7 +100,7 @@ pub fn outcome_paletted<'v, T>(
     root: &Command<'_>,
     argv: &[&'v OsStr],
     parse_from: impl FnOnce(&[&'v OsStr]) -> Result<T, Error<'static, 'v>>,
-    palette: Palette,
+    palette: &'static Palette,
 ) -> Outcome<T> {
     outcome_with_styles(
         spec,
