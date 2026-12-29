@@ -119,8 +119,9 @@ as `1m30s`, and conversions use the [typed helpers](/go/binding#typed-values).
 Unknown keys, duplicate bindings, unsupported type names, valueless flags, and count
 flags are rejected at generation time. Clause-instance fields and custom converters
 are not supported yet. This experimental interface does not change the shared KDL
-schema. Library callers can use `generate_with_types` and `ValueType` alongside the
-unchanged `generate` API.
+schema. Library callers can use `generate_with_types` and `ValueType` alongside
+`generate`; both return `Result<String, String>` so callers should handle generation
+errors (such as specs that combine `unknown_env` with `mount`).
 
 ## What `Parse` enforces
 
