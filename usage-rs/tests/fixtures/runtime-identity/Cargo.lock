@@ -22,9 +22,9 @@ dependencies = [
 
 [[package]]
 name = "syn"
-version = "3.0.12"
+version = "3.0.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b72eeaa69e2cd64084ba427a92c2838858189ee7942021345e2e5cedf20f3ae5"
+checksum = "6748d478e5cb88a3b8c8c10c8fc0923473780cb4dd5daab8a4218d868aa75347"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -39,11 +39,11 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
 name = "usage-argv"
-version = "8.0.0"
+version = "8.0.1"
 
 [[package]]
 name = "usage-derive"
-version = "8.0.0"
+version = "8.0.1"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -52,7 +52,7 @@ dependencies = [
 
 [[package]]
 name = "usage-rs"
-version = "8.0.0"
+version = "8.0.1"
 dependencies = [
  "usage-argv",
  "usage-derive",

@@ -1,5 +1,29 @@
 # Changelog
 
+## [8.0.1](https://github.com/jdx/usage/compare/v8.0.0..v8.0.1) - 2026-12-31
+
+### 🛡️ Security
+
+- **(agents)** make .claude/skills a link to .agents/skills by [@jdx](https://github.com/jdx) in [#1762](https://github.com/jdx/usage/pull/1762)
+- **(deps)** update mise tools to latest by [@renovate[bot]](https://github.com/renovate[bot]) in [#1769](https://github.com/jdx/usage/pull/1769)
+
+### 🔍 Other Changes
+
+- **(release)** sign in to Claude without a stored API key by [@jdx](https://github.com/jdx) in [#1761](https://github.com/jdx/usage/pull/1761)
+- mail when a docs deploy fails by [@jdx](https://github.com/jdx) in [#1764](https://github.com/jdx/usage/pull/1764)
+- update facteur to v0.1.0 by [@jdx](https://github.com/jdx) in [#1765](https://github.com/jdx/usage/pull/1765)
+- remove the draft-limit workflow by [@jdx](https://github.com/jdx) in [#1766](https://github.com/jdx/usage/pull/1766)
+
+### 📦️ Dependency Updates
+
+- update github actions by [@renovate[bot]](https://github.com/renovate[bot]) in [#1768](https://github.com/jdx/usage/pull/1768)
+- update dependency effect to v4.2.2 by [@renovate[bot]](https://github.com/renovate[bot]) in [#1767](https://github.com/jdx/usage/pull/1767)
+- update module github.com/urfave/cli/v3 to v3.16.2 by [@renovate[bot]](https://github.com/renovate[bot]) in [#1770](https://github.com/jdx/usage/pull/1770)
+- lock file maintenance by [@renovate[bot]](https://github.com/renovate[bot]) in [#1771](https://github.com/jdx/usage/pull/1771)
+- update dependency communique to latest by [@renovate[bot]](https://github.com/renovate[bot]) in [#1772](https://github.com/jdx/usage/pull/1772)
+- lock file maintenance by [@renovate[bot]](https://github.com/renovate[bot]) in [#1773](https://github.com/jdx/usage/pull/1773)
+- lock file maintenance by [@renovate[bot]](https://github.com/renovate[bot]) in [#1775](https://github.com/jdx/usage/pull/1775)
+
 ## [8.0.0](https://github.com/jdx/usage/compare/v7.8.0..v8.0.0) - 2026-12-29
 
 ### 🚀 Features
