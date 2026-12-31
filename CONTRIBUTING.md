@@ -35,4 +35,4 @@ wrapper; plain `cargo` does too once mise is [activated in your
 shell](https://mise.jdx.dev/getting-started.html#activate-mise). Builds that set
 `MBX_DISABLE=1` skip the cache. CI's `test` job uses mbx through
 [mr-boxington-action](https://github.com/jdx/mr-boxington-action); the
-`test-windows` and `msrv` jobs, the perf workflows and release-plz keep it off.
+`test-windows` and `msrv` jobs, the perf workflows and the release keep it off.

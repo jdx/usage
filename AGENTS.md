@@ -13,8 +13,21 @@ When you post AI-contributed GitHub content, including a new Discussion or Issue
 ## Crate versioning
 
 Do not manually change crate versions in `Cargo.toml`, generated manifests, or
-lockfiles. `release-plz` owns crate version updates and applies them as part of
-the release workflow.
+lockfiles. `tasks/prepare-release` sets them when a release starts. Only
+`clap_usage` and `integrations/effect` have versions of their own, which are raised
+by hand and go out with the next release.
+
+## Releases
+
+`start-release.yml` runs daily, or by hand, and cuts `release/<version>` from the newest
+commit on `main` that passed its tests. It then starts `release-plz.yml` on `main`, which
+tests that commit, has it built and signed by `publish-cli.yml`, waits until the
+maintainer confirms it, publishes it, and merges the branch back with a merge commit.
+Keep the names of both files: crates.io and npm only let `release-plz.yml` publish, and
+installers only accept a packslip that `publish-cli.yml` signed.
+
+To change a release that isn't out, merge the fix into `main` and run
+`start-release.yml` with `replace`.
 
 A change that would break a published crate's public API waits for the next major
 release. Ship the compatible part now and record the rest in `V8.md`.
@@ -54,7 +67,7 @@ All commit messages and PR titles MUST follow conventional commit format:
 - `feat(powershell): add completion support`
 - `feat(spec): add mount node for nested specs`
 - `docs: update KDL spec format examples`
-- `chore: release 2.0.0`
+- `chore: release v2.0.0`
 
 ## Project Overview
 

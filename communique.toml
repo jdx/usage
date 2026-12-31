@@ -6,3 +6,12 @@ Credit only people other than @jdx. @jdx maintains usage and writes most changes
 
 [defaults]
 emoji = false
+
+[release]
+version_command = "tasks/prepare-release"
+title = "chore: release v{version}"
+labels = ["release"]
+checks = ["final"]
+# The daily run of start-release.yml starts a release only then.
+every = "7d"
+types = ["feat", "fix"]

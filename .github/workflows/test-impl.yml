@@ -5,6 +5,9 @@ on:
       trusted:
         required: true
         type: boolean
+      ref:
+        description: Release commit to test
+        type: string
 
 permissions:
   contents: read
@@ -26,6 +29,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.ref }}
           fetch-depth: 0
           submodules: recursive
           persist-credentials: false
@@ -166,6 +170,7 @@ jobs:
       - run: git config --global core.autocrlf false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.ref }}
           fetch-depth: 0
           submodules: recursive
           persist-credentials: false
@@ -232,6 +237,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.ref }}
           fetch-depth: 0
           submodules: recursive
           persist-credentials: false
