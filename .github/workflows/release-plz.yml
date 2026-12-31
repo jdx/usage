@@ -272,7 +272,15 @@ jobs:
         with:
           name: npm
           path: ${{ runner.temp }}/npm
-      - run: npm publish --ignore-scripts "$RUNNER_TEMP"/npm/*.tgz
+      # When this job is repeated, npm may have the version already.
+      - working-directory: integrations/effect
+        run: |
+          package=$(jq -r '"\(.name)@\(.version)"' package.json)
+          if npm view "$package" version >/dev/null 2>&1; then
+            echo "$package is out already"
+          else
+            npm publish --ignore-scripts "$RUNNER_TEMP"/npm/*.tgz
+          fi
 
   finish:
     name: Merge back

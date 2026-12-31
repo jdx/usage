@@ -215,6 +215,9 @@ if [ "$new_major" != "$old_major" ]; then
   bump_rust_doc_major_versions "$old_major" "$new_major"
 fi
 
+# This compiles the workspace, and build scripts of dependencies don't need the token.
+# It isn't a wall: the process that started this script still has it.
+unset GITHUB_TOKEN GH_TOKEN
 mise run render
 
 # Nested lockfiles pin path deps at the workspace version. Tests run
