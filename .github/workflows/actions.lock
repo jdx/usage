@@ -12,7 +12,7 @@ workflows:
         - 'actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d'
         - 'actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346'
         - 'actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf'
-        - 'jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01'
+        - 'jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28'
     '.github/workflows/link-discussions.yml': []
     '.github/workflows/mise-lock.yml': []
     '.github/workflows/notify-docs-failure.yml': []
@@ -22,31 +22,31 @@ workflows:
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
         - 'actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333'
         - 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9'
-        - 'jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01'
+        - 'jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28'
     '.github/workflows/perf.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
         - 'actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333'
         - 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9'
-        - 'jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01'
+        - 'jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28'
     '.github/workflows/pr-closer.yml':
         - 'jdx/pr-closer@cfa2025cb55ac202d3e329fc4cc412449de884e2'
     '.github/workflows/publish-cli.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
         - 'apple-actions/import-codesign-certs@288b8ec97b82c66b6f2a6baaf7acc8dfbcbe331c'
-        - 'jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01'
-        - 'jdx/packslip@9c99dc0dc4b5607684826dfbb1ffbb1cb27f2041'
+        - 'jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28'
+        - 'jdx/packslip@0143771ed20a611e46ce3df90b8a60655a75af0b'
         - 'taiki-e/upload-rust-binary-action@f0d45ae91ee7b8ee928de7a9d04d893a08bcbec6'
     '.github/workflows/release-plz.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
-        - 'jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01'
+        - 'jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28'
         - 'rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9'
     '.github/workflows/size.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
         - 'swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0'
     '.github/workflows/test-impl.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
-        - 'jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01'
-        - 'jdx/mr-boxington-action@b150db08a5c8bee93ac1dd6a04088a542b425718'
+        - 'jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28'
+        - 'jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed'
         - 'namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9'
         - 'swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0'
     '.github/workflows/test.yml': []
@@ -105,19 +105,19 @@ dependencies:
         commit: 'sha1-288b8ec97b82c66b6f2a6baaf7acc8dfbcbe331c'
         owner_id: 60242489
         repo_id: 235022350
-    'jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01':
-        ref: 'v5.6.2'
-        commit: 'sha1-409a78585f16b1cb5a75497118d8054c35839b01'
+    'jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28':
+        ref: 'v5.7.0'
+        commit: 'sha1-c722c743dbd892aaee8cd40b27c07c71f159aa28'
         owner_id: 216188
         repo_id: 738284564
-    'jdx/mr-boxington-action@b150db08a5c8bee93ac1dd6a04088a542b425718':
-        ref: 'v1.10.1'
-        commit: 'sha1-b150db08a5c8bee93ac1dd6a04088a542b425718'
+    'jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed':
+        ref: 'v1.10.2'
+        commit: 'sha1-fa2438baea736deb5fc7c78eb80d1d1625f34bed'
         owner_id: 216188
         repo_id: 1345301886
-    'jdx/packslip@9c99dc0dc4b5607684826dfbb1ffbb1cb27f2041':
-        ref: 'v1.12.1'
-        commit: 'sha1-9c99dc0dc4b5607684826dfbb1ffbb1cb27f2041'
+    'jdx/packslip@0143771ed20a611e46ce3df90b8a60655a75af0b':
+        ref: 'v1.12.2'
+        commit: 'sha1-0143771ed20a611e46ce3df90b8a60655a75af0b'
         owner_id: 216188
         repo_id: 1356006409
         uses:
