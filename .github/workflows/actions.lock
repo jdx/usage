@@ -13,7 +13,6 @@ workflows:
         - 'actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346'
         - 'actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf'
         - 'jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01'
-    '.github/workflows/draft-limit.yml': []
     '.github/workflows/link-discussions.yml': []
     '.github/workflows/mise-lock.yml': []
     '.github/workflows/notify-docs-failure.yml': []
