@@ -1,1 +1,0 @@
-flag "-n --dry-run" help="don't actually do anything"

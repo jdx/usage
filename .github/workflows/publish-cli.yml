@@ -1,67 +1,49 @@
+# Builds and signs the files of a release and attaches them to a draft, with the
+# packslip. release-plz.yml calls this and publishes the draft.
+#
+# Keep the name of this file: installers compare the workflow that signed the
+# packslip.
 name: publish-cli
 
 permissions: {}
 
 on:
-  push:
-    tags: ["v*"]
-  workflow_dispatch:
-
-concurrency:
-  group: publish-cli-${{ github.ref_name }}
+  workflow_call:
+    inputs:
+      branch:
+        description: Release branch
+        required: true
+        type: string
+      tag:
+        required: true
+        type: string
+      commit:
+        description: The release commit
+        required: true
+        type: string
+    secrets:
+      APPLE_DEVELOPER_ID_APPLICATION_CERTS_P12:
+        required: true
+      APPLE_DEVELOPER_ID_APPLICATION_CERTS_P12_PASS:
+        required: true
+      APPLE_API_KEY_P8:
+        required: true
+      APPLE_API_KEY_ID:
+        required: true
+      APPLE_API_ISSUER_ID:
+        required: true
+    outputs:
+      files:
+        description: All files of the draft with their checksums
+        value: ${{ jobs.packslip.outputs.files }}
 
 env:
   CARGO_INCREMENTAL: 0
   CARGO_TERM_COLOR: always
-  DRY_RUN: ${{ !startsWith(github.ref, 'refs/tags/v') }}
-  GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-  NPM_CONFIG_FUND: false
 
 jobs:
-  create-release:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          submodules: recursive
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
-        with:
-          cache: false
-      - name: Create draft release
-        if: ${{ startsWith(github.ref, 'refs/tags/v') }}
-        run: |
-          TAG_NAME="${GITHUB_REF_NAME}"
-          awk '/^## \[/{if(found) exit; found=1} found{print}' CHANGELOG.md >/tmp/release-notes.txt
-          BODY=$(cat /tmp/release-notes.txt)
-          # GitHub may not have indexed the tag yet after a push. Draft releases
-          # created before indexing get "untagged-*" placeholder tag names.
-          for attempt in $(seq 1 30); do
-            RESPONSE=$(gh api repos/${{ github.repository }}/releases \
-              --method POST \
-              -f tag_name="$TAG_NAME" \
-              -f target_commitish="$GITHUB_SHA" \
-              -f name="$TAG_NAME" \
-              -f body="$BODY" \
-              -F draft=true)
-            ACTUAL_TAG=$(echo "$RESPONSE" | jq -r '.tag_name')
-            if [ "$ACTUAL_TAG" = "$TAG_NAME" ]; then
-              echo "$RESPONSE" | jq -r '.html_url'
-              exit 0
-            fi
-            RELEASE_ID=$(echo "$RESPONSE" | jq -r '.id')
-            gh api "repos/${{ github.repository }}/releases/$RELEASE_ID" --method DELETE --silent
-            echo "Tag not yet indexed (got $ACTUAL_TAG), retrying in 5s... (attempt $attempt/30)"
-            sleep 5
-          done
-          echo "::error::Failed to create release with correct tag after 30 attempts"
-          exit 1
-  build-and-publish:
-    needs: [create-release]
+  build:
+    name: Build (${{ matrix.target }})
     strategy:
       fail-fast: false
       matrix:
@@ -88,13 +70,14 @@ jobs:
             os: windows-latest
             build-tool: cargo
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 40
+    # Notarization alone may take 30 minutes.
+    timeout-minutes: 60
     permissions:
-      contents: write
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          submodules: recursive
+          ref: ${{ inputs.commit }}
           persist-credentials: false
       - name: Install Rust target
         if: ${{ matrix.target != 'universal-apple-darwin' }}
@@ -108,10 +91,13 @@ jobs:
         with:
           p12-file-base64: ${{ secrets.APPLE_DEVELOPER_ID_APPLICATION_CERTS_P12 }}
           p12-password: ${{ secrets.APPLE_DEVELOPER_ID_APPLICATION_CERTS_P12_PASS }}
+      # The dry run makes the archive and leaves it here. The release doesn't exist
+      # yet, and the packslip job attaches everything at once.
       - uses: taiki-e/upload-rust-binary-action@f0d45ae91ee7b8ee928de7a9d04d893a08bcbec6 # v1
+        id: archive
         with:
           bin: usage
-          token: ${{ secrets.GITHUB_TOKEN }}
+          ref: refs/tags/${{ inputs.tag }}
           target: ${{ matrix.target }}
           build-tool: ${{ matrix.build-tool }}
           manifest-path: cli/Cargo.toml
@@ -120,7 +106,8 @@ jobs:
           codesign_prefix: dev.jdx.
           # Apple will not notarize a binary without the hardened runtime.
           codesign_options: runtime
-          dry-run: ${{ github.event_name == 'workflow_dispatch' }}
+          dry-run: true
+          dry-run-intended: true
         env:
           # The universal build passes two --target flags, which mbx cannot handle.
           MBX_DISABLE: ${{ matrix.target == 'universal-apple-darwin' }}
@@ -149,8 +136,8 @@ jobs:
           set -euo pipefail
 
           if [ -z "$APPLE_API_KEY_P8" ] || [ -z "$APPLE_API_KEY_ID" ] || [ -z "$APPLE_API_ISSUER_ID" ]; then
-            echo "::warning title=Not notarized::App Store Connect credentials are unset, so this release ships signed but un-notarized macOS binaries. Gatekeeper will block them for anyone who downloads an archive through a browser."
-            exit 0
+            echo "::error title=Notarization credentials missing::App Store Connect credentials are required for macOS releases."
+            exit 1
           fi
 
           # Outside the workspace, so no later step can sweep the key into an
@@ -206,43 +193,35 @@ jobs:
             exit 1
           fi
           echo "notarized: submission $id"
-  # The packslip is this release's signed inventory: every archive's digest,
-  # the executable and man page inside it, the shared objects it needs from
-  # the host, and the workflow identity that signed for all of it. An
-  # installer checks a download against jdx/usage's identity rather than
-  # against a key this project would have to hold. See https://packslip.dev.
-  #
-  # Its own job because build-and-publish uploads straight to the release from
-  # each runner; one document covering the whole release can only be written
-  # once every target has landed.
-  packslip:
-    name: Publish the packslip
+      - name: Collect the archive
+        shell: bash
+        env:
+          ARCHIVE: ${{ steps.archive.outputs.tar || steps.archive.outputs.zip }}
+        run: |
+          mkdir dist
+          mv "$ARCHIVE" dist/
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: files-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 35 # a release can wait 30 days for its confirmation
+
+  completions:
+    name: CLI specification and completions
+    needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    needs: [build-and-publish]
-    if: ${{ startsWith(github.ref, 'refs/tags/v') }}
     permissions:
-      contents: write
-      id-token: write
-      attestations: write
+      contents: read
+    outputs:
+      files: ${{ steps.sums.outputs.files }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          ref: ${{ github.ref }}
-          persist-credentials: false
-      - name: Resolve the skill's release source
-        id: source
-        run: |
-          test -s skills/usage/SKILL.md
-          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-      - name: Download the release assets
-        run: |
-          mkdir -p dist
-          gh release download "$GITHUB_REF_NAME" --repo "$REPO" --dir dist --clobber \
-            --pattern 'usage-*.tar.gz' --pattern 'usage-*.zip'
-          ls -la dist
-        env:
-          REPO: ${{ github.repository }}
+          pattern: files-*
+          path: dist
+          merge-multiple: true
       # The spec supports documentation generation without running the binary.
       # Native completion scripts call the installed binary on each completion.
       - name: Install completion syntax checkers
@@ -257,37 +236,85 @@ jobs:
           if ! command -v pwsh >/dev/null 2>&1; then
             sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 install -y powershell
           fi
-      - name: Publish the CLI specification and completions
+      - name: Make the CLI specification and completions
+        env:
+          TAG: ${{ inputs.tag }}
         run: |
-          mkdir -p bin
+          set -o pipefail
+          mkdir -p bin completions
           tar -xzf dist/usage-x86_64-unknown-linux-gnu.tar.gz -C bin
-          bin/usage --usage-spec > usage.usage.kdl
+          [[ "v$(bin/usage --version | awk '{print $NF}')" == "$TAG" ]]
+          bin/usage --usage-spec > completions/usage.usage.kdl
           for shell in bash zsh fish powershell; do
-            bin/usage --completions "$shell" > usage.$shell
-            test -s usage.$shell
-            grep -Fq '__complete_word__' usage.$shell
+            bin/usage --completions "$shell" > completions/usage.$shell
+            test -s completions/usage.$shell
+            grep -Fq '__complete_word__' completions/usage.$shell
             candidates=$(bin/usage __complete_word__ --shell "$shell" --line 'usage ge')
             grep -Fq -- 'generate' <<< "$candidates"
           done
-          bash -n usage.bash
-          zsh -n usage.zsh
-          fish --no-execute usage.fish
+          bash -n completions/usage.bash
+          zsh -n completions/usage.zsh
+          fish --no-execute completions/usage.fish
           cat > completion-syntax-check.ps1 <<'POWERSHELL'
           $ErrorActionPreference = 'Stop'
-          foreach ($script in Get-ChildItem -LiteralPath "." -Filter '*.powershell') {
+          foreach ($script in Get-ChildItem -LiteralPath "completions" -Filter '*.powershell') {
             $parseErrors = $null
             [void][System.Management.Automation.Language.Parser]::ParseFile($script.FullName, [ref]$null, [ref]$parseErrors)
             if ($parseErrors.Count) { $parseErrors | Write-Error; exit 1 }
           }
           POWERSHELL
           pwsh -NoProfile -NonInteractive -File completion-syntax-check.ps1
-          gh release upload "$GITHUB_REF_NAME" usage.usage.kdl usage.bash usage.zsh usage.fish usage.powershell --repo "$REPO" --clobber
-        env:
-          REPO: ${{ github.repository }}
-      - uses: jdx/packslip@0143771ed20a611e46ce3df90b8a60655a75af0b # v1.12.2
+      # The draft gets exactly these files.
+      - name: List the files with their checksums
+        id: sums
+        run: |
+          set -o pipefail
+          cp completions/* dist/
+          cd dist
+          test "$(find . -type f | wc -l)" = 12
+          {
+            echo 'files<<END'
+            sha256sum -- *
+            echo END
+          } | tee -a "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          commit: ${{ steps.source.outputs.commit }}
-          artifacts: dist/usage-*.tar.gz dist/usage-*.zip
+          name: files-completions
+          path: completions/*
+          if-no-files-found: error
+          retention-days: 35 # a release can wait 30 days for its confirmation
+
+  # The packslip is this release's signed inventory: every archive's digest,
+  # the executable and man page inside it, the shared objects it needs from
+  # the host, and the workflow identity that signed for all of it. An
+  # installer checks a download against jdx/usage's identity rather than
+  # against a key this project would have to hold. See https://packslip.dev.
+  #
+  # Waits until the maintainer confirms this commit on the release site. Installers
+  # trust what is signed here, so nothing that was rejected may get a packslip.
+  packslip:
+    name: Draft and packslip
+    needs: [build, completions]
+    environment: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    outputs:
+      files: ${{ steps.stage.outputs.files }}
+    steps:
+      # Everything is attached before the release goes public. After that, GitHub
+      # doesn't let anybody change its files.
+      - uses: jdx/communique/release-stage@4d5d57e85be1c0213f86ee321747bea48c0634ea # v1.18.2
+        id: stage
+        with:
+          branch: ${{ inputs.branch }}
+          commit: ${{ inputs.commit }}
+          artifacts: files-*
+          files: ${{ needs.completions.outputs.files }}
+          signer: .github/workflows/publish-cli.yml@refs/heads/main
           bin: usage
           resources: |
             man=archive:usage.1
@@ -297,103 +324,3 @@ jobs:
             completion/zsh=asset:usage.zsh
             completion/fish=asset:usage.fish
             completion/powershell=asset:usage.powershell
-
-  release:
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    needs: [build-and-publish, enhance-release, packslip]
-    if: ${{ startsWith(github.ref, 'refs/tags/v') }}
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          submodules: recursive
-          persist-credentials: false
-      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
-        with:
-          cache: false
-      - run: gh release edit "${GITHUB_REF_NAME}" --draft=false
-        if: ${{ github.event_name != 'workflow_dispatch' }}
-  enhance-release:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    needs: [create-release]
-    if: ${{ startsWith(github.ref, 'refs/tags/v') }}
-    permissions:
-      contents: write
-      id-token: write # signs in to Claude
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          submodules: recursive
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
-        with:
-          cache: false
-      - run: |
-          # communique writes the review report before it updates the release,
-          # so add the report to the summary even when that update fails.
-          append_coverage() {
-            if [[ -f "$RUNNER_TEMP/communique-coverage.md" ]]; then
-              cat "$RUNNER_TEMP/communique-coverage.md" >> "$GITHUB_STEP_SUMMARY" ||
-                echo "::warning::could not add the communique coverage report to the job summary"
-            fi
-          }
-          trap append_coverage EXIT
-          communique generate "${GITHUB_REF_NAME}" --github-release --review-report "$RUNNER_TEMP/communique-coverage.md"
-        env:
-          # The rule only accepts this workflow on v tags.
-          ANTHROPIC_FEDERATION_RULE_ID: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}
-          ANTHROPIC_ORGANIZATION_ID: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
-      - name: Append jdx.dev sponsor blurb
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ github.ref_name }}
-        run: |
-          # Strip any pre-existing sponsor section (e.g. one inserted by
-          # communique) and trailing blanks before appending the canonical
-          # block. Idempotent regardless of what's already in the body —
-          # avoids the duplicate-block bug seen in mise v2026.5.4.
-          {
-            gh release view "$TAG" --json body --jq .body | awk '
-              /^## .*Sponsor usage[[:space:]]*$/ { exit }
-              /^[[:space:]]*$/ { blanks++; next }
-              { while (blanks-- > 0) print ""; blanks = 0; print }
-            '
-            cat <<'EOF'
-
-          ## 💚 Sponsor usage
-
-          usage is built and maintained by [@jdx](https://github.com/jdx), an open source developer at [**entire.io**](https://entire.io/), the title sponsor of his open source work.
-
-          If `usage` powers CLI specs, docs, or completions for a tool you maintain or use, please consider becoming an [individual or company sponsor](https://jdx.dev/sponsors.html). Your support funds ongoing development and helps keep usage fast, free, and independent.
-          EOF
-          } > /tmp/release-notes.md
-          gh release edit "$TAG" --notes-file /tmp/release-notes.md
-  # bump-homebrew-formula:
-  #   runs-on: macos-latest
-  #   needs: [release]
-  #   timeout-minutes: 10
-  #   continue-on-error: true
-  #   if: ${{ startsWith(github.ref, 'refs/tags/v') }}
-  #   steps:
-  #     - name: Bump Homebrew formula
-  #       uses: dawidd6/action-homebrew-bump-formula@3428a0601bba3173ec0bdcc945be23fa27aa4c31 # v5
-  #       with:
-  #         token: ${{ secrets.GH_BOT_TOKEN }}
-  #         formula: usage
-
-  comment-release-fixes:
-    needs: release
-    if: ${{ !cancelled() && needs.release.result == 'success' && startsWith(github.ref, 'refs/tags/v') }}
-    permissions:
-      contents: read
-      pull-requests: read
-      issues: write
-      discussions: write
-    uses: jdx/workflows/.github/workflows/comment-release-fixes.yml@70c416727cc1ecd495dfc01330b7c7a120ea0e03 # v1.5.0
-    with:
-      tag: ${{ github.ref_name }}
-      marker_prefix: usage-fixed-in

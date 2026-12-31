@@ -8,7 +8,8 @@ on:
 # Held by the caller, which only calls test-impl.yml: a group set inside the
 # called workflow would use this workflow's name too and wait for this run.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  # Runs on main aren't cancelled: a release starts from a commit that passed.
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: true
 
 permissions: {}
