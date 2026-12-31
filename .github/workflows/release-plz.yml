@@ -48,7 +48,7 @@ jobs:
       commit: ${{ steps.release.outputs.commit }}
       publish: ${{ steps.release.outputs.publish }}
     steps:
-      - uses: jdx/communique/release-commit@4d5d57e85be1c0213f86ee321747bea48c0634ea # v1.18.2
+      - uses: jdx/communique/release-commit@f15a0595252d3ef3b58cf1c48d82680421cc0917 # v1.19.0
         id: release
         with:
           branch: ${{ inputs.branch }}
@@ -121,7 +121,7 @@ jobs:
             ;;
           esac
           echo "crates=$crates" | tee -a "$GITHUB_OUTPUT"
-      - uses: jdx/communique/release-crates@4d5d57e85be1c0213f86ee321747bea48c0634ea # v1.18.2
+      - uses: jdx/communique/release-crates@f15a0595252d3ef3b58cf1c48d82680421cc0917 # v1.19.0
         id: crates
         with:
           commit: ${{ needs.plan.outputs.commit }}
@@ -186,7 +186,7 @@ jobs:
       issues: read
       pull-requests: read
     steps:
-      - uses: jdx/communique/release-notes@4d5d57e85be1c0213f86ee321747bea48c0634ea # v1.18.2
+      - uses: jdx/communique/release-notes@f15a0595252d3ef3b58cf1c48d82680421cc0917 # v1.19.0
         with:
           tag: ${{ needs.plan.outputs.tag }}
           commit: ${{ needs.plan.outputs.commit }}
@@ -209,7 +209,7 @@ jobs:
       contents: read
       id-token: write # signs in to Claude and to the release site
     steps:
-      - uses: jdx/communique/release-review@4d5d57e85be1c0213f86ee321747bea48c0634ea # v1.18.2
+      - uses: jdx/communique/release-review@f15a0595252d3ef3b58cf1c48d82680421cc0917 # v1.19.0
         with:
           commit: ${{ needs.plan.outputs.commit }}
           site: ${{ env.RELEASE_SITE }}
@@ -237,7 +237,7 @@ jobs:
     steps:
       # The built-in token would start no workflow, and comment-release-fixes waits
       # for the release.
-      - uses: jdx/communique/release-publish@4d5d57e85be1c0213f86ee321747bea48c0634ea # v1.18.2
+      - uses: jdx/communique/release-publish@f15a0595252d3ef3b58cf1c48d82680421cc0917 # v1.19.0
         with:
           token: ${{ secrets.MY_RELEASE_PLEASE_TOKEN }}
           branch: ${{ inputs.branch }}
@@ -301,7 +301,7 @@ jobs:
           persist-credentials: false
       # Only the tested commit is merged. With the built-in token, the merge would
       # start no checks on main, and the next release couldn't start from it.
-      - uses: jdx/communique/release-finish@4d5d57e85be1c0213f86ee321747bea48c0634ea # v1.18.2
+      - uses: jdx/communique/release-finish@f15a0595252d3ef3b58cf1c48d82680421cc0917 # v1.19.0
         with:
           token: ${{ secrets.MY_RELEASE_PLEASE_TOKEN }}
           release: ${{ needs.plan.outputs.tag }}

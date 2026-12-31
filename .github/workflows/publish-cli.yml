@@ -307,7 +307,7 @@ jobs:
     steps:
       # Everything is attached before the release goes public. After that, GitHub
       # doesn't let anybody change its files.
-      - uses: jdx/communique/release-stage@4d5d57e85be1c0213f86ee321747bea48c0634ea # v1.18.2
+      - uses: jdx/communique/release-stage@f15a0595252d3ef3b58cf1c48d82680421cc0917 # v1.19.0
         id: stage
         with:
           branch: ${{ inputs.branch }}
