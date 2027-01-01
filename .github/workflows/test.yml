@@ -33,13 +33,15 @@ jobs:
 
   final:
     name: final
-    if: ${{ always() && !cancelled() && needs.trusted.result != 'cancelled' && needs.untrusted.result != 'cancelled' }}
+    # GitHub accepts a skipped required check. Evaluate the results even on cancellation.
+    if: ${{ always() }}
     permissions: {}
     needs: [trusted, untrusted]
     runs-on: ubuntu-latest
     timeout-minutes: 1
     steps:
       - name: Check selected workflow result
+        if: always()
         env:
           TRUSTED_RESULT: ${{ needs.trusted.result }}
           UNTRUSTED_RESULT: ${{ needs.untrusted.result }}
@@ -50,3 +52,6 @@ jobs:
           fi
           echo "trusted=$TRUSTED_RESULT untrusted=$UNTRUSTED_RESULT"
           exit 1
+      - name: Fail if the run was cancelled
+        if: cancelled()
+        run: exit 1

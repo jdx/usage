@@ -308,14 +308,13 @@ jobs:
       - msrv
     runs-on: ubuntu-latest
     timeout-minutes: 1
-    # Run on success or upstream failure but skip when the workflow is cancelled
-    # — `always()` would override `cancel-in-progress` and waste a runner.
-    if: ${{ !cancelled() }}
+    # GitHub accepts a skipped required check. Evaluate the results even on cancellation.
+    if: ${{ always() }}
     steps:
       - name: Check job results
         if: |
+          cancelled() ||
           needs.test.result != 'success' ||
           needs.test-windows.result != 'success' ||
           needs.msrv.result != 'success'
         run: exit 1
-      - run: echo "All CI jobs completed successfully"
