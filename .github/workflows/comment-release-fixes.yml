@@ -18,7 +18,7 @@ jobs:
   comment:
     permissions:
       { contents: read, pull-requests: read, issues: write, discussions: write }
-    uses: jdx/workflows/.github/workflows/comment-release-fixes.yml@70c416727cc1ecd495dfc01330b7c7a120ea0e03 # v1.5.0
+    uses: jdx/workflows/.github/workflows/comment-release-fixes.yml@bbae02877049ac73d093114f474f6889616a3a7c # v1.6.0
     with:
       {
         tag: "${{ inputs.tag || github.event.release.tag_name }}",
