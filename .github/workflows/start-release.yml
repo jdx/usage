@@ -50,7 +50,7 @@ jobs:
           cache: false
       # GitHub starts no workflows for what the built-in token pushes.
       # communique.toml says when a release is due. By hand, one always starts.
-      - uses: jdx/communique/release-start@4d5d57e85be1c0213f86ee321747bea48c0634ea # v1.18.2
+      - uses: jdx/communique/release-start@f15a0595252d3ef3b58cf1c48d82680421cc0917 # v1.19.0
         with:
           token: ${{ secrets.MY_RELEASE_PLEASE_TOKEN }}
           replace: ${{ inputs.replace || false }}
