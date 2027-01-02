@@ -5,7 +5,7 @@ version: 'v0.0.3'
 workflows:
     '.github/workflows/comment-release-fixes.yml': []
     '.github/workflows/dependency-updates.yml':
-        - 'jdx/mise-action@07c5325d915d50684e8c22864376431935456163'
+        - 'jdx/mise-action@bc30249b41c81d3b2b854c6d75811b645312ae9f'
         - 'jdx/octroi@ff3c001d449283c2187fe657694486b99e0c840e'
     '.github/workflows/docs.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
@@ -129,9 +129,9 @@ dependencies:
             - 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9'
             - 'jdx/packslip@a7e9e3f5f813570fac1f36705974c97199b21c0e'
             - 'rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9'
-    'jdx/mise-action@07c5325d915d50684e8c22864376431935456163':
-        ref: 'fix/upgrade-oidc'
-        commit: 'sha1-07c5325d915d50684e8c22864376431935456163'
+    'jdx/mise-action@bc30249b41c81d3b2b854c6d75811b645312ae9f':
+        ref: 'v5.9.1'
+        commit: 'sha1-bc30249b41c81d3b2b854c6d75811b645312ae9f'
         owner_id: 216188
         repo_id: 738284564
         uses:
