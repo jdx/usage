@@ -1,4 +1,4 @@
-min_version = "2026.9.7"
+min_version = "2026.12.23"
 
 [env]
 CARGO_TERM_COLOR = 'always'
@@ -176,8 +176,8 @@ run = [
     'usage --completions fish > cli/assets/completions/usage.fish',
     'usage --completions zsh > cli/assets/completions/_usage',
     'usage --completions powershell > cli/assets/completions/usage.ps1',
-    # Formatters only: a full `lint-fix` would fail `render` on an unrelated check.
-    'hk fix --all --step oxfmt --step cargo-fmt',
+    # Format only generated pages. Repository-wide formatting belongs to lint-fix.
+    'oxfmt --write docs/cli/reference',
 ]
 
 [tasks."render:example-md"]
@@ -187,14 +187,9 @@ run = [
     "usage g md -f benches/mise.usage.kdl --out-file examples/docs/MISE_MULTI.md --indented-blocks-to-code-fences",
 ]
 
-# What `.github/workflows/mise-lock.yml` runs after regenerating mise.lock on a
-# Renovate branch. First `go mod tidy` in every Go module, because Renovate's gomod
-# manager bumps a requirement and its hashes but leaves the superseded version's
-# `go.sum` lines behind, which fails the `go-mod-tidy` lint step. Then exactly the
-# three generators `test-impl.yml` asserts produce no diff, in the order it runs them:
-# `depends` would run them concurrently, and gen-shadow's `gofumpt -w` walk over
-# benches/go races gen-go writing a table into the same directory.
-[tasks."renovate:post-update"]
+# Tidy the four modules before regenerating the CLI and benchmarks.
+# Run sequentially because gen-shadow and gen-go both write benches/go.
+[tasks."upgrade:generate"]
 run = [
     'go -C go mod tidy',
     'go -C benches/go mod tidy',
@@ -243,7 +238,7 @@ run = [
     # The Go emitters write valid Go and leave the columns to the formatter, which is the tool
     # that decides where they go. Explicit paths, not the directory: gofumpt skips generated
     # files when it walks one, which is every file this task just wrote.
-    "find benches/go -name '*.go' -exec gofumpt -w {} +",
+    "find benches/go/mise-cobra benches/go/mise-urfave benches/go/mise-kong -name '*.go' -exec gofumpt -w {} +",
 ]
 
 # The Go tables the shadow test parses against, from the same spec and for the same
@@ -305,3 +300,46 @@ run = "tak run"
 dir = "{{config_root}}"
 depends = ["perf:build"]
 run = "tak run --record"
+
+[upgrade_prs]
+extends = "git::https://github.com/jdx/workflows.git//upgrade-prs.toml"
+schedule = "thursday"
+
+[upgrade_prs.groups.node]
+tools = ["node"]
+
+[upgrade_prs.groups.node-major]
+tools = ["node"]
+bump = true
+automerge = false
+
+[upgrade_prs.groups.perf-runner]
+docker = ["ghcr.io/jdx/perf-runner"]
+automerge = false
+
+[upgrade_prs.groups.effect]
+dir = "integrations/effect"
+npm = ["*"]
+bump = true
+breaking = "separate"
+
+# Keep Go upgrades within the module major until jdx/mise#18236 is fixed.
+[upgrade_prs.groups.go-benches-go]
+dir = "benches/go"
+go = ["*"]
+automerge = false
+
+[upgrade_prs.groups.go-go]
+dir = "go"
+go = ["*"]
+automerge = false
+
+[upgrade_prs.groups.go-integrations-cobra-example]
+dir = "integrations/cobra/example"
+go = ["*"]
+automerge = false
+
+[upgrade_prs.groups.go-integrations-cobra]
+dir = "integrations/cobra"
+go = ["*"]
+automerge = false
