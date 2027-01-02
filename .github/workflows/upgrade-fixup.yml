@@ -1,0 +1,54 @@
+name: upgrade-fixup
+
+on:
+  push:
+    branches: ["mise/upgrade-**"]
+
+permissions: {}
+
+concurrency:
+  group: upgrade-fixup-caller-${{ github.ref }}
+  cancel-in-progress: false
+  queue: max
+
+jobs:
+  regenerate:
+    permissions:
+      contents: read
+      id-token: write
+    uses: jdx/workflows/.github/workflows/upgrade-fixup.yml@0e216965981015b6be6d9be3eca138e94261a70b
+    with:
+      octroi: true
+      task: upgrade:generate
+      paths: |
+        cli/usage.usage.kdl
+        cli/assets/completions
+        cli/assets/usage.1
+        docs/cli/reference
+        examples/docs/MISE_INLINE.md
+        examples/docs/MISE_MULTI.md
+        benches/shadows/mise/src
+        benches/shadows/mise-bpaf/src
+        benches/shadows/mise-clap/src
+        benches/shadows/hk/src
+        benches/shadows/fnox/src
+        benches/shadows/pitchfork/src
+        benches/shadows/aube/src
+        benches/shadows/tak/src
+        benches/shadows/communique/src
+        benches/shadows/external-fd/src
+        benches/shadows/external-tokei/src
+        benches/shadows/external-starship/src
+        benches/go/mise-cobra
+        benches/go/mise-urfave
+        benches/go/mise-kong
+        benches/go/mise
+        go/internal/shadow/mise/tables.go
+        go/go.mod
+        go/go.sum
+        benches/go/go.mod
+        benches/go/go.sum
+        integrations/cobra/go.mod
+        integrations/cobra/go.sum
+        integrations/cobra/example/go.mod
+        integrations/cobra/example/go.sum
