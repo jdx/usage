@@ -176,8 +176,8 @@ run = [
     'usage --completions fish > cli/assets/completions/usage.fish',
     'usage --completions zsh > cli/assets/completions/_usage',
     'usage --completions powershell > cli/assets/completions/usage.ps1',
-    # Formatters only: a full `lint-fix` would fail `render` on an unrelated check.
-    'hk fix --all --step oxfmt --step cargo-fmt',
+    # Format only generated pages. Repository-wide formatting belongs to lint-fix.
+    'oxfmt --write docs/cli/reference',
 ]
 
 [tasks."render:example-md"]
@@ -238,7 +238,7 @@ run = [
     # The Go emitters write valid Go and leave the columns to the formatter, which is the tool
     # that decides where they go. Explicit paths, not the directory: gofumpt skips generated
     # files when it walks one, which is every file this task just wrote.
-    "find benches/go -name '*.go' -exec gofumpt -w {} +",
+    "find benches/go/mise-cobra benches/go/mise-urfave benches/go/mise-kong -name '*.go' -exec gofumpt -w {} +",
 ]
 
 # The Go tables the shadow test parses against, from the same spec and for the same
