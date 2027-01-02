@@ -61,7 +61,7 @@ jobs:
     uses: $/.github/workflows/test-impl.yml
     with:
       # start-release starts this as the bot, for the release that it made.
-      trusted: ${{ github.actor == 'jdx' || github.actor == 'github-actions[bot]' }}
+      runner-policy: ${{ (github.actor == 'jdx' || github.actor == 'github-actions[bot]') && 'maintainer' || 'hosted' }}
       ref: ${{ needs.plan.outputs.commit }}
 
   # Builds the files, and then waits in the environment `release` before it signs
