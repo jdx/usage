@@ -316,6 +316,8 @@ automerge = false
 [upgrade_prs.groups.perf-runner]
 docker = ["ghcr.io/jdx/perf-runner"]
 automerge = false
+# The update token cannot read when this image came out, so mise would skip it.
+minimum_release_age = "0s"
 
 [upgrade_prs.groups.effect]
 dir = "integrations/effect"
