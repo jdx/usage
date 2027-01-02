@@ -2,9 +2,10 @@ name: test implementation
 on:
   workflow_call:
     inputs:
-      trusted:
+      runner-policy:
+        description: Use maintainer runners and caches (maintainer) or GitHub-hosted CI (hosted)
         required: true
-        type: boolean
+        type: string
       ref:
         description: Release commit to test
         type: string
@@ -18,7 +19,7 @@ env:
 
 jobs:
   test:
-    runs-on: ${{ !inputs.trusted && 'ubuntu-latest' || 'namespace-profile-endev-linux-amd64;overrides.cache-tag=usage-test' }}
+    runs-on: ${{ inputs.runner-policy != 'maintainer' && 'ubuntu-latest' || 'namespace-profile-endev-linux-amd64;overrides.cache-tag=usage-test' }}
     # Without this, a hung step sits until GitHub's 6-hour job limit.
     timeout-minutes: 30
     env:
@@ -35,13 +36,13 @@ jobs:
           persist-credentials: false
       - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
       - name: Mount the local mbx store on the Namespace cache volume
-        if: inputs.trusted
+        if: inputs.runner-policy == 'maintainer'
         uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1.7.0
         with:
           path: ~/.cache/mbx
       - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
         with:
-          backend: ${{ inputs.trusted && 'local' || 'github' }}
+          backend: ${{ inputs.runner-policy == 'maintainer' && 'local' || 'github' }}
           cache-generation: v2
       # Retries and a longer wait, rather than being allowed to fail. `cli`'s completion
       # tests refuse to skip a missing shell when `CI` is set — see
@@ -178,7 +179,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: test-windows
-          save-if: ${{ inputs.trusted && github.ref == 'refs/heads/main' }}
+          save-if: ${{ inputs.runner-policy == 'maintainer' && github.ref == 'refs/heads/main' }}
       - run: mise r build
       # `usage bash` runs whatever Windows resolves `bash` to, and `CreateProcess` searches the
       # system directory before `PATH`. On this runner that is `C:\Windows\System32\bash.exe` —
@@ -219,7 +220,7 @@ jobs:
   # `cargo check` rather than `cargo test`: dev-dependencies are not part of what an adopter
   # compiles, and holding them to the MSRV would pin the toolchain past what the library needs.
   msrv:
-    runs-on: ${{ !inputs.trusted && 'ubuntu-latest' || 'namespace-profile-endev-linux-amd64;overrides.cache-tag=cache' }}
+    runs-on: ${{ inputs.runner-policy != 'maintainer' && 'ubuntu-latest' || 'namespace-profile-endev-linux-amd64;overrides.cache-tag=cache' }}
     timeout-minutes: 15
     # This job keeps mbx off and Swatinem/rust-cache: it builds with an older toolchain
     # named per command (`cargo +<version>`), and only `test` moved to the mbx action.
@@ -291,7 +292,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: msrv-${{ matrix.version }}
-          save-if: ${{ inputs.trusted && github.ref == 'refs/heads/main' }}
+          save-if: ${{ inputs.runner-policy == 'maintainer' && github.ref == 'refs/heads/main' }}
       - name: they build at the version they claim
         run: |
           for crate in ${{ matrix.crates }}; do
